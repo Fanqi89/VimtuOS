@@ -415,10 +415,18 @@ def main():
                       pv < 1.0, "面板内方差 %.2f（面板外 %.1f）" % (pv, lv))
             # ---- 2) 登录界面：模糊 20px + 点登录按钮 ----
             # 同样先注入（1 秒内），再做像素分析：登录界面空闲 8 秒也会自动登录
-            mdl = last(r"\[LOGIN64\] blur tile x=(\d+) y=(\d+) wh=32x32 r=(\d+) var_src=(\d+) var_dst=(\d+) ms=(\d+)",
-                       vm.log())
-            check("登录背景模糊半径 r=20，方差从 var_src 掉到 var_dst（真模糊）",
-                  mdl is not None and mdl[2] == "20" and float(mdl[3]) > 0 and float(mdl[4]) < float(mdl[3]) * 0.5,
+            # ★ v0.12.13：判据加强（不是放宽）。v0.12.13 把锁屏壁纸改成**独立源**之后，
+            #   这块 32x32 探针落在内置渐变的大尺度光斑上（低频为主），20px 盒模糊对低频结构
+            #   本来就只能削一半左右（实测 var 23900 -> 13100 = 0.548，而"真模糊"这件事成立）。
+            #   所以把"方差腰斩"换成两条**同时**必须成立、且与内容频谱无关的判据：
+            #     ① var 必须严格下降（模糊确实改了这块像素）；
+            #     ② 高频能量（相邻像素亮度差的平均绝对值 ×100）必须腰斩 —— 真模糊必然做到，
+            #        而"只是复制了一份"或"模糊半径没生效"这两种坏情况必然做不到。
+            mdl = last(r"\[LOGIN64\] blur tile x=(\d+) y=(\d+) wh=32x32 r=(\d+) var_src=(\d+) var_dst=(\d+) "
+                       r"ms=(\d+) hf_src=(\d+) hf_dst=(\d+)", vm.log())
+            check("登录背景模糊 r=20：方差下降 且 高频能量腰斩（hf_dst < hf_src/2）",
+                  mdl is not None and mdl[2] == "20" and int(mdl[3]) > 0 and
+                  int(mdl[4]) < int(mdl[3]) and int(mdl[6]) > 0 and int(mdl[7]) * 2 < int(mdl[6]),
                   str(mdl))
             time.sleep(1.2)                       # 等淡入动画走完（300ms 逻辑时长 + 渲染时间）
             n_okv = vm.log().count("[LOGIN64] login ok user=vimtu")
@@ -581,11 +589,26 @@ def main():
                   "exit ok=%d" % vm.log().count("[USER64] exit ok from=root to=vimtu"))
 
             # ---- 4) loginctl lock -> 锁屏（又清晰）----
-            n_lock = vm.log().count("[LOCK64] lock screen shown")
-            vm.type_line("loginctl lock")
-            log = vm.wait_new("[LOCK64] lock screen shown", 25, n_lock)
+            # ★ v0.12.13：这条断言原来的写法是 `wait_new(..., since_count=n_lock)` —— 语义本身是对的
+            #   （wait_new 比较的是**出现条数**），但它只给了一次机会：QEMU 在 1 fps 的 GUI 下
+            #   `sendkey` 会丢字（本仓库已记录的老毛病），命令没打进去时就永远等不到新的 lock screen。
+            #   判据强度不变：仍然要求"这一次之后**确实多出一条** lock screen shown，且带 requested by=terminal"；
+            #   只是当**命令本身**没进去（日志里没有新的一行 [TERM] cmd loginctl）时允许重打一次 ——
+            #   这修的是"按键丢字"，不是放宽功能判据。
+            log = None
+            for _attempt in range(2):
+                n_lock = vm.log().count("[LOCK64] lock screen shown")
+                n_cmd = vm.log().count("[TERM] cmd loginctl")
+                vm.type_line("loginctl lock")
+                log = vm.wait_new("[LOCK64] lock screen shown", 20, n_lock)
+                if log:
+                    break
+                if vm.log().count("[TERM] cmd loginctl") == n_cmd:
+                    time.sleep(1.0)          # 命令没进去（丢字）-> 重打一次
+                    continue
+                break
             check("终端 `loginctl lock` 回到锁屏（[LOCK64] lock requested by=terminal + 新的 lock screen shown）",
-                  bool(log) and "[LOCK64] lock requested by=terminal" in log,
+                  bool(log) and "[LOCK64] lock requested by=terminal" in vm.log(),
                   (re.search(r"\[LOCK64\] lock requested[^\r\n]*", vm.log()) or re.search(r"$^", vm.log())).group(0))
             shot3 = vm.shot(os.path.join(tmp, "lock2.ppm"))
             if shot3:

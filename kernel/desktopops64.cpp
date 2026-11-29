@@ -33,6 +33,17 @@
 #define DOPS_ICON_X0     24      // 默认位置（= config64 的 ui.icon*.x/y 默认值）
 #define DOPS_ICON_Y0     24
 #define DOPS_ICON_DY     84
+// ★ v0.12.13：桌面标签的三条尺子（标签宽度 / 脏区外扩）必须是**同一套数字**。
+//   根因：旧实现把 tw = p2ui_text_w64(名字) 原样铺成"文字宽 + 8"的底板，而底板是按 48 的图标居中的 ——
+//   "我的电脑/新建文件夹"这类 4~5 个汉字 ≈64~80px，底板左缘跑到 x-12/x-20，
+//   而图标脏区固定是 (x-6, y-6, 100, 96)（gui64.cpp），左侧 6~14px 永远不被重绘 -> 残影/半截字。
+//   现在：① 标签**按整字符**截断到 DOPS_LABEL_MAX_W（超了补 ".."），底板因此最多左越界
+//   (DOPS_LABEL_MAX_W - DOPS_ICON_W)/2 + 4 = 16px；② 脏区左右外扩到 DOPS_DIRTY_L/W 覆盖这段越界，
+//   与 gui64.cpp 里的 dirty_add 算式逐字一致（画到哪里就脏到哪里）。
+#define DOPS_LABEL_MAX_W 72      // 标签可用宽度上限（≈4 个汉字；再宽就 ".." 掉）
+#define DOPS_DIRTY_L     20      // 脏区左外扩（= 底板最大左越界 16 + 余量 4）
+#define DOPS_DIRTY_W     (DOPS_CELL_W + 28)   // 脏区宽（= 左外扩 20 + 单元格 88 + 右余量 8）
+#define DOPS_DIRTY_H     (DOPS_CELL_H + 12)   // 脏区高（与旧口径一致：上下各 6px 余量）
 // ★ P7a-7：桌面网格（吸附 + 占用避让；与图标单元格同尺寸，改单元格=改网格）
 #define DOPS_GRID_W   DOPS_CELL_W
 #define DOPS_GRID_H   DOPS_CELL_H
@@ -73,7 +84,7 @@ static const DeskMenuItem kMenu[] = {
     { 0, "View",            "查看",      0, "no submenu in this batch"          },
     { 1, "Sort by",         "排序方式",  0, "no submenu in this batch"          },
     { 2, "Refresh",         "刷新",      1, nullptr                             },
-    { 3, "New folder",      "新建文件夹", 1, nullptr                            },
+    { 3, "NewFolder",       "新建文件夹", 1, nullptr                            },
     { 4, "Paste",           "粘贴",      0, "no clipboard in this batch"         },
     { 5, "Personalize",     "个性化",    1, nullptr                             },
     { 6, "Display settings","显示设置",  1, nullptr                             },
@@ -184,6 +195,11 @@ static int  g_sel_active = 0;
 static int  g_sel_x0 = 0, g_sel_y0 = 0, g_sel_x1 = 0, g_sel_y1 = 0;
 static int  g_sel_sel = -1;
 static int  g_sel_logged = 0;
+// ★ v0.12.13：**上一帧**的选择框矩形（框选残影的根因就在这里补）。
+//   旧实现每帧只把**新**矩形标脏，旧矩形从来不标 —— 往回缩或快速换向时，旧边线没有任何人重绘，
+//   屏幕上就留下多条残框（用户报的"框选拖影"）。现在 update/end 都把旧框与新框一起标脏。
+static int  g_sel_px = 0, g_sel_py = 0, g_sel_pw = 0, g_sel_ph = 0;
+static int  g_sel_pvalid = 0;
 
 // 回收站窗口
 static Window* g_rec_win = nullptr;
@@ -207,7 +223,7 @@ static const char* item_name(int kind) {
     if (kind == DESKOPS_KIND_RECYCLE) return gui64_tr("Recycle Bin", "回收站");
     if (kind == DESKOPS_KIND_TERM)    return gui64_tr("Terminal", "终端");
     if (kind == DESKOPS_KIND_FILE)    return gui64_tr("File", "文件");
-    return gui64_tr("New folder", "新建文件夹");
+    return gui64_tr("NewFolder", "新建文件夹");
 }
 
 // 路径的 basename（不含目录；结尾是 '/' 时返回空串 —— 桌面不显示这种路径）
@@ -1067,23 +1083,48 @@ static void sel_add(int i) {
 static void sel_remove(int i) {
     for (int k = 0; k < g_sel_n; k++) if (g_sel[k] == i) { g_sel[k] = g_sel[--g_sel_n]; return; }
 }
-void desktopops64_select_only64(int i) { g_sel_n = 0; sel_add(i); g_sel_anchor = i; }
+// ★ v0.12.13：选中集合变化 -> 把**变化到的每一个图标**标脏（缺陷 #2 的第三处）。
+//   根因：这些 select_* 只改状态、一个像素都不标脏；而 gui64 的按下路径只脏"被按下的那个图标"
+//   （gui64.cpp:3847），于是 Ctrl 加选/Shift 范围选/框选/清除时，其它图标的选中底色
+//   在屏幕上**永久停留**（下次被别的东西重绘才消失）。脏区算式与 gui64 完全一致，
+//   因此"画到哪里就脏到哪里"是同一条尺子（DOPS_DIRTY_L/W/H 见文件头）。
+static void sel_dirty_one(int i) {
+    if (i < 0 || i >= g_n) return;
+    gui64_dirty(g_items[i].x - DOPS_DIRTY_L, g_items[i].y - 6, DOPS_DIRTY_W, DOPS_DIRTY_H);
+}
+static void sel_dirty_selected(void) {
+    for (int k = 0; k < g_sel_n; k++) sel_dirty_one(g_sel[k]);
+}
+void desktopops64_select_only64(int i) {
+    sel_dirty_selected();                              // 旧选中：擦
+    g_sel_n = 0; sel_add(i); g_sel_anchor = i;
+    sel_dirty_selected();                              // 新选中：画
+}
 void desktopops64_select_toggle64(int i) {
+    sel_dirty_selected();
     if (desktopops64_is_selected64(i)) sel_remove(i);
     else { sel_add(i); g_sel_anchor = i; }
+    sel_dirty_selected();
 }
 void desktopops64_select_range64(int i) {
     if (g_sel_anchor < 0 || g_sel_anchor >= g_n) { desktopops64_select_only64(i); return; }
+    sel_dirty_selected();
     g_sel_n = 0;
     int a = g_sel_anchor, b = i;
     if (a > b) { const int t = a; a = b; b = t; }
     for (int k = a; k <= b; k++) sel_add(k);
+    sel_dirty_selected();
 }
-void desktopops64_select_clear64(void) { g_sel_n = 0; g_sel_anchor = -1; }
+void desktopops64_select_clear64(void) {
+    sel_dirty_selected();                              // 清空 = 被清掉的那些全要重画
+    g_sel_n = 0; g_sel_anchor = -1;
+}
 void desktopops64_select_rect64(void) {
+    sel_dirty_selected();
     g_sel_n = 0;
     for (int i = 0; i < g_n; i++)
         if (desktopops64_rect_hit64(i, g_sel_x0, g_sel_y0, g_sel_x1, g_sel_y1)) sel_add(i);
+    sel_dirty_selected();
 }
 void desktopops64_drag_begin64(void) {
     for (int i = 0; i < g_n; i++) { g_drag_base_x[i] = g_items[i].x; g_drag_base_y[i] = g_items[i].y; }
@@ -1256,6 +1297,41 @@ static void draw_file_glyph64(int x, int y, int size, const Theme64Tokens* t, in
     }
 }
 
+// ★ v0.12.13：把标签**按整字符**塞进格内可用宽度（超了补 ".."，绝不截半个汉字）。
+//   为什么必须有它：桌面标签底板宽度是"文字实测宽 + 8"，而图标脏区是固定的单元格盒；
+//   只要名字里有汉字，原始宽度就会让底板越出脏区（残影）。截断之后底板的越界量是有界的
+//   （<= (DOPS_LABEL_MAX_W - DOPS_ICON_W)/2 + 4 = 16px），gui64 的脏区外扩 DOPS_DIRTY_L 正好盖住。
+static void dops_fit_label64(const char* nm, int maxw, char* out, int cap) {
+    if (!out || cap <= 0) return;
+    out[0] = 0;
+    if (!nm || !nm[0] || maxw <= 0) return;
+    int i = 0, o = 0;
+    // ① 逐个**整字符**追加（UTF-8 首字节定步长；非法字节按 1 字节处理，不影响显示）
+    while (nm[i]) {
+        const unsigned char c = (unsigned char)nm[i];
+        int step = 1;
+        if (c >= 0xF0u) step = 4;
+        else if (c >= 0xE0u) step = 3;
+        else if (c >= 0xC0u) step = 2;
+        if (o + step >= cap - 2) break;                    // 留 2 字节给 ".."
+        for (int k = 0; k < step; k++) out[o + k] = nm[i + k];
+        out[o + step] = 0;
+        if (p2ui_text_w64(out) > maxw) { out[o] = 0; break; }   // 这个字符放不下：回退到上一个整字符
+        o += step;
+        i += step;
+    }
+    if (!nm[i]) return;                                    // 全放得下：原样返回
+    // ② 被截断：在不超宽的前提下补 ".."；左边退的时候也按整字符退
+    for (;;) {
+        out[o] = '.'; out[o + 1] = '.'; out[o + 2] = 0;
+        if (p2ui_text_w64(out) <= maxw) return;
+        if (o == 0) { out[0] = '.'; out[1] = '.'; out[2] = 0; return; }
+        int back = 1;
+        while (o - back > 0 && (((unsigned char)out[o - back]) & 0xC0u) == 0x80u) back++;   // 退到整字符边界
+        o -= back;
+        out[o] = 0;
+    }
+}
 void desktopops64_draw_icons64(int selected) {
     const Theme64Tokens* t = theme64_tokens64();
     for (int i = 0; i < g_n; i++) {
@@ -1282,14 +1358,17 @@ void desktopops64_draw_icons64(int selected) {
         } else {
             draw_folder_glyph64(x, y, DOPS_ICON_W, t);
         }
+        // ★ v0.12.13：标签先**按整字符**截到格内可用宽度，底板与文字共用同一个 tx/tw ——
+        //   这样"底板画到哪"和"脏区盖到哪"是同一条尺子（旧实现用原始 tw，汉字名字必然越界）。
         const char* nm = item_name_of(g_items[i]);
-        const int tw = p2ui_text_w64(nm);
+        char lb[80];
+        dops_fit_label64(nm, DOPS_LABEL_MAX_W, lb, (int)sizeof(lb));
+        const int tw = p2ui_text_w64(lb);
         int tx = x + (DOPS_ICON_W - tw) / 2;
         if (tx < 0) tx = 0;
         const uint32_t plate = t->dark ? rgb(0, 0, 0) : rgb(255, 255, 255);
-        gfx64_fill_round64(x + (DOPS_ICON_W - tw) / 2 - 4, y + DOPS_ICON_W + 1, tw + 8, 18,
-                           THEME64_R_BUTTON, plate, 150);
-        p2ui_text64(tx, y + DOPS_ICON_W + 3, nm, t->icon_txt);
+        gfx64_fill_round64(tx - 4, y + DOPS_ICON_W + 1, tw + 8, 18, THEME64_R_BUTTON, plate, 150);
+        p2ui_text64(tx, y + DOPS_ICON_W + 3, lb, t->icon_txt);
     }
 }
 
@@ -2053,12 +2132,19 @@ static void menu_action(int idx) {
                  *   成功就重扫目录，让图标来自目录而不是内存表。 */
                 char uniq[DESKDIR_NAME_MAX + 1];
                 char full[DESKOPS_LINK_PATH_MAX];
-                const char* base = gui64_tr("New folder", "新建文件夹");
+                uniq[0] = 0;
+                full[0] = 0;                                        // ★ v0.12.13：失败路径上日志不会打出未初始化字节
+                const char* base = gui64_tr("NewFolder", "新建文件夹");
                 const char* dir = deskdir64_dir64();
                 const int slot = deskdir64_slot64();
                 int rc = -1;
-
+                // ★ v0.12.13：失败原因不再静默。根因：这一整段以前无论怎么失败都只打 rc=65535，
+                //   用户/验收都看不出"是名字被拒、卷不可用、还是只读/权限"。现在把原因枚举写进同一行日志
+                //   （格式是**追加字段**，既有 grep 的前缀一个字节都不变）。
+                const char* nf_why = "ok";
                 if (deskdir64_unique_name64(base, uniq, (int)sizeof(uniq)) == 0) {
+                    nf_why = "unique-name-failed";              // 99 个候选名都撞了（绝不覆盖）
+                } else {
                     s_cpy(full, dir, (int)sizeof(full));
                     int n = 0; while (full[n]) n++;
                     if (n > 0 && full[n - 1] != '/' && n < (int)sizeof(full) - 1) { full[n++] = '/'; full[n] = 0; }
@@ -2072,7 +2158,14 @@ static void menu_action(int idx) {
                         rc = vfs64_mkdir64(full);
                     }
                     if (rc == 0) {
+                        nf_why = "ok";
                         desk_sync64("newfolder");            /* 目录已变 -> 立刻重建文件项 */
+                    } else if (rc == -VFS64_EACCES) {
+                        nf_why = "perm-denied";             // 权限错（vfs64 已打 [PERM64] deny 行）
+                    } else if (rc == -1) {
+                        nf_why = "bad-name-or-parent";      // 名字非法 / 父目录不存在 / 已存在（vfs64 已打 path bad 行）
+                    } else {
+                        nf_why = "vfs-error";
                     }
                 }
                 dbg64_line_begin64();
@@ -2082,6 +2175,9 @@ static void menu_action(int idx) {
                 dbg64_str(full);
                 dbg64_str(" rc=");
                 dbg64_dec((uint64_t)(uint32_t)(rc < 0 ? 0xFFFFu : (uint32_t)rc));
+                // ★ v0.12.13：失败的**原因枚举**（新增字段，放在既有字段之后，前缀格式不变）
+                dbg64_str(" why=");
+                dbg64_str(nf_why);
                 dbg64_str(" persisted=1 real=1 files=");
                 dbg64_dec((uint64_t)deskdir64_count64());
                 dbg64_nl();
@@ -2091,7 +2187,7 @@ static void menu_action(int idx) {
                     why = "folder created on volume";
                 } else {
                     done = "0";
-                    why = "mkdir failed (see rc)";
+                    why = nf_why;                                // 外层 menu action 行也带上同一个原因
                 }
                 break;
             }
@@ -2198,6 +2294,14 @@ void desktopops64_selbox_begin64(int x, int y) {
     g_sel_x1 = x; g_sel_y1 = y;
     g_sel_sel = -1;
     g_sel_logged = 0;
+    g_sel_pvalid = 0;                                  // ★ v0.12.13：新的一次框选，没有"上一帧矩形"
+}
+// ★ v0.12.13：旧框与新框**一起**标脏（带同样的 3px 外扩），并记下这一帧的框给下一帧用
+static void selbox_dirty_swap(int bx, int by, int bw, int bh) {
+    if (g_sel_pvalid) gui64_dirty(g_sel_px - 3, g_sel_py - 3, g_sel_pw + 6, g_sel_ph + 6);   // 旧框：擦
+    gui64_dirty(bx - 3, by - 3, bw + 6, bh + 6);                                             // 新框：画
+    g_sel_px = bx; g_sel_py = by; g_sel_pw = bw; g_sel_ph = bh;
+    g_sel_pvalid = 1;
 }
 static int sel_recompute(void) {
     int sel = -1;
@@ -2213,7 +2317,7 @@ int desktopops64_selbox_update64(int x, int y) {
     sel_recompute();
     int bx, by, bw, bh;
     desktopops64_selbox_rect64(&bx, &by, &bw, &bh);
-    gui64_dirty(bx - 3, by - 3, bw + 6, bh + 6);
+    selbox_dirty_swap(bx, by, bw, bh);                 // ★ v0.12.13：旧框与新框一起标脏（原来只脏新框）
     // 玻璃选择框的第一帧就打出几何证据（边缘可见 + 框内 alpha=0）
     if (!g_sel_logged && bw > 0 && bh > 0) {
         g_sel_logged = 1;
@@ -2259,7 +2363,11 @@ void desktopops64_selbox_end64() {
     dbg64_nl();
     g_sel_active = 0;
     g_sel_sel = -1;
+    // ★ v0.12.13：收尾要把**上一帧的框**和最后一帧的框都擦掉（原来只擦最后一个矩形，
+    //   前面几帧的边线就留在屏幕上了 —— 这正是"框选拖影"最容易被看见的一帧）。
+    if (g_sel_pvalid) gui64_dirty(g_sel_px - 3, g_sel_py - 3, g_sel_pw + 6, g_sel_ph + 6);
     gui64_dirty(bx - 3, by - 3, bw + 6, bh + 6);
+    g_sel_pvalid = 0;
 }
 
 // 圆角矩形内部判定（px,py 相对矩形左上角；用于"只画边框环"）

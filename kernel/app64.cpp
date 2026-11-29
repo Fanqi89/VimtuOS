@@ -526,7 +526,9 @@ static const AppRegRec64 kBuiltinApps64[] = {
     { "关于",       "About VimtuOS",  "builtin:about",    "about",       "about version",                 APP_ID_ABOUT,    1, 0, 0, 0 },
     { "回收站",     "Recycle Bin",    "builtin:recycle",  "recycle",     "recycle trash bin",             APP_ID_RECYCLE,  1, 0, 0, 0 },
     // 用户态程序（卷里的文件；不是内核窗口）——"内置软件"也有注册表条目，开始菜单必须能看到
-    { "商店",       "App Store",      "/bin/store",       "plus",        "store shop vpkg appstore",      -1,              1, 0, 0, 0 },
+    // ★ v0.12.13：/bin/store（旧应用商店）已按用户要求**删除**，这条注册表项一并去掉；
+    //   否则开始菜单/搜索还会列出可点但必然启动失败的"商店"。
+    //   包的安装能力仍在：/bin/vpkg（命令行），以及由同一份字节派生的 /usr/bin/dpkg、/usr/bin/apt。
     { "文本编辑器", "Text Editor",    "/bin/edit",        "files",       "edit editor text file tcc",     -1,              1, 0, 0, 0 },
     { "网络工具",   "Network Tools",  "/bin/netd",        "globe",       "netd network dhcp dns tcp",     -1,              1, 0, 0, 0 },
 };
@@ -899,8 +901,10 @@ int app64_boot_seed_shortcuts64() {
           "name=MicroPython\nen=MicroPython\nexec=/bin/mp\nicon=terminal\n" },
         { "/apps/text-editor.lnk",
           "name=文本编辑器\nen=Text Editor\nexec=/bin/edit\nicon=files\n" },
-        { "/apps/app-store.lnk",
-          "name=商店\nen=App Store\nexec=/bin/store\nicon=plus\n" },
+        // ★ v0.12.13：/apps/app-store.lnk 那条种子快捷方式随旧应用商店一起删除
+        //   （旧应用商店 /bin/store 已按用户要求下线）。注意：已经装好的老盘上这张
+        //   .lnk 文件还在（快捷方式文件是唯一真源），但 /bin/store 不存在 ——
+        //   点击会走既有的"找不到可执行文件"失败路径并如实打点，不会静默无反应。
     };
     int wrote = 0, kept = 0;
     panic64_watchdog_pause64();

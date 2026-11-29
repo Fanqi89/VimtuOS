@@ -840,9 +840,12 @@ def main():
         seg, m = open_item("setup.deb", wait=3.0)
         check("② setup.deb -> route=deb", m is not None and m.group(2) == "deb",
               m.group(0) if m else "")
-        sp = vm.wait_re(r"\[UI\] explorer route spawn app=/bin/store pid=(\d+)", 25,
+        # ★ v0.12.13（需求变更，判据同步改、强度不降）：用户要求删除旧应用商店，
+        #   /bin/store 已不存在，.deb 改拉起仍在的命令行包管理器 /bin/vpkg。
+        #   断言强度不变 —— 仍必须真的起一个进程并打出 pid。
+        sp = vm.wait_re(r"\[UI\] explorer route spawn app=/bin/vpkg pid=(\d+)", 25,
                         since=n_before)
-        check("② .deb 真拉起包管理器 /bin/store（pid）", sp is not None, sp.group(0) if sp else "")
+        check("② .deb 真拉起包管理器 /bin/vpkg（pid）", sp is not None, sp.group(0) if sp else "")
 
         log = vm.log()
         for needle in ("PANIC", "TRIPLE FAULT", "FAILED mask="):

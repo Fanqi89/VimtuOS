@@ -20,7 +20,10 @@
 //   [LOCK64] lock screen shown time=HH:MM date=YYYY-MM-DD weekday=星期N blur_bg=0
 //   [LOCK64] lock text time_ink=72px time_box=x,y,w,h date_ink=18px date_box=x,y,w,h
 //   [LOCK64] bg tile x=<..> y=<..> wh=32x32 var=<n> src=wall-surface blur=0 (sharp)
-//   [LOCK64] wall src=<desc> lock_mode=<n> desktop_mode=<m> applied=<n|m> screen=WxH
+//   [LOCK64] wall src=<own|builtin> path=<-|vfs 路径> lock_mode=<n> desktop_mode=<m> applied=<n> screen=WxH src_wh=WxH px_bytes=<n> builds=<n> ms=<n>
+//     ★ v0.12.13：src=own = 用了锁屏**自己**的壁纸路径（配置键 ui.wall.lock_path），src=builtin = 内置兜底渐变；
+//     applied 现在真的是"锁屏实际用的适应模式"（旧版只是把 lock_mode/desktop_mode 打出来，锁屏永远用桌面那张面）。
+//     这一行由 lock_wall_build64() 在**每次重建**（路径/模式/分辨率/主题变化）时打。
 //   [LOCK64] userlist n=<n> names=A,B root=hidden=1 sel=0
 //   [LOCK64] avatar user=A src=builtin:1 (procedural)
 //   [LOCK64] auto login user=A delay=8000ms (ui.login.auto=1; set 0 to require a key/click)
@@ -74,3 +77,9 @@ int locklogin64_layer64(const uint32_t** snap, const uint32_t** bg,
                         int* x, int* y, int* w, int* h);
 // 纯逻辑自检（几何/动效区间/用户列表过滤；不建窗口、不碰盘）
 int  locklogin64_selftest64();
+
+// ★ v0.12.13：头像缓存失效。设置了新头像（设置页保存头像 / 换头像）之后**必须**调一次：
+//   清空锁屏与登录界面的头像解码缓存（g_av_cache），下次绘制重新解码。
+//   不调的话锁屏会继续用旧头像的解码结果 —— 用户看到的就是"新头像没生效"。
+//   语义只做"丢掉"，不预解码（换头像那一刻可能根本不在锁屏/登录界面）。
+void lk_avatar_cache_invalidate64();

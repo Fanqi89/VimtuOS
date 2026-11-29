@@ -24,6 +24,8 @@
 #include "mem_64.h"
 #include "icons64.h"        // ★ 本批：外置图标包（真图标）；取不到就回落下面的程序化线性图标
 #include "app64.h"          // ★ 应用注册表（/etc/apps.json）：开始菜单的应用列表从它构建
+// ★ v0.12.13：开始菜单头像要显示**真头像** —— 需要图片解码层（PNG/JPEG/BMP/GIF，解码期缩放）
+#include "img64.h"
 
 // ==================== 小工具（内核里没有 libc）====================
 static int s_len(const char* s) { int n = 0; while (s && s[n]) n++; return n; }
@@ -1287,28 +1289,106 @@ void startmenu64_win_key_toggle64() {
 }
 
 // ==================== 绘制 ====================
+// ★ v0.12.13：开始菜单头像显示**真头像**（用户需求）
+//   根因：旧 draw_avatar64() 完全不解码 u->avatar，永远画渐变圆 + 用户名首字母 ——
+//   用户设了头像，锁屏/登录界面已经是真图，只有开始菜单这里是假的。
+//   现在：有头像路径 -> img64 解码（fit 到 THEME64_SM_AVATAR = 30，直径 30 的小图）-> 圆形裁剪 +
+//   逐像素 gfx64_blend64 贴上去（写法与 locklogin64.cpp 的 avatar_draw64 一致）；
+//   无路径 / 解码失败 -> 保持原渐变 + 首字母。小图**有缓存**，不每帧解码。
+#define SM_AV_PATH_MAX 128
+struct SmAvCache64 {
+    uint32_t* src;                     // 解码后的源（AARRGGBB），sw x sh；由本缓存持有
+    int sw, sh;
+    int ok;                            // 1 = 解码成功
+    char path[SM_AV_PATH_MAX];         // 缓存键：头像字符串（开始菜单只画会话用户一个头像，单槽够）
+};
+static SmAvCache64 g_sm_av;
+// 按请求直径缩放用的一次性缓冲：30*30*4 = 3,600 B（只分配一次，不是每帧）
+static uint32_t* g_sm_av_scratch = nullptr;
+
+static int s_same(const char* a, const char* b) {
+    int i = 0;
+    if (!a || !b) return 0;
+    while (a[i] && b[i]) { if (a[i] != b[i]) return 0; i++; }
+    return a[i] == b[i];
+}
+
+// 取该用户头像的 d x d 像素（AARRGGBB）；返回 nullptr = 没有可用图片（调用方画渐变 + 首字母）
+static uint32_t* sm_avatar_px64(const User64Entry* u, int d) {
+    if (!u || !u->avatar[0] || s_same(u->avatar, "builtin")) return nullptr;
+    if (d <= 0 || d > THEME64_SM_AVATAR) return nullptr;      // 缩放缓冲按头像直径分配，超了不画
+    if (!s_same(g_sm_av.path, u->avatar)) {
+        // 键变了（换了用户 / 换了头像）：旧内容作废，重新解码一次
+        if (g_sm_av.src) { kfree_64(g_sm_av.src); g_sm_av.src = nullptr; }
+        g_sm_av.sw = g_sm_av.sh = 0;
+        g_sm_av.ok = 0;
+        s_copy(g_sm_av.path, u->avatar, (int)sizeof(g_sm_av.path));
+        Img64 im{};
+        // 解码期缩放：源图再大，内存也只跟 THEME64_SM_AVATAR 有关（<= 30*30*4 = 3,600 B）
+        if (img64_load_vfs_fit64(u->avatar, THEME64_SM_AVATAR, &im) == 0 &&
+            im.px && im.w > 0 && im.h > 0) {
+            g_sm_av.src = im.px;                      // 接管所有权
+            g_sm_av.sw = im.w; g_sm_av.sh = im.h;
+            g_sm_av.ok = 1;
+            im.px = nullptr; im.owned = 0;            // 别让 img64_free64 二次释放
+        }
+        img64_free64(&im);
+        lg("avatar img=", g_sm_av.path, -1, g_sm_av.ok ? " decoded=1" : " decoded=0 (builtin fallback)");
+    }
+    if (!g_sm_av.ok || !g_sm_av.src) return nullptr;
+    if (!g_sm_av_scratch) {
+        g_sm_av_scratch = (uint32_t*)kmalloc_64((uint64_t)THEME64_SM_AVATAR * THEME64_SM_AVATAR * 4u);
+        if (!g_sm_av_scratch) return nullptr;
+    }
+    Img64 s{};
+    s.px = g_sm_av.src; s.w = g_sm_av.sw; s.h = g_sm_av.sh; s.owned = 0;   // 只读视图
+    img64_scale64(&s, g_sm_av_scratch, d, d);
+    return g_sm_av_scratch;
+}
+
 static void draw_avatar64(int x, int y, int d) {
     const Theme64Tokens* t = theme64_tokens64();
     const int r = d / 2;
     const int cx = x + r, cy = y + r;
-    p2ui_fill_circle64(cx, cy, r, t->grad_a, 255);      // 头像不投影（需求没要求，省一个阴影 mask 键）
-    // 上亮下暗的柔光（两段渐变圆）
-    p2ui_fill_circle64(cx, cy - 2, r - 2, t->grad_b, 90);
-    p2ui_ring64(cx, cy, r, 1, 0xFFFFFFu, THEME64_A_EDGE);
     const User64Entry* u = userdb64_gui_user64();
     if (!u) u = userdb64_session_user64();
-    if (u && u->name[0]) {
-        char one[8];
-        int n = 0;
-        const unsigned char ch = (unsigned char)u->name[0];
-        int bytes = 1;
-        if (ch >= 0xF0) bytes = 4; else if (ch >= 0xE0) bytes = 3; else if (ch >= 0xC0) bytes = 2;
-        for (int i = 0; i < bytes && u->name[i] && n < 7; i++) one[n++] = u->name[i];
-        one[n] = 0;
-        const int tw = p2ui_text_w64(one);
-        const int lh = p2ui_line_h64();
-        p2ui_text64(cx - tw / 2, cy - lh / 2, one, rgb(255, 255, 255));
+    const uint32_t* av = sm_avatar_px64(u, d);
+    if (!av) {
+        // 兜底：程序化渐变圆 + 用户名首字母（没有头像 / 解码失败时的行为，与旧版一致）
+        p2ui_fill_circle64(cx, cy, r, t->grad_a, 255);      // 头像不投影（需求没要求，省一个阴影 mask 键）
+        // 上亮下暗的柔光（两段渐变圆）
+        p2ui_fill_circle64(cx, cy - 2, r - 2, t->grad_b, 90);
+        p2ui_ring64(cx, cy, r, 1, 0xFFFFFFu, THEME64_A_EDGE);
+        if (u && u->name[0]) {
+            char one[8];
+            int n = 0;
+            const unsigned char ch = (unsigned char)u->name[0];
+            int bytes = 1;
+            if (ch >= 0xF0) bytes = 4; else if (ch >= 0xE0) bytes = 3; else if (ch >= 0xC0) bytes = 2;
+            for (int i = 0; i < bytes && u->name[i] && n < 7; i++) one[n++] = u->name[i];
+            one[n] = 0;
+            const int tw = p2ui_text_w64(one);
+            const int lh = p2ui_line_h64();
+            p2ui_text64(cx - tw / 2, cy - lh / 2, one, rgb(255, 255, 255));
+        }
+        return;
     }
+    // 真头像：圆形裁剪（1px 软边）+ 逐像素混合；有图片就**不再**画首字母（不然就是两层叠在一起）
+    const int r2 = r * r;
+    const int r2o = (r + 1) * (r + 1);
+    for (int j = 0; j < 2 * r; j++) {
+        for (int i = 0; i < 2 * r; i++) {
+            const int ddx = i - r, ddy = j - r;
+            const int dd2 = ddx * ddx + ddy * ddy;
+            if (dd2 > r2o) continue;
+            int a = (dd2 > r2) ? 110 : 255;                 // 1px 软边（避免锯齿）
+            const uint32_t p = av[(uint64_t)j * d + i];
+            a = a * (int)((p >> 24) & 0xFFu) / 255;
+            if (a <= 0) continue;
+            gfx64_blend64(x + i, y + j, p & 0x00FFFFFFu, a);
+        }
+    }
+    p2ui_ring64(cx, cy, r, 1, 0xFFFFFFu, THEME64_A_EDGE);   // 圆形边界（与兜底同一圈）
 }
 
 static void draw_status64() {

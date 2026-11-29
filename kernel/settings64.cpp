@@ -196,8 +196,15 @@ enum {
     CID_DOCK_LEN = 110, CID_DOCK_ICON = 111, CID_DOCK_GAP = 112, CID_DOCK_RESET = 113,
     CID_FONT_BASE = 120,           // 120..122 = 三档字号
     CID_NET_REFRESH = 130,
-    CID_AVATAR_BASE = 140,         // 140..142 = 三个内置头像
-    CID_AVATAR_FIELD = 145, CID_AVATAR_APPLY = 146, CID_AVATAR_PRESET = 147,
+    // ★ v0.12.13：旧"3 个内置头像"（140..142）与"PNG 预设头像循环"（147）**整套删除** ——
+    //   需求：用户要"删除我们在设置中的旧用户头像预设"。头像改成缩略图网格点选（见 CID_AVATAR_THUMB_BASE）。
+    CID_AVATAR_FIELD = 145, CID_AVATAR_APPLY = 146,
+    // ★ v0.12.13：Win10 式图片缩略图网格（桌面壁纸 / 锁屏壁纸 / 用户头像 三处，点击即生效）
+    CID_WALL_THUMB_BASE   = 210,   // 210..221 = 桌面壁纸缩略图（THUMB_MAX 张）
+    CID_LOCK_THUMB_BASE   = 240,   // 240..251 = 锁屏壁纸缩略图
+    CID_AVATAR_THUMB_BASE = 260,   // 260..271 = 头像缩略图
+    // ★ v0.12.13：独立锁屏壁纸路径（与桌面壁纸完全独立）
+    CID_LOCKWALL_FIELD = 230, CID_LOCKWALL_APPLY = 231, CID_LOCKWALL_BUILTIN = 232,
     CID_UNAME_FIELD = 150, CID_UNAME_APPLY = 151,
     CID_PW_FIELD = 160, CID_PW_APPLY = 161, CID_PW_CLEAR = 162,
     CID_HW_CHECK = 170, CID_HW_BACK = 171,
@@ -628,16 +635,6 @@ static void draw_theme_tile(int x, int y, int w, int h, int theme_id) {
     ui_text(x + 6, y + h - 17, theme64_name64(theme_id), sel ? t->accent : t->text);
 }
 
-// 头像预览（三个内置头像 = 程序化圆底 + 人形线性图标；选中 = 强调色圆环）
-static void draw_avatar(int cx, int cy, int d, int kind, bool sel, int cid) {
-    const Theme64Tokens* t = tk64();
-    const uint32_t base = (kind == 0) ? t->accent : (kind == 1 ? t->accent2 : t->grad_a);
-    if (sel) p2ui_fill_circle64(UIX(cx), UIY(cy), d / 2 + 4, t->accent, 110);
-    if (g_hover == cid) p2ui_ring64(UIX(cx), UIY(cy), d / 2 + 2, 2, t->accent, 160);
-    if (g_press == cid) p2ui_fill_circle64(UIX(cx), UIY(cy), d / 2, press_tint(), 40);
-    p2ui_fill_circle64(UIX(cx), UIY(cy), d / 2, base, 255);
-    p2ui_icon64(P2UI_ICON_PERSON, UIX(cx - d * 22 / 100), UIY(cy - d * 20 / 100), d * 44 / 100, 0xFFFFFFu, 235);
-}
 
 // ==================== 分辨率 / 缩放（保留既有真行为） ====================
 static int res_sel_from_actual() {
@@ -782,7 +779,9 @@ void settings64_sync_user_prefs64(int theme_id, int lock_mode) {
     if (theme_id < 0 && lock_mode < 0) return;
     set_cur_user_theme64(theme_id, lock_mode);
 }
-// ==================== ★ v0.5.8：预设壁纸 / 预设头像（扫目录循环切换）====================
+// ==================== ★ v0.5.8：预设壁纸（扫目录循环切换）====================
+// ★ v0.12.13：**预设头像的循环按钮与枚举已整套删除**（用户要求删掉旧头像预设）——本节的
+//   avatar 只是历史注释；头像现在走下面的"Win10 式缩略图网格"，三处共用同一套目录枚举。
 // 目录规范（用户点名）：/Wallpapers = 预设壁纸、/Avatars = 预设头像，**两者分开**。
 // 改动前两个"预设"按钮都写死 /logo/kaisi.png —— 同一个文件既是壁纸又是头像，语义混在一起，
 static int  avatar_apply(const char* src, bool from_file);    // 定义在后面（头像一节）；1=应用成功
@@ -817,29 +816,12 @@ static int preset_collect64(const char* dir, char names[][VFS64_NAME_MAX + 1], i
 // 预设张数缓存：-1 = 还没数过（切到对应页 / 每次点完预设就作废重数）。
 // 为什么缓存：preset_collect64 是逐条 vfs64_list64，放在每帧绘制里会把帧时间拖长。
 static int g_wall_n = -1;
-static int g_av_n   = -1;
-// ★ 让这两个缓存**可以被作废**：旧版只在第一次绘制设置页时数一次，之后永远用缓存值 ——
+// ★ v0.12.13：缩略图缓存的前向声明（定义在本文件"Win10 式缩略图"一节；进入/切页时作废重核）
+static void thumb_refresh64();
+// ★ 让缓存**可以被作废**：旧版只在第一次绘制设置页时数一次，之后永远用缓存值 ——
 //   要是那一刻系统卷还没挂上（或枚举临时失败），界面就永久显示 "0 张"，没有任何自愈路径。
 //   现在每次进入/切换设置页都重数（见 draw_settings 里的 view page 去重块）。
-static void preset_invalidate64() { g_wall_n = -1; g_av_n = -1; }
-static int preset_count64(const char* dir) {
-    static char names[PRESET_MAX][VFS64_NAME_MAX + 1];
-    const int n = preset_collect64(dir, names, PRESET_MAX);
-    // 打点：只在真扫描时写（缓存命中不走这里）。用户报 "/Wallpapers, 0 张" 时，
-    // 这一行能一眼区分 "目录不存在 / 不是目录 / 里面没有图片" 三种情况。
-    const char* why = "ok";
-    Vfs64Info64 inf{};
-    if (vfs64_stat64(dir, &inf) != 0) why = "dir-missing";
-    else if (inf.type != VFS64_TYPE_DIR) why = "not-a-dir";
-    else if (n == 0) why = "no-images";
-    dbg64_line_begin64();
-    dbg64_str("[SET64] preset scan dir="); dbg64_str(dir);
-    dbg64_str(" n="); dbg64_dec((uint64_t)n);
-    dbg64_str(" verdict="); dbg64_str(why);
-    dbg64_nl();
-    dbg64_line_end64();
-    return n;
-}
+static void preset_invalidate64() { g_wall_n = -1; thumb_refresh64(); }
 
 static void preset_join64(const char* dir, const char* nm, char* out, int cap) {
     int i = 0;
@@ -911,6 +893,344 @@ static int preset_count_wall64(void) {
     return n;
 }
 
+// ==================== ★ v0.12.13：Win10 式图片缩略图（桌面壁纸 / 锁屏壁纸 / 用户头像 三处共用）====================
+// 需求来源（用户原文）："在锁屏壁纸和桌面壁纸还有用户头像设置那添加和 windows 10 一样的图片预览，
+//   而且点击就能更换壁纸或用户头像的功能"；同时要求"删除我们在设置中的旧用户头像预设"。
+// 根因：旧实现只有两个"循环切换"按钮（wall_preset_cycle / avatar_preset_cycle）+ 3 个程序化内置头像 ——
+//   用户看不到候选图，也不知道点一下会换成哪一张。这里把 wall_preset_cycle 里的**目录枚举**抽成
+//   wall_enum_paths()，三处页面共用同一份候选清单 + 同一份缩略图缓存，点 tile 即生效（不需要再按应用）。
+//
+// 渲染约束（gfx64 只有单像素 gfx64_blend64，没有贴图原语）：blit_rgba64() 在本文件里逐像素混合；
+//   缩略图在**解码期**就缩到 96px 内并中心裁剪成 96×96 缓存 —— 绝不每帧重解码。
+//   为什么是硬要求：卡片级毛玻璃一次就要 5s+（desktop64_test 实测触发看门狗 PANIC），
+//   每帧解码 12 张 1920×1080 PNG 只会更糟。
+// 内存：每槽 96×96×4 = 36,864 B + 路径/字段 ≈ 37 KB，THUMB_MAX = 12 槽 ≈ 437 KB（BSS，不进栈）。
+// 解码预算：每帧最多 1 张（见 draw_page 的 g_thumb_budget），解不完的下一帧继续（set_tick 里请求重绘）。
+#define THUMB_MAX   12                // 最多 12 张候选（4 列 × 3 行）
+#define THUMB_SIDE  96                // 缩略图边长（= img64 解码期上限）
+#define THUMB_LABEL 18                // tile 底部文件名行高
+#define THUMB_PAD   8
+#define THUMB_TILE_H (THUMB_SIDE + THUMB_PAD + THUMB_LABEL + 6)
+
+static void s_cpy64(char* dst, const char* src, int cap) {
+    int i = 0;
+    for (; src && src[i] && i < cap - 1; i++) dst[i] = src[i];
+    dst[i] = 0;
+}
+static bool s_prefix64(const char* s, const char* p) {
+    int i = 0;
+    if (!s) return false;
+    for (; p[i]; i++) if (s[i] != p[i]) return false;
+    return true;
+}
+static uint32_t mix_rgb64(uint32_t a, uint32_t b, int t) {
+    if (t < 0) t = 0;
+    if (t > 255) t = 255;
+    const uint32_t r = (((a >> 16) & 0xFF) * (uint32_t)(255 - t) + ((b >> 16) & 0xFF) * (uint32_t)t) / 255u;
+    const uint32_t g = (((a >> 8) & 0xFF) * (uint32_t)(255 - t) + ((b >> 8) & 0xFF) * (uint32_t)t) / 255u;
+    const uint32_t bl = ((a & 0xFF) * (uint32_t)(255 - t) + (b & 0xFF) * (uint32_t)t) / 255u;
+    return (r << 16) | (g << 8) | bl;
+}
+
+// 候选图片路径（壁纸页 / 锁屏壁纸 / 头像页共用）：Pictures ∪ /System/themes/wallpapers，按名字去重。
+// 与原 wall_preset_cycle 里那套枚举逐字节同一口径（preset_collect2 + preset_resolve64）。
+static int wall_enum_paths(const char** out, int max) {
+    static char paths[THUMB_MAX][CFG64_STR_MAX];
+    static char names[PRESET_MAX][VFS64_NAME_MAX + 1];
+    if (max > THUMB_MAX) max = THUMB_MAX;
+    char pics[CFG64_STR_MAX];
+    preset_pics_dir64(pics, (int)sizeof(pics));
+    int n = preset_collect2(pics, WALL_SYS_DIR64, names, max);
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++) {
+        preset_resolve64(names[i], WALL_SYS_DIR64, paths[i], CFG64_STR_MAX);
+        out[i] = paths[i];
+    }
+    return n;
+}
+
+// 头像候选 = 同一批壁纸图（用户实际就是从壁纸目录挑）+ /System/themes/avatars（目录还在就一并列出）
+static int avatar_enum_paths(const char** out, int max) {
+    static char paths[THUMB_MAX][CFG64_STR_MAX];
+    const char* base[THUMB_MAX];
+    if (max > THUMB_MAX) max = THUMB_MAX;
+    int n = wall_enum_paths(base, max);
+    for (int i = 0; i < n; i++) s_cpy64(paths[i], base[i], CFG64_STR_MAX);
+    static char avn[PRESET_MAX][VFS64_NAME_MAX + 1];
+    const int m = preset_collect64(AVATAR_SYS_DIR64, avn, PRESET_MAX);
+    for (int i = 0; i < m && n < max; i++) {
+        char p[CFG64_STR_MAX];
+        preset_join64(AVATAR_SYS_DIR64, avn[i], p, (int)sizeof(p));
+        bool dup = false;
+        for (int k = 0; k < n; k++) if (s_eq(paths[k], p)) { dup = true; break; }
+        if (dup) continue;
+        s_cpy64(paths[n], p, CFG64_STR_MAX);
+        out[n] = paths[n];
+        n++;
+    }
+    for (int i = 0; i < n; i++) out[i] = paths[i];
+    return n;
+}
+
+// 缩略图缓存槽：缓存失效判据 = 路径字符串 + 文件大小（vfs64_stat64 的 size）。
+struct Thumb64 {
+    char     path[CFG64_STR_MAX];
+    uint32_t fsize;                        // 0 = 文件当时不存在
+    int      ok;                           // 1 = px 里是有效的 96×96 缩略图
+    int      tried;                        // 解码失败过 -> 不再每帧重试（否则会无限重绘空转）
+    uint32_t px[THUMB_SIDE * THUMB_SIDE];  // 0xAARRGGBB（与 img64 的像素格式一致）
+};
+static Thumb64 g_thumb[THUMB_MAX];
+static int g_thumb_n = 0;                  // 已用的槽数（只增；查找按 path 命中）
+static int g_thumb_budget = 0;             // 本帧还能解码几张（draw_page 每帧重置为 1）
+static int g_thumb_more = 0;               // 还有没解出来的 -> set_tick 继续请求重绘
+
+// 进入/切换页面时核一遍缓存（路径 + 文件大小）：文件被换掉/删掉 -> 作废，下一帧重解。
+static void thumb_refresh64() {
+    for (int i = 0; i < g_thumb_n; i++) {
+        Vfs64Info64 inf{};
+        const uint32_t sz = (vfs64_stat64(g_thumb[i].path, &inf) == 0) ? (uint32_t)inf.size : 0u;
+        if (sz == 0 || sz != g_thumb[i].fsize) {
+            g_thumb[i].ok = 0;
+            g_thumb[i].tried = 0;
+            g_thumb[i].fsize = sz;
+        }
+    }
+    g_thumb_more = 1;                      // 让下一帧再画一次（失效项会在这帧重新解码）
+}
+
+// 解码并"等比铺满"裁剪成 96×96（取源图中心正方形）写进 dst；返回 1 = 成功。
+// 抽成独立函数是为了给"头像预览"留一条**专用槽**（见 avatar_preview_px64）：
+//   网格的 12 个槽可能被壁纸占满，但用户手输的自定义头像路径必须能显示，不能被挤掉。
+static int thumb_decode_into64(const char* path, uint32_t* dst) {
+    if (!path || !path[0] || !dst) return 0;
+    Img64 im{};
+    if (img64_load_vfs_fit64(path, THUMB_SIDE, &im) != 0 || !im.px || im.w <= 0 || im.h <= 0) return 0;
+    const int cw = (im.w < im.h) ? im.w : im.h;
+    const int ox = (im.w - cw) / 2, oy = (im.h - cw) / 2;
+    for (int y = 0; y < THUMB_SIDE; y++) {
+        const int sy = oy + (y * cw) / THUMB_SIDE;
+        for (int x = 0; x < THUMB_SIDE; x++) {
+            const int sx = ox + (x * cw) / THUMB_SIDE;
+            uint32_t c = im.px[(uint64_t)sy * (uint64_t)im.w + (uint64_t)sx];
+            if ((c >> 24) == 0) c = 0xFF14181Eu;      // 全透明像素垫深色底（否则 tile 上出现空洞）
+            dst[y * THUMB_SIDE + x] = c;
+        }
+    }
+    img64_free64(&im);
+    return 1;
+}
+static int thumb_decode64(const char* path, Thumb64* t) {
+    t->ok = thumb_decode_into64(path, t->px);
+    return t->ok;
+}
+
+// 头像预览专用槽（路径 + 文件大小做失效判据；解码也吃每帧 1 张的预算，不让单帧解两张）
+static char     g_avp_path[CFG64_STR_MAX];
+static uint32_t g_avp_size = 0xFFFFFFFFu;
+static int      g_avp_ok = 0;
+static uint32_t g_avp_px[THUMB_SIDE * THUMB_SIDE];
+static int avatar_preview_px64(const char* path, const uint32_t** out) {
+    if (!path || !path[0] || !out) return 0;
+    Vfs64Info64 inf{};
+    const uint32_t sz = (vfs64_stat64(path, &inf) == 0) ? (uint32_t)inf.size : 0u;
+    if (!s_eq(g_avp_path, path) || sz != g_avp_size) {
+        if (sz == 0) { s_cpy64(g_avp_path, path, (int)sizeof(g_avp_path)); g_avp_size = 0; g_avp_ok = 0; return 0; }
+        if (g_thumb_budget <= 0) { g_thumb_more = 1; return 0; }   // 这一帧预算用完了，下一帧再解
+        g_thumb_budget--;
+        s_cpy64(g_avp_path, path, (int)sizeof(g_avp_path));
+        g_avp_size = sz;
+        g_avp_ok = thumb_decode_into64(path, g_avp_px);
+    }
+    if (!g_avp_ok) return 0;
+    *out = g_avp_px;
+    return 1;
+}
+
+// 取一张缩略图；返回 1 = *px_out 指向有效的 96×96 0xAARRGGBB 缓冲。
+// allow_decode = 本帧是否还有解码预算（每帧最多 1 张，见 draw_page）。
+static int thumb_get64(const char* path, const uint32_t** px_out, int allow_decode) {
+    if (!path || !path[0] || !px_out) return 0;
+    for (int i = 0; i < g_thumb_n; i++) {
+        Thumb64* t = &g_thumb[i];
+        if (!s_eq(t->path, path)) continue;
+        if (t->ok) { *px_out = t->px; return 1; }
+        if (t->tried) return 0;                       // 解码失败过：不再重试，也不再请求重绘
+        if (!allow_decode || g_thumb_budget <= 0) { g_thumb_more = 1; return 0; }
+        g_thumb_budget--;
+        t->tried = 1;
+        if (thumb_decode64(path, t)) { *px_out = t->px; return 1; }
+        return 0;
+    }
+    if (g_thumb_n >= THUMB_MAX) return 0;             // 槽满：如实不显示（不影响其他 tile）
+    Thumb64* t = &g_thumb[g_thumb_n++];
+    s_cpy64(t->path, path, (int)sizeof(t->path));
+    Vfs64Info64 inf{};
+    t->fsize = (vfs64_stat64(path, &inf) == 0) ? (uint32_t)inf.size : 0u;
+    t->ok = 0;
+    t->tried = 0;
+    if (!allow_decode || g_thumb_budget <= 0) { g_thumb_more = 1; return 0; }
+    g_thumb_budget--;
+    t->tried = 1;
+    if (thumb_decode64(path, t)) { *px_out = t->px; return 1; }
+    return 0;
+}
+
+// 把任意尺寸的 0xAARRGGBB 位图最近邻缩放到 w×h 贴到 (x,y)（局部坐标，走 UIX/UIY）。
+// r > 0 = 圆角蒙版（r = w/2 且 w==h 时正好是圆形）；像素逐点 gfx64_blend64（gfx64 没有贴图原语）。
+static void blit_rgba64(int x, int y, int w, int h, const uint32_t* px, int sw, int sh, int r) {
+    if (!px || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return;
+    const int rmax = ((w < h) ? w : h) / 2;
+    if (r > rmax) r = rmax;
+    for (int j = 0; j < h; j++) {
+        const int sy = (h == sh) ? j : (j * sh) / h;
+        for (int i = 0; i < w; i++) {
+            if (r > 0) {
+                int dx = -1, dy = -1;
+                if (i < r && j < r) { dx = r - 1 - i; dy = r - 1 - j; }
+                else if (i >= w - r && j < r) { dx = i - (w - r); dy = r - 1 - j; }
+                else if (i < r && j >= h - r) { dx = r - 1 - i; dy = j - (h - r); }
+                else if (i >= w - r && j >= h - r) { dx = i - (w - r); dy = j - (h - r); }
+                if (dx >= 0 && dy >= 0 && dx * dx + dy * dy > r * r) continue;
+            }
+            const int sx = (w == sw) ? i : (i * sw) / w;
+            const uint32_t c = px[(uint64_t)sy * (uint64_t)sw + (uint64_t)sx];
+            const int a = (int)(c >> 24);
+            if (a <= 0) continue;
+            gfx64_blend64(UIX(x + i), UIY(y + j), c & 0x00FFFFFFu, a);
+        }
+    }
+    trk(y + h);
+}
+
+// 一个 Win10 式缩略图磁贴：圆角卡片 + 缩略图（圆角裁剪铺满）+ 悬停/选中描边 + 底部文件名（截断）
+static void draw_thumb_tile(int x, int y, int w, int h, const char* path, bool sel, int cid) {
+    const Theme64Tokens* t = tk64();
+    const bool hov = (g_hover == cid);
+    if (sel) fill_r(x - 2, y - 2, w + 4, h + 4, THEME64_R_CARD + 2, t->accent, 120);
+    else if (hov) fill_r(x - 2, y - 2, w + 4, h + 4, THEME64_R_CARD + 2, t->sel_bg, 140);
+    if (g_press == cid) fill_r(x - 2, y - 2, w + 4, h + 4, THEME64_R_CARD + 2, press_tint(), 55);
+    // 卡片底（先画底再贴图；贴图在底之上、文件名行在贴图之下）
+    fill_r(x, y, w, h, THEME64_R_CARD, t->dark ? t->title_bg : 0xFFFFFFu, 255);
+    const int side = (w - 8 < THUMB_SIDE) ? (w - 8) : THUMB_SIDE;
+    const int ix = x + (w - side) / 2;
+    const int iy = y + THUMB_PAD / 2;
+    const uint32_t* px = nullptr;
+    if (thumb_get64(path, &px, 1) && px) {
+        blit_rgba64(ix, iy, side, side, px, THUMB_SIDE, THUMB_SIDE, 6);
+    } else {
+        fill_r(ix, iy, side, side, 6, t->text_dim, 45);
+        p2ui_icon64(P2UI_ICON_MONITOR, UIX(ix + side / 3), UIY(iy + side / 3),
+                    side / 3, t->text_dim, 180);
+    }
+    // 文件名：只取基名，超出 tile 宽度就截断
+    const char* base = path;
+    for (const char* q = path; q && *q; q++) if (*q == '/') base = q + 1;
+    char nm[40];
+    int n = 0;
+    for (; base[n] && n < (int)sizeof(nm) - 1; n++) nm[n] = base[n];
+    nm[n] = 0;
+    while (n > 0 && ui_w(nm) > w - 10) nm[--n] = 0;
+    ui_text(x + (w - ui_w(nm)) / 2, y + h - THUMB_LABEL + 1, nm, sel ? t->accent : t->text_dim);
+    stroke_r(x, y, w, h, THEME64_R_CARD, sel ? t->accent : t->win_frame, sel ? 255 : THEME64_A_BORDER);
+    if (sel) stroke_r(x + 1, y + 1, w - 2, h - 2, THEME64_R_CARD, t->accent, 120);
+}
+
+// 网格占位高度（卡片高度计算用）：n 张 -> 4 列若干行；空网格也留一行放提示
+static int thumb_grid_h(int n, int card_w) {
+    const int per_row = 4;
+    int rows = (n + per_row - 1) / per_row;
+    if (rows < 1) rows = 1;
+    (void)card_w;
+    return rows * (THUMB_TILE_H + 12) + 8;
+}
+
+// 画一片缩略图网格并登记命中（page/base_id 由调用方给；cur_path = 当前正在用的那张 -> 高亮）
+static int thumb_grid_draw(const Lay* L, int x, int y, int page, int base_id,
+                           const char** paths, int n, const char* cur_path) {
+    const Theme64Tokens* t = tk64();
+    const bool zh = gui64_lang_zh();
+    if (n <= 0) {
+        ui_text(x, y + 4, zh ? "目录里没有可用的图片（PNG/JPEG/BMP/GIF）"
+                             : "no images found (png/jpeg/bmp/gif)", t->text_dim);
+        trk(y + 28);
+        return 0;
+    }
+    const int per_row = 4;
+    const int tw = (L->card_w - 32 - (per_row - 1) * 12) / per_row;
+    for (int i = 0; i < n && i < THUMB_MAX; i++) {
+        const int cx = x + (i % per_row) * (tw + 12);
+        const int cy = y + (i / per_row) * (THUMB_TILE_H + 12);
+        draw_thumb_tile(cx, cy, tw, THUMB_TILE_H, paths[i], s_eq(cur_path, paths[i]), base_id + i);
+        ctl_reg(page, base_id + i, CK_CHOICE, cx, cy, tw, THUMB_TILE_H);
+    }
+    return 1;
+}
+
+// 头像预览圆：有图片路径就逐像素贴（圆形蒙版 = 圆角蒙版 r = 直径/2）；没有就保留
+// "渐变圆 + 用户名首字母"兜底外观（删掉 3 个内置预设后，这是没设头像时的**唯一**外观）。
+static void draw_avatar_preview64(int cx, int cy, int d, const char* path, const char* name) {
+    const Theme64Tokens* t = tk64();
+    int r = d / 2;
+    if (r < 8) r = 8;
+    const uint32_t* px = nullptr;
+    if (path && path[0] && avatar_preview_px64(path, &px) && px) {
+        blit_rgba64(cx - r, cy - r, 2 * r, 2 * r, px, THUMB_SIDE, THUMB_SIDE, r);
+        p2ui_ring64(UIX(cx), UIY(cy), r, 1, t->accent, 170);
+        trk(cy + r);
+        return;
+    }
+    // 兜底：对角渐变圆（Token 的 grad_a -> accent）
+    const int rr = r * r;
+    for (int j = -r; j < r; j++) {
+        for (int i = -r; i < r; i++) {
+            if (i * i + j * j > rr) continue;
+            int tt = ((i + r) * 255) / (2 * r > 0 ? 2 * r : 1);
+            if (tt < 0) tt = 0;
+            if (tt > 255) tt = 255;
+            gfx64_blend64(UIX(cx + i), UIY(cy + j), mix_rgb64(t->grad_a, t->accent, tt), 255);
+        }
+    }
+    p2ui_ring64(UIX(cx), UIY(cy), r, 1, t->accent, 150);
+    trk(cy + r);
+    if (!name || !name[0]) return;
+    // 首字母（UTF-8 多字节按一个字符取）：字形掩码放大后居中贴进圆心
+    char one[8];
+    int n = 0;
+    const unsigned char ch = (unsigned char)name[0];
+    int bytes = 1;
+    if (ch >= 0xF0) bytes = 4; else if (ch >= 0xE0) bytes = 3; else if (ch >= 0xC0) bytes = 2;
+    for (int i = 0; i < bytes && name[i] && n < 7; i++) one[n++] = name[i];
+    one[n] = 0;
+    enum { AMW = 40, AMH = 40 };
+    static uint8_t mask[AMW * AMH];        // 静态 1.6 KB（内核栈小，不能放栈上）
+    font_raster_text64(one, mask, AMW, AMW, AMH);
+    int bx0 = AMW, by0 = AMH, bx1 = -1, by1 = -1;
+    for (int j = 0; j < AMH; j++) {
+        for (int i = 0; i < AMW; i++) {
+            if (!mask[j * AMW + i]) continue;
+            if (i < bx0) bx0 = i;
+            if (i > bx1) bx1 = i;
+            if (j < by0) by0 = j;
+            if (j > by1) by1 = j;
+        }
+    }
+    if (bx1 < bx0 || by1 < by0) return;
+    const int gw = bx1 - bx0 + 1, gh = by1 - by0 + 1;
+    const int target = d * 44 / 100;
+    const int dw = gw * target / gh;
+    if (dw <= 0 || target <= 0) return;
+    const int dx0 = cx - dw / 2, dy0 = cy - target / 2;
+    for (int j = 0; j < target; j++) {
+        const int sy = by0 + (j * gh) / target;
+        for (int i = 0; i < dw; i++) {
+            const int sx = bx0 + (i * gw) / dw;
+            const int a = mask[sy * AMW + sx];
+            if (a > 0) gfx64_blend64(UIX(dx0 + i), UIY(dy0 + j), 0xFFFFFFu, a);
+        }
+    }
+}
+
 // 壁纸：点一次换下一张（目录为空时如实报错，不假装成功）
 static void wall_preset_cycle() {
     static char names[PRESET_MAX][VFS64_NAME_MAX + 1];
@@ -964,52 +1284,6 @@ static void wall_preset_cycle() {
                             : "no preset wallpaper could be loaded", tk64()->accent2);
 }
 
-// 头像：同样按 /Avatars 循环（与壁纸分目录，不再借用 /logo/kaisi.png）
-static void avatar_preset_cycle() {
-    static char names[PRESET_MAX][VFS64_NAME_MAX + 1];
-    const int n = preset_collect64(AVATAR_SYS_DIR64, names, PRESET_MAX);
-    if (n <= 0) {
-        logln("[SET64] avatar preset ok=0 reason=no-presets dir=/System/themes/avatars");
-        msg_set(gui64_lang_zh() ? "没有任何预设头像（/System/themes/avatars 为空）"
-                                : "no preset avatars (/System/themes/avatars is empty)", tk64()->accent2);
-        return;
-    }
-    char cur[CFG64_STR_MAX];
-    cfg64_avatar_path64(cur, (int)sizeof(cur));
-    int start = 0;
-    for (int i = 0; i < n; i++) {
-        char p[CFG64_STR_MAX];
-        preset_join64(AVATAR_SYS_DIR64, names[i], p, (int)sizeof(p));
-        if (s_eq(cur, p)) { start = i; break; }
-    }
-    g_av_n = n;
-    for (int k = 1; k <= n; k++) {
-        const int idx = (start + k) % n;
-        char p[CFG64_STR_MAX];
-        preset_join64(AVATAR_SYS_DIR64, names[idx], p, (int)sizeof(p));
-        dbg64_line_begin64();
-        dbg64_str("[SET64] avatar preset try idx="); dbg64_dec((uint64_t)idx);
-        dbg64_str("/"); dbg64_dec((uint64_t)n);
-        dbg64_str(" name="); dbg64_str(names[idx]);
-        dbg64_nl();
-        dbg64_line_end64();
-        if (avatar_apply(p, true)) {        // 它负责解码校验 + 写 users.db + 打点
-            dbg64_line_begin64();
-            dbg64_str("[SET64] avatar preset idx="); dbg64_dec((uint64_t)idx);
-            dbg64_str(" n="); dbg64_dec((uint64_t)n);
-            dbg64_str(" name="); dbg64_str(names[idx]);
-            dbg64_str(" applied=1\n");
-            dbg64_line_end64();
-            return;
-        }
-    }
-    dbg64_line_begin64();
-    dbg64_str("[SET64] avatar preset ok=0 reason=all-failed n="); dbg64_dec((uint64_t)n);
-    dbg64_nl();
-    dbg64_line_end64();
-    msg_set(gui64_lang_zh() ? "预设头像都读不出来（串口有每张的原因）"
-                            : "no preset avatar could be loaded", tk64()->accent2);
-}
 
 static int avatar_apply(const char* src, bool from_file) {
     char path[USERDB64_PATH_MAX];
@@ -1024,6 +1298,18 @@ static int avatar_apply(const char* src, bool from_file) {
     //   而用户自带的头像里 GIF 很常见；现在交给 img64 按真实内容判（解码失败仍会如实报錯）。
     int w = 0, h = 0;
     if (from_file) {
+        // ★ v0.12.13：空路径要**如实报原因**。原来直接丢给 img64，解码器返回非 0 但
+        //   img64_last_err64() 仍是 "ok"，串口打出来就是自相矛盾的 `FAIL … src= reason=ok`
+        //   （诊断价值为零，也让人误以为解码器坏了）。空路径是有明确原因的输入错误。
+        if (!path[0]) {
+            dbg64_line_begin64();
+            dbg64_str("[USER64] avatar FAIL user="); dbg64_str(name);
+            dbg64_str(" src= reason=empty-path (type or pick an image path first)\n");
+            dbg64_line_end64();
+            msg_set(gui64_lang_zh() ? "请先输入或点选一张头像图片" : "enter or pick an avatar image first",
+                    tk64()->accent2);
+            return 0;
+        }
         Img64 im{};
         // ★ v0.5.17：解码期缩放到 256（头像最大只显示 128px）——任意分辨率都能用
         if (img64_load_vfs_fit64(path, 256, &im) != 0) {
@@ -1060,6 +1346,9 @@ static int avatar_apply(const char* src, bool from_file) {
     }
     cfg64_set_avatar_path64(from_file ? path : "");
     (void)config64_flush64();          // ★ 同上：立刻落盘
+    // ★ v0.12.13：锁屏与开始菜单各自缓存了头像解码结果 —— 换头像必须让它们作废，
+    //   否则用户设了新头像，锁屏上还是旧的那张（"新旧重叠/不生效"的一半原因就在缓存）。
+    lk_avatar_cache_invalidate64();
     msg_set(gui64_lang_zh() ? "头像已更新（写入 /etc/users.db）" : "avatar updated (/etc/users.db)",
             tk64()->accent);
     gui64_invalidate();
@@ -1313,6 +1602,53 @@ static int wall_set_path(const char* path) {
     msg_set(gui64_lang_zh() ? "壁纸已更新" : "wallpaper updated", tk64()->accent);
     gui64_invalidate();
     return (rc == 0) ? 1 : 0;
+}
+
+// ★ v0.12.13：**独立锁屏壁纸**路径（与桌面壁纸完全独立，互不影响）。
+// 需求：壁纸页要有"锁屏壁纸"这一项（用户点名锁屏壁纸也要能预览+点选）。
+// 旧实现只有 cfg64_lock_wall_mode64（适应模式），没有独立的图片路径；这里落 ui.wall.lock_path
+// （locklogin64.cpp 已经读它：非空 -> img64 解码后铺到锁屏，空 -> 锁屏用自己的内置兜底）。
+// 校验口径与桌面壁纸一致：先让 img64 真解一次（解不开就不写配置，避免锁屏黑屏）；空串 = 用内置兜底。
+// 注：锁屏端的**绘制**由 locklogin64.cpp 负责（另一个实现方），本函数只负责写配置 + 打点。
+static int lock_wall_set_path(const char* path) {
+    char p[CFG64_STR_MAX];
+    s_cpy64(p, path ? path : "", (int)sizeof(p));
+    if (!p[0]) {
+        cfg64_set_lock_wall_path64("");
+        (void)config64_flush64();
+        logln("[SET64] lockwall path=(empty) ok=1 src=builtin persisted=1 desktop_untouched=1");
+        msg_set(gui64_lang_zh() ? "锁屏壁纸已恢复内置兜底" : "lock wallpaper restored to built-in",
+                tk64()->accent);
+        gui64_invalidate();
+        return 1;
+    }
+    Img64 im{};
+    // 只做校验：512 足够（锁屏最多用到屏幕高度），不占大缓冲
+    if (img64_load_vfs_fit64(p, 512, &im) != 0) {
+        dbg64_line_begin64();
+        dbg64_str("[SET64] lockwall path="); dbg64_str(p);
+        dbg64_str(" ok=0 reason="); dbg64_str(img64_last_err64());
+        dbg64_str(" (desktop wallpaper untouched)");
+        dbg64_nl();
+        dbg64_line_end64();
+        msg_set(gui64_lang_zh() ? "锁屏壁纸读取失败：路径不存在 / 格式不支持"
+                                : "lock wallpaper load failed (missing or unsupported)", tk64()->accent2);
+        return 0;
+    }
+    const int w = im.w, h = im.h;
+    img64_free64(&im);
+    cfg64_set_lock_wall_path64(p);
+    (void)config64_flush64();
+    dbg64_line_begin64();
+    dbg64_str("[SET64] lockwall path="); dbg64_str(p);
+    dbg64_str(" ok=1 px="); dbg64_dec((uint64_t)w); dbg64_str("x"); dbg64_dec((uint64_t)h);
+    dbg64_str(" stored=1 desktop_untouched=1");
+    dbg64_nl();
+    dbg64_line_end64();
+    msg_set(gui64_lang_zh() ? "锁屏壁纸已更新（与桌面壁纸互不影响）"
+                            : "lock wallpaper updated (desktop untouched)", tk64()->accent);
+    gui64_invalidate();
+    return 1;
 }
 
 // ==================== 声音（真驱动 kernel/hda64.cpp；拿不到 = 内存态 + driver absent） ====================
@@ -1925,6 +2261,20 @@ static void page_wall(const Lay* L, int x0, int y0) {
                  "适应模式在「壁纸适应模式」页。"
                : "fit mode lives on the 'Wallpaper fit' page.",
             t->text_dim);
+    // ★ v0.12.13：卡 2 = Win10 式缩略图网格（点击即设桌面壁纸；与锁屏壁纸各用各的路径）
+    //   根因：旧版只有一个"循环换下一张"的按钮，用户看不到候选图。候选 = Pictures ∪ 系统壁纸目录，
+    //   缩略图解码一次进缓存（96×96），之后每帧只 blit 不再解码。
+    {
+        const int y2 = y + c1h + 12;
+        const char* paths[THUMB_MAX];
+        const int n = wall_enum_paths(paths, THUMB_MAX);
+        const int c2h = 30 + thumb_grid_h(n, L->card_w);
+        card_begin(L, y2, c2h);
+        ui_text(L->card_x + 16, y2 + 8,
+                zh ? "点击任意图片即可设为桌面壁纸（Pictures ∪ /System/themes/wallpapers）"
+                   : "click a picture to set it as the desktop wallpaper", t->text);
+        thumb_grid_draw(L, L->card_x + 16, y2 + 28, P_WALL, CID_WALL_THUMB_BASE, paths, n, wp);
+    }
 }
 
 static void page_color(const Lay* L, int x0, int y0) {
@@ -2059,6 +2409,49 @@ static void page_fit(const Lay* L, int x0, int y0) {
         b_str(&b, gfx64_wall_mode_name64(cfg64_lock_wall_mode64()));
         b_str(&b, zh ? "   同步=" : "   sync="); b_int(&b, cfg64_wall_sync64());
         ui_text(L->card_x + 16, ry + 2, b.b, t->text_dim);
+    }
+    // ★ v0.12.13：卡 4 = **独立的锁屏壁纸**（路径 + 应用 + 内置兜底 + 同一套缩略图网格）
+    //   需求来源：用户要点名"锁屏壁纸"能预览+点选；且必须与桌面壁纸**完全独立**（互不影响）。
+    //   旧版这一页只有"锁屏适应模式"，没有独立的图片路径 -> 锁屏只能跟随桌面壁纸。
+    //   路径落 ui.lock.wall.path（cfg64_lock_wall_path64 / cfg64_set_lock_wall_path64），清空串 = 内置兜底。
+    {
+        char lw[CFG64_STR_MAX];
+        cfg64_lock_wall_path64(lw, (int)sizeof(lw));
+        const char* lpaths[THUMB_MAX];
+        const int ln = wall_enum_paths(lpaths, THUMB_MAX);
+        const int y4 = y3 + c3h + 12;
+        const int c4h = card_rows_h(L, 2) + 26 + thumb_grid_h(ln, L->card_w);
+        card_begin(L, y4, c4h);
+        int ry = y4 + 12, rx = 0;
+        // 行 1：路径输入框 + 应用 + 用内置兜底
+        row_label(L, ry, zh ? "锁屏图片路径" : "Lock image path",
+                  zh ? "与桌面壁纸完全独立；留空 = 内置兜底" : "independent from the desktop wallpaper", &rx);
+        const int fh = 32, fw = 240, bw = 96, bwb = 130;
+        const int fy = ry + (L->row_h - fh) / 2;
+        const int bx_apply = rx - bw;
+        const int fx = bx_apply - 10 - fw;
+        int bx_b = fx - 10 - bwb;
+        if (bx_b < L->card_x + 16) bx_b = L->card_x + 16;
+        draw_field(fx, fy, fw, fh, g_focus == CID_LOCKWALL_FIELD ? g_input : lw,
+                   g_focus == CID_LOCKWALL_FIELD, g_hover == CID_LOCKWALL_FIELD);
+        ctl_reg(P_FIT, CID_LOCKWALL_FIELD, CK_FIELD, fx, fy, fw, fh);
+        draw_button(bx_apply, fy, bw, fh, zh ? "应用" : "Apply", 1,
+                    g_hover == CID_LOCKWALL_APPLY, g_press == CID_LOCKWALL_APPLY);
+        ctl_reg(P_FIT, CID_LOCKWALL_APPLY, CK_BUTTON, bx_apply, fy, bw, fh);
+        draw_button(bx_b, fy, bwb, fh, zh ? "用内置兜底" : "Built-in", 0,
+                    g_hover == CID_LOCKWALL_BUILTIN, g_press == CID_LOCKWALL_BUILTIN);
+        ctl_reg(P_FIT, CID_LOCKWALL_BUILTIN, CK_BUTTON, bx_b, fy, bwb, fh);
+        ry += L->row_h;
+        // 行 2：当前锁屏图片（真值）—— 与上面桌面的行对照，证明两者独立
+        Buf b; b_init(&b);
+        b_str(&b, zh ? "当前锁屏图片 " : "lock image ");
+        b_str(&b, lw[0] ? lw : (zh ? "内置兜底" : "builtin"));
+        ui_text(L->card_x + 16, ry + (L->row_h - ui_h()) / 2, b.b, t->text_dim);
+        ry += L->row_h;
+        // 网格：点击即设为锁屏壁纸（不需要再点应用）
+        ui_text(L->card_x + 16, ry, zh ? "点击任意图片即可设为锁屏壁纸"
+                                       : "click a picture to set the lock screen wallpaper", t->text);
+        thumb_grid_draw(L, L->card_x + 16, ry + 20, P_FIT, CID_LOCK_THUMB_BASE, lpaths, ln, lw);
     }
 }
 
@@ -2365,78 +2758,69 @@ static void page_avatar(const Lay* L, int x0, int y0) {
     const Theme64Tokens* t = tk64();
     const bool zh = gui64_lang_zh();
     page_title(L, x0 + L->cx, y0, zh ? "头像" : "Avatar",
-               zh ? "3 个内置头像 + 本地图片路径（PNG/BMP）" : "3 builtin + local image (PNG/BMP)");
+               zh ? "点一张图即可设为头像（也支持手输 VimtuFS2 路径）"
+                  : "click a picture to use it as the avatar");
     const User64Entry* cu = cur_user();
     char av[USERDB64_PATH_MAX];
     get_cur_avatar(av, (int)sizeof(av));
+    // ★ v0.12.13：删除"3 个内置头像"与"PNG 预设循环"后，builtin:* 前缀不再产生；
+    //   旧 /etc/users.db 里残留的 "builtin:N" 一律降级为"无头像"（走渐变圆 + 首字母兜底），
+    //   既不崩，也不会把 "builtin:0" 当成图片路径去解码。
+    if (s_prefix64(av, "builtin:")) av[0] = 0;
     int y = L->card_y;
-    const int c1h = card_rows_h(L, 2) + 84;
-    card_begin(L, y, c1h);
-    int ry = y + 12;
+    // 卡 1：头像预览圆 + 当前用户（预览支持真图片：img64 解码 -> 逐像素贴，圆形蒙版）
+    const int d = 96;
     {
-        int rx = 0;
-        row_label(L, ry, cu ? cu->name : (zh ? "（未登录）" : "(not logged in)"),
-                  zh ? "当前用户（与锁屏/开始菜单同一份用户表）" : "same userdb as lock screen / start menu", &rx);
+        const int c1h = 12 + d + 24;
+        card_begin(L, y, c1h);
+        const int cx = L->card_x + 16 + d / 2;
+        const int cy = y + 12 + d / 2 + 6;
+        draw_avatar_preview64(cx, cy, d, av, cu ? cu->name : "");
+        const int tx = L->card_x + 16 + d + 20;
+        ui_text(tx, cy - 26, cu ? cu->name : (zh ? "（未登录）" : "(not logged in)"), t->text);
         Buf b; b_init(&b);
         b_str(&b, zh ? "当前头像 " : "avatar ");
-        b_str(&b, av[0] ? av : "builtin (procedural)");
-        ui_text(rx - ui_w(b.b), ry + (L->row_h - ui_h()) / 2, b.b, t->text_dim);
-        ry += L->row_h;
+        b_str(&b, av[0] ? av : (zh ? "（无：渐变圆 + 首字母）" : "(none: gradient + initial)"));
+        ui_text(tx, cy - 6, b.b, t->text_dim);
+        ui_text(tx, cy + 14,
+                zh ? "头像图片由 img64 解码（PNG/JPEG/BMP；GIF 取首帧）"
+                   : "decoded by img64 (png/jpeg/bmp; gif first frame)", t->text_dim);
     }
-    // 3 个内置头像
-    {
-        ui_text(L->card_x + 16, ry, zh ? "内置头像（点一个即可选中，写入用户表并持久化）"
-                                       : "builtin avatars (click to select)", t->text);
-        ry += 24;
-        int cx = L->card_x + 16 + 32;
-        for (int i = 0; i < 3; i++) {
-            const int id = CID_AVATAR_BASE + i;
-            const bool sel = (!av[0]) ? (i == 0) : false;
-            draw_avatar(cx, ry + 28, 56, i, sel, id);
-            ctl_reg(P_AVATAR, id, CK_CHOICE, cx - 28, ry, 56, 56);
-            Buf b; b_init(&b);
-            b_str(&b, "builtin:"); b_int(&b, i);
-            ui_text(cx - ui_w(b.b) / 2, ry + 60, b.b, sel ? t->accent : t->text_dim);
-            cx += 96;
-        }
-        ry += 84;
-    }
-    // 本地图片路径
-    const int y2 = y + c1h + 12;
-    const int c2h = card_rows_h(L, 2) + 26;
+    // 卡 2：自定义路径（输入框 + 应用；回车等价 —— set_key 里同一条路径）
+    const int y2 = y + (12 + d + 24) + 12;
+    const int c2h = card_rows_h(L, 1) + 26;
     card_begin(L, y2, c2h);
-    ry = y2 + 12;
+    int ry = y2 + 12;
     {
         int rx = 0;
-        row_label(L, ry, zh ? "本地图片路径" : "Local image path",
-                  zh ? "PNG / JPEG / BMP / GIF（VimtuFS2 路径；GIF 取首帧）"
-                     : "PNG / JPEG / BMP / GIF (GIF: first frame only)", &rx);
-        const int fh = 32, fw = 300;
-        const int fx = rx - 240 - 10 - fw;
+        row_label(L, ry, zh ? "自定义头像路径" : "Custom avatar path",
+                  zh ? "PNG / JPEG / BMP / GIF（GIF 取首帧）；留空 = 无头像"
+                     : "PNG/JPEG/BMP/GIF; empty = no avatar", &rx);
+        const int fh = 32, fw = 320;
+        const int fx = rx - 120 - 10 - fw;
         const int fy = ry + (L->row_h - fh) / 2;
-        draw_field(fx, fy, fw, fh, g_focus == CID_AVATAR_FIELD ? g_input : (av[0] ? av : ""),
+        draw_field(fx, fy, fw, fh, g_focus == CID_AVATAR_FIELD ? g_input : av,
                    g_focus == CID_AVATAR_FIELD, g_hover == CID_AVATAR_FIELD);
         ctl_reg(P_AVATAR, CID_AVATAR_FIELD, CK_FIELD, fx, fy, fw, fh);
         const int bw = 120;
-        draw_button(rx - 120 - 10 - bw, fy, bw, fh, zh ? "应用" : "Apply", 1,
+        draw_button(rx - bw, fy, bw, fh, zh ? "应用" : "Apply", 1,
                     g_hover == CID_AVATAR_APPLY, g_press == CID_AVATAR_APPLY);
-        ctl_reg(P_AVATAR, CID_AVATAR_APPLY, CK_BUTTON, rx - 120 - 10 - bw, fy, bw, fh);
-        // ★ v0.5.16：文字改成真话（动作是"循环 /Avatars"，不是 /logo/kaisi.png）
-        if (g_av_n < 0) g_av_n = preset_count64(AVATAR_SYS_DIR64);
-        Buf ab; b_init(&ab);
-        b_str(&ab, zh ? "预设头像（" : "Presets (");
-        b_int(&ab, g_av_n);
-        b_str(&ab, zh ? " 张）" : ")");
-        draw_button(rx - 180, fy, 180, fh, ab.b, 0,
-                    g_hover == CID_AVATAR_PRESET, g_press == CID_AVATAR_PRESET);
-        ctl_reg(P_AVATAR, CID_AVATAR_PRESET, CK_BUTTON, rx - 180, fy, 180, fh);
+        ctl_reg(P_AVATAR, CID_AVATAR_APPLY, CK_BUTTON, rx - bw, fy, bw, fh);
         ry += L->row_h;
     }
     if (msg_fresh()) ui_text(L->card_x + 16, ry, g_msg, g_msg_col);
-    else ui_text(L->card_x + 16, ry,
-                 zh ? "提示：「预设头像」= 循环 /Avatars 里的图（写入 /etc/users.db，重启后仍在）"
-                    : "tip: presets cycle /Avatars (saved into /etc/users.db)",
-                 t->text_dim);
+    // 卡 3：Win10 式缩略图网格（点击即设为头像；候选 = 壁纸目录 + 旧预设头像目录）
+    {
+        const int y3 = y2 + c2h + 12;
+        const char* paths[THUMB_MAX];
+        const int n = avatar_enum_paths(paths, THUMB_MAX);
+        const int c3h = 30 + thumb_grid_h(n, L->card_w);
+        card_begin(L, y3, c3h);
+        ui_text(L->card_x + 16, y3 + 8,
+                zh ? "点击任意图片即可设为头像（Pictures / 系统壁纸 / 预设头像目录）"
+                   : "click a picture to set it as your avatar", t->text);
+        thumb_grid_draw(L, L->card_x + 16, y3 + 28, P_AVATAR, CID_AVATAR_THUMB_BASE, paths, n, av);
+    }
 }
 
 static void page_uname(const Lay* L, int x0, int y0) {
@@ -2767,6 +3151,11 @@ static void page_about(const Lay* L, int x0, int y0) {
     }
 }
 static void draw_page(const Lay* L, int x0, int y0) {
+    // ★ v0.12.13：缩略图解码预算（每帧最多 1 张）。为什么不一帧全解：一张 1920×1080 PNG 的
+    //   inflate 在 QEMU TCG 下很慢，同帧解 12 张会直接撞 5s 看门狗（卡片毛玻璃已有前车之鉴）。
+    //   g_thumb_more = 有 tile 还没解出来 -> set_tick 继续请求重绘，逐帧补齐。
+    g_thumb_budget = 1;
+    g_thumb_more = 0;
     switch (g_page) {
         case P_DISPLAY: page_display(L, x0, y0); break;
         case P_SOUND:   page_sound(L, x0, y0);   break;
@@ -3249,10 +3638,18 @@ static void set_click(Window* w, int cx, int cy0) {
             //   旧写法会拿空字符串去应用，表现成"点了没反应"。
             (void)avatar_apply(g_input, true);
             break;
-    case CID_AVATAR_PRESET:
-        // ★ v0.5.8：按 /Avatars 循环（与壁纸分目录）
-        avatar_preset_cycle();
-        break;
+        // ★ v0.12.13：CID_AVATAR_PRESET（旧"预设头像循环"按钮）已整套删除 ——
+        //   头像改成下面的缩略图网格点选（click 一次就生效）。
+        // ---- ★ v0.12.13：独立锁屏壁纸（与桌面壁纸互不影响）----
+        case CID_LOCKWALL_FIELD:
+            focus_begin(id, "");
+            break;
+        case CID_LOCKWALL_APPLY:
+            (void)lock_wall_set_path(g_focus == CID_LOCKWALL_FIELD ? g_input : "");
+            break;
+        case CID_LOCKWALL_BUILTIN:
+            (void)lock_wall_set_path("");
+            break;
         case CID_UNAME_FIELD:
             focus_begin(id, "");
             break;
@@ -3342,10 +3739,26 @@ static void set_click(Window* w, int cx, int cy0) {
         msg_set(gui64_lang_zh() ? "锁屏壁纸适应模式已更新" : "lock fit mode updated", tk64()->accent);
         gui64_invalidate();
     }
-    if (id >= CID_AVATAR_BASE && id < CID_AVATAR_BASE + 3) {
-        Buf b; b_init(&b);
-        b_str(&b, "builtin:"); b_int(&b, id - CID_AVATAR_BASE);
-        (void)avatar_apply(b.b, false);
+    // ★ v0.12.13：缩略图网格点击即生效（不需要再按"应用"）——
+    //   桌面壁纸 / 锁屏壁纸 / 头像 三段 id 各自分派；序号 -> 路径用与绘制时**同一个**枚举函数，
+    //   所以"看到第几张就换第几张"，不会错位。
+    if (id >= CID_WALL_THUMB_BASE && id < CID_WALL_THUMB_BASE + THUMB_MAX) {
+        const char* ps[THUMB_MAX];
+        const int n = wall_enum_paths(ps, THUMB_MAX);
+        const int k = id - CID_WALL_THUMB_BASE;
+        if (k < n) (void)wall_set_path(ps[k]);
+    }
+    if (id >= CID_LOCK_THUMB_BASE && id < CID_LOCK_THUMB_BASE + THUMB_MAX) {
+        const char* ps[THUMB_MAX];
+        const int n = wall_enum_paths(ps, THUMB_MAX);
+        const int k = id - CID_LOCK_THUMB_BASE;
+        if (k < n) (void)lock_wall_set_path(ps[k]);
+    }
+    if (id >= CID_AVATAR_THUMB_BASE && id < CID_AVATAR_THUMB_BASE + THUMB_MAX) {
+        const char* ps[THUMB_MAX];
+        const int n = avatar_enum_paths(ps, THUMB_MAX);
+        const int k = id - CID_AVATAR_THUMB_BASE;
+        if (k < n) (void)avatar_apply(ps[k], true);
     }
     gui64_invalidate();
 }
@@ -3373,6 +3786,7 @@ static void set_key(Window* w, char c) {
             const int id = g_focus;
             g_focus = -1;
             if (id == CID_WALL_FIELD) wall_set_path(g_input);
+            else if (id == CID_LOCKWALL_FIELD) (void)lock_wall_set_path(g_input);   // ★ v0.12.13：锁屏壁纸回车等价于「应用」
             else if (id == CID_GRAD_A_FIELD || id == CID_GRAD_B_FIELD) grad_apply(id == CID_GRAD_A_FIELD ? "a" : "b");
             else if (id == CID_AVATAR_FIELD) (void)avatar_apply(g_input, true);
             else if (id == CID_UNAME_FIELD) user_rename(g_input);
@@ -3528,6 +3942,10 @@ static void set_tick(Window* w) {
             }
         }
     }
+    // ★ v0.12.13：缩略图还没解完 -> 继续请求重绘（每帧只解 1 张；解完 g_thumb_more 就归 0，
+    //   不会无限空转 —— 解码失败的槽有 tried 标记，不再计入 g_thumb_more）
+    if (g_thumb_more && (g_page == P_WALL || g_page == P_FIT || g_page == P_AVATAR))
+        gui64_invalidate_window(w);
     // 动效进行中：每帧重绘
     if (g_anim_ms > 0) {
         if (anim_prog() < 256) gui64_invalidate_window(w);

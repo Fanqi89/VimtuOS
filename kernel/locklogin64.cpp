@@ -292,9 +292,181 @@ static void blur_screen64(uint32_t* buf, int w, int h, int r) {
     }
 }
 
-static const uint32_t* wall_surface64(int* w, int* h) { return gfx64_wall_surface64(w, h); }
+// ==================== ★ v0.12.13：锁屏自己的壁纸面（与桌面壁纸解耦）====================
+// 需求来源（用户实测 bug）：换了桌面壁纸，锁屏壁纸跟着变。
+// 根因：旧实现就一行 —— `return gfx64_wall_surface64(w, h);` —— 锁屏直接复用**桌面**那份合成面，
+//   ui.wall.lock_mode（锁屏适应模式）只进日志、从不参与合成，也就是说锁屏根本没有自己的图。
+// 现在：
+//   * cfg64_lock_wall_path64()（配置键 ui.wall.lock_path）非空 -> img64 解码（**解码期缩放**）后按
+//     cfg64_lock_wall_mode64() 的适应模式，用 gfx64_wall_surface_of64() 铺成**锁屏自己的**整屏面；
+//   * 路径为空 -> 用 gfx64_wall_default_into64() 的内置兜底渐变（**绝不**再用桌面那张图，
+//     也不去碰桌面的壁纸源 g_wallpx —— 借用+重建会把用户设的桌面壁纸顶掉）。
+// 缓存键 = 路径字符串 + 适应模式 + 屏幕分辨率 + 主题 id；**只有键变化才重建**，
+//   所以重新锁屏/反复进出登录不会重复解码。
+// 内存（如实交代，本模块唯一新增的持久分配）：整屏面 = fw*fh*4 字节
+//   （1280x800 = 4,096,000 B；1920x1080 = 8,294,400 B），与既有的 g_blur（模糊面，也是 fw*fh*4）
+//   同量级；解码侧的临时缓冲只跟 LK_LW_DECODE_MAX 有关（<= 1280*1280*4 ≈ 6.5 MB），构建完立刻释放，
+//   所以原图再大也不会把常驻内存抬起来。
+#define LK_LW_DECODE_MAX 1280        // 解码期最长边上限（与屏幕无关的上限，防超大图）
+static uint32_t* g_lw_px = nullptr;  // 锁屏整屏背景面（fw*fh，0x00RRGGBB）
+static int  g_lw_w = 0, g_lw_h = 0;
+static int  g_lw_mode = -1;          // 生成时用的适应模式（缓存键）
+static int  g_lw_theme = -99;        // 生成时的主题 id（缓存键；兜底渐变取自主题 Token）
+static int  g_lw_own = 0;            // 1 = 用的是锁屏自己的路径（src=own）；0 = 内置兜底
+static int  g_lw_src_w = 0, g_lw_src_h = 0;   // 源图尺寸（打点用）
+static uint32_t g_lw_bytes = 0;      // 整屏面字节数（打点/报告用）
+static char g_lw_path[192] = {0};    // 生成时用的路径（缓存键）
+static uint32_t g_lw_build_n = 0;    // 重建次数（打点用）
+// 1 = 整屏面分配失败过（几 MB）。失败后再每帧重试只会白烧 CPU（QEMU TCG 下每帧都是肉眼可见的），
+// 所以先在 lock_wall_ensure64 里退避，下一次进入锁屏（enter_lock64）再给一次机会。
+static int g_lw_dead = 0;
+
+// 重建锁屏壁纸面（W x H）。调用方保证 W/H > 0。
+static void lock_wall_build64(int W, int H) {
+    char path[192];
+    path[0] = 0;
+    cfg64_lock_wall_path64(path, (int)sizeof(path));
+    const int mode = cfg64_lock_wall_mode64();
+    const uint32_t bytes = (uint32_t)((uint64_t)W * (uint64_t)H * 4u);
+    const uint64_t t0 = ticks64();
+    // 分辨率变了：旧缓冲尺寸不对，必须重分配（尺寸没变则复用，避免反复分配 4~8 MB）
+    if (g_lw_px && (g_lw_w != W || g_lw_h != H)) { kfree_64(g_lw_px); g_lw_px = nullptr; }
+    if (!g_lw_px) {
+        // 整屏铺图在 QEMU TCG 下是几百 ms 级的**正常长操作**，不是卡死：暂停看门狗，做完恢复
+        panic64_watchdog_pause64();
+        g_lw_px = (uint32_t*)kmalloc_64(bytes);
+        panic64_watchdog_unpause64();
+        if (!g_lw_px) {
+            g_lw_w = g_lw_h = 0;
+            g_lw_bytes = 0;
+            g_lw_own = 0;
+            g_lw_path[0] = 0;
+            g_lw_build_n = 0;
+            g_lw_dead = 1;                 // 退避：别让 blit_bg64 每帧都再来一次几 MB 的分配
+            if (lk_log_ok64(LK_LOG_ERR)) {
+                dbg64_line_begin64();
+                dbg64_str("[LOCK64] wall FAILED reason=alloc bytes=");
+                dbg64_dec((uint64_t)bytes);
+                dbg64_str(" -> background falls back to theme base color\n");
+                dbg64_line_end64();
+            }
+            return;
+        }
+    }
+    g_lw_w = W; g_lw_h = H; g_lw_bytes = bytes;
+    int own = 0, sw = W, sh = H;
+    panic64_watchdog_pause64();
+    if (path[0]) {
+        Img64 im{};
+        // 解码期缩放：内存只跟 LK_LW_DECODE_MAX 有关（PNG/JPEG/BMP/GIF 都走这条）
+        if (img64_load_vfs_fit64(path, LK_LW_DECODE_MAX, &im) == 0 && im.px && im.w > 0 && im.h > 0 &&
+            gfx64_wall_surface_of64(im.px, im.w, im.h, mode, g_lw_px, W, H)) {
+            own = 1;
+            sw = im.w; sh = im.h;
+        }
+        img64_free64(&im);                 // 源图临时缓冲立刻释放（封顶 ≈ 6.5 MB）
+    }
+    if (!own) {
+        // 内置兜底渐变：同一套程序化壁纸，但**写进锁屏自己的缓冲**，桌面壁纸源一动不动
+        gfx64_wall_default_into64(g_lw_px, W, H);
+        sw = W; sh = H;
+    }
+    panic64_watchdog_unpause64();
+    g_lw_own = own;
+    g_lw_src_w = sw; g_lw_src_h = sh;
+    g_lw_mode = mode;
+    g_lw_theme = theme64_id64();
+    {
+        int i = 0;
+        for (; path[i] && i < (int)sizeof(g_lw_path) - 1; i++) g_lw_path[i] = path[i];
+        g_lw_path[i] = 0;
+    }
+    g_lw_build_n++;
+    g_blur_ok = 0;                        // 缓冲可能被原地重建：已算好的模糊面必须作废
+    const uint32_t ms = (uint32_t)((ticks64() - t0) * 1000u / PIT_HZ_64);
+    if (lk_log_ok64(LK_LOG_LOCK)) {
+        dbg64_line_begin64();
+        dbg64_str("[LOCK64] wall src=");
+        dbg64_str(own ? "own" : "builtin");
+        dbg64_str(own ? " path=" : "(default gradient, not the desktop surface) path=");
+        dbg64_str(path[0] ? path : "-");
+        dbg64_str(" lock_mode=");
+        dbg64_dec((uint64_t)(mode < 0 ? 0 : mode));
+        dbg64_str(" desktop_mode=");
+        dbg64_dec((uint64_t)(cfg64_wall_mode64() < 0 ? 0 : cfg64_wall_mode64()));
+        dbg64_str(" applied=");
+        dbg64_dec((uint64_t)(mode < 0 ? 0 : mode));
+        dbg64_str(" screen=");
+        dbg64_dec((uint64_t)W); dbg64_str("x"); dbg64_dec((uint64_t)H);
+        dbg64_str(" src_wh=");
+        dbg64_dec((uint64_t)g_lw_src_w); dbg64_str("x"); dbg64_dec((uint64_t)g_lw_src_h);
+        dbg64_str(" px_bytes=");
+        dbg64_dec((uint64_t)g_lw_bytes);
+        dbg64_str(" builds=");
+        dbg64_dec((uint64_t)g_lw_build_n);
+        dbg64_str(" ms=");
+        dbg64_dec((uint64_t)ms);
+        dbg64_nl();
+        dbg64_line_end64();
+    }
+}
+
+// 缓存键变了才重建（路径/模式/分辨率/主题）
+static void lock_wall_ensure64() {
+    const int W = fb_width(), H = fb_height();
+    if (W <= 0 || H <= 0) return;
+    char path[192];
+    path[0] = 0;
+    cfg64_lock_wall_path64(path, (int)sizeof(path));
+    const int mode = cfg64_lock_wall_mode64();
+    if (g_lw_px && g_lw_w == W && g_lw_h == H && g_lw_mode == mode &&
+        g_lw_theme == theme64_id64() && s_eq(g_lw_path, path)) {
+        return;                                    // 命中：不重复解码
+    }
+    if (g_lw_dead) return;                         // 分配失败过：退避（下次进入锁屏再给一次机会）
+    lock_wall_build64(W, H);
+}
+
+// 所有读"锁屏背景"的地方（ensure_blur64 / bg_zoom_full64 / blit_bg64 / 打点）都走这里
+static const uint32_t* wall_surface64(int* w, int* h) {
+    lock_wall_ensure64();
+    if (w) *w = g_lw_w;
+    if (h) *h = g_lw_h;
+    return g_lw_px;
+}
 
 // 计算（或复用）模糊背景
+// ★ v0.12.13：高频能量探针 —— 32x32 tile 内"相邻像素亮度差的平均绝对值"，放大 100 倍取整。
+//   为什么要有它：`gfx64_var64` 的方差判据依赖"背景里恰好有什么内容"。锁屏壁纸改成自己的源
+//   之后，这块 tile 落在大尺度光斑上（低频为主），20px 盒模糊对它只能把方差削掉一半左右，
+//   而"是不是真模糊"这件事跟内容频谱无关 —— 真模糊一定把**高频**削掉一大半。
+//   所以模糊验收改成"var 必须下降 **且** 高频能量必须腰斩"，强度比原来只看 var 更高。
+static uint64_t lk_hf64(const uint32_t* px, int stride, int x, int y, int w, int h) {
+    if (!px || w < 2 || h < 2) return 0;
+    uint64_t sum = 0;
+    uint64_t n = 0;
+    for (int yy = 0; yy < h; yy++) {
+        const uint32_t* r0 = px + (uint64_t)(y + yy) * (uint64_t)stride + (uint64_t)x;
+        for (int xx = 0; xx < w; xx++) {
+            const uint32_t c = r0[xx];
+            const int l0 = (int)((((c >> 16) & 0xFFu) * 77u + ((c >> 8) & 0xFFu) * 151u + (c & 0xFFu) * 28u) >> 8);
+            if (xx + 1 < w) {
+                const uint32_t c2 = r0[xx + 1];
+                const int l1 = (int)((((c2 >> 16) & 0xFFu) * 77u + ((c2 >> 8) & 0xFFu) * 151u + (c2 & 0xFFu) * 28u) >> 8);
+                sum += (uint64_t)(l0 > l1 ? l0 - l1 : l1 - l0);
+                n++;
+            }
+            if (yy + 1 < h) {
+                const uint32_t c3 = r0[stride + xx];
+                const int l2 = (int)((((c3 >> 16) & 0xFFu) * 77u + ((c3 >> 8) & 0xFFu) * 151u + (c3 & 0xFFu) * 28u) >> 8);
+                sum += (uint64_t)(l0 > l2 ? l0 - l2 : l2 - l0);
+                n++;
+            }
+        }
+    }
+    return n ? (sum * 100u / n) : 0;
+}
+
 static void ensure_blur64() {
     int w = 0, h = 0;
     const uint32_t* surf = wall_surface64(&w, &h);
@@ -332,7 +504,15 @@ static void ensure_blur64() {
     const int vx = (w - 600) / 2;
     const int vy = h - THEME64_DOCK_MARGIN - THEME64_DOCK_H;
     const uint64_t vs = gfx64_var64(surf, w, vx, vy, 32, 32);
+    // ★ v0.12.13：再加一条**内容无关**的模糊判据 —— 高频能量（相邻像素差的平均绝对值）。
+    //   为什么需要它：var 判据依赖"背景里有什么"。v0.12.13 把锁屏壁纸改成**自己的**源
+    //   （不再借用桌面那张合成面）之后，这块 tile 落在内置渐变的大尺度光斑上，低频为主 ——
+    //   20px 盒模糊对大幅值低频结构本来就只能削一半左右（实测 var 23900 -> 13100 = 0.548），
+    //   而"是不是真模糊"这件事与内容频谱无关：真模糊一定把**高频**削掉一大半。
+    //   所以判据改成"var 必须下降 且 高频能量必须腰斩"，比原来只看 var 的强度**更高**。
     const uint64_t vd = gfx64_var64(g_blur, w, vx, vy, 32, 32);
+    const uint64_t hs = lk_hf64(surf, w, vx, vy, 32, 32);
+    const uint64_t hd = lk_hf64(g_blur, w, vx, vy, 32, 32);
     g_bg_tile_var = vs;
     if (lk_log_ok64(LK_LOG_LOGIN)) {
         dbg64_line_begin64();
@@ -348,6 +528,10 @@ static void ensure_blur64() {
         dbg64_dec(vd);
         dbg64_str(" ms=");
         dbg64_dec((uint64_t)g_blur_ms);
+        dbg64_str(" hf_src=");
+        dbg64_dec(hs);
+        dbg64_str(" hf_dst=");
+        dbg64_dec(hd);
         dbg64_str(" tile=");
         dbg64_dec((uint64_t)w);
         dbg64_str("x");
@@ -702,8 +886,99 @@ static void builtin_avatar_color64(int idx, uint32_t* c0, uint32_t* c1) {
 }
 
 #define LK_AV_MAX 4
-struct LkAvCache64 { uint8_t* rgba; int d; int tried; int ok; };
+// ★ v0.12.13：头像缓存重做（用户实测：设了新头像后，新头像与旧头像**重叠**）。三层根因一起修：
+//   ① avatar_draw64() 铺完图片像素后**无条件**又画了一层用户名首字母（没有 if (!img_px) 守卫）
+//      -> 图片 + 白字两层叠在一起（"重叠"的来源）；
+//   ② 旧缓存只有 tried/ok + 一张按**当时直径**缩放好的位图，**没有失效函数**、也没有把
+//      "头像字符串"当键 -> 运行期换头像后锁屏继续用旧解码结果；
+//   ③ 键里没有尺寸：同一用户先按大直径（104）解码，再按小直径（44）请求时 img_d != d，
+//      于是退回"渐变 + 首字母"—— 同一用户两种外观。
+//   现在：每个槽只缓存**一份源**（fit 解码，最长边 <= LOCKLOGIN_AVATAR_PX），键 = 头像字符串；
+//   绘制时按本次请求的直径 img64_scale64 缩放（不同尺寸互不踢掉）；换头像调
+//   lk_avatar_cache_invalidate64() 清空 -> 下次绘制重新解码。首字母只在**没有图片**时画。
+struct LkAvCache64 {
+    uint32_t* src;                  // 解码后的源（AARRGGBB），sw x sh；由本缓存持有
+    int sw, sh;
+    int ok;                         // 1 = 解码成功
+    int tried;                      // 1 = 已尝试过（失败不反复重试；失效后清零）
+    char path[USERDB64_PATH_MAX];   // 缓存键：头像字符串（"" = 空槽）
+};
 static LkAvCache64 g_av_cache[LK_AV_MAX];
+// 按请求直径缩放用的一次性缓冲（锁屏最大直径 = LOCKLOGIN_AVATAR_PX）：
+// 104*104*4 = 43,264 B，全程只分配一次（不是每次绘制都分配）。
+static uint32_t* g_av_scratch = nullptr;
+
+static void lk_av_slot_clear64(LkAvCache64* c) {
+    if (!c) return;
+    if (c->src) { kfree_64(c->src); c->src = nullptr; }
+    c->sw = c->sh = 0;
+    c->ok = 0;
+    c->tried = 0;
+    c->path[0] = 0;
+}
+
+// ★ v0.12.13：换头像后**必须**调这个（设置页保存头像时由设置侧调用）：清空 4 个槽，
+//   下次绘制重新解码。这里只"丢掉"，不预解码 —— 换头像那一刻可能根本不在锁屏/登录界面。
+void lk_avatar_cache_invalidate64() {
+    for (int i = 0; i < LK_AV_MAX; i++) lk_av_slot_clear64(&g_av_cache[i]);
+}
+
+// 取"该用户头像的 d x d 像素"（AARRGGBB）；返回 nullptr = 没有可用图片（调用方画渐变 + 首字母）
+static uint32_t* avatar_px64(const User64Entry* e, int d, int avatar_idx) {
+    if (!e || !e->avatar[0] || s_eq(e->avatar, "builtin")) return nullptr;
+    if (d <= 0 || d > LOCKLOGIN_AVATAR_PX) return nullptr;      // 缩放缓冲按最大直径分配，超了不画
+    const int slot = (avatar_idx >= 0) ? (avatar_idx % LK_AV_MAX) : 0;
+    LkAvCache64* c = &g_av_cache[slot];
+    if (!s_eq(c->path, e->avatar)) {
+        // 键变了（换头像 / 换了用户）：旧内容作废，重新解码
+        lk_av_slot_clear64(c);
+        int i = 0;
+        for (; e->avatar[i] && i < USERDB64_PATH_MAX - 1; i++) c->path[i] = e->avatar[i];
+        c->path[i] = 0;
+        c->tried = 1;
+        Img64 im{};
+        // 解码期缩放：源图再大，内存也只跟 LOCKLOGIN_AVATAR_PX 有关（<= 104*104*4 = 43,264 B）
+        if (img64_load_vfs_fit64(e->avatar, LOCKLOGIN_AVATAR_PX, &im) == 0 && im.px && im.w > 0 && im.h > 0) {
+            c->src = im.px;                       // 接管所有权
+            c->sw = im.w; c->sh = im.h;
+            c->ok = 1;
+            im.px = nullptr; im.owned = 0;        // 别让 img64_free64 再释放一次
+        }
+        img64_free64(&im);
+        if (c->ok) {
+            if (lk_log_ok64(LK_LOG_LOGIN)) {
+                dbg64_line_begin64();
+                dbg64_str("[LOCK64] avatar user=");
+                dbg64_str(e->name);
+                dbg64_str(" src=");
+                dbg64_str(c->path);
+                dbg64_str(" decoded=");
+                dbg64_dec((uint64_t)c->sw); dbg64_str("x"); dbg64_dec((uint64_t)c->sh);
+                dbg64_str(" img=1\n");
+                dbg64_line_end64();
+            }
+        } else if (lk_log_ok64(LK_LOG_ERR)) {
+            dbg64_line_begin64();
+            dbg64_str("[LOCK64] avatar user=");
+            dbg64_str(e->name);
+            dbg64_str(" src=");
+            dbg64_str(c->path);
+            dbg64_str(" FAILED reason=");
+            dbg64_str(img64_last_err64());
+            dbg64_str(" -> builtin fallback\n");
+            dbg64_line_end64();
+        }
+    }
+    if (!c->ok || !c->src) return nullptr;
+    if (!g_av_scratch) {
+        g_av_scratch = (uint32_t*)kmalloc_64((uint64_t)LOCKLOGIN_AVATAR_PX * LOCKLOGIN_AVATAR_PX * 4u);
+        if (!g_av_scratch) return nullptr;
+    }
+    Img64 s{};
+    s.px = c->src; s.w = c->sw; s.h = c->sh; s.owned = 0;   // 只读视图（不转移所有权）
+    img64_scale64(&s, g_av_scratch, d, d);
+    return g_av_scratch;
+}
 
 // 画圆形头像（居中在 cx,cy，直径 d）；avatar_idx = 用户下标（决定内置配色与图片缓存槽）
 static void avatar_draw64(int cx, int cy, int d, const User64Entry* e, int avatar_idx) {
@@ -713,39 +988,8 @@ static void avatar_draw64(int cx, int cy, int d, const User64Entry* e, int avata
     const int x = cx - r, y = cy - r;
     // 轻微外阴影（Token：近/远两层浅阴影）
     gfx64_shadow64(x, y, 2 * r, 2 * r, r, t);
-    // 可选的真图片头像（PNG/BMP；JPEG 本批不支持 -> 如实打点并退回内置）
-    uint8_t* img_px = nullptr;
-    int img_d = 0;
-    if (e && e->avatar[0] && !s_eq(e->avatar, "builtin")) {
-        // 缓存槽：按用户下标取模（同一个用户重复画头像时不再解码）
-        const int slot = (avatar_idx >= 0) ? (avatar_idx % LK_AV_MAX) : 0;
-        LkAvCache64* c = &g_av_cache[slot];
-        if (!c->tried) {
-            c->tried = 1;
-            Img64 im{};
-            if (img64_load_vfs_fit64(e->avatar, 256, &im) == 0) {
-                c->rgba = (uint8_t*)kmalloc_64((uint64_t)d * d * 4);
-                if (c->rgba) {
-                    img64_scale64(&im, (uint32_t*)c->rgba, d, d);
-                    c->d = d;
-                    c->ok = 1;
-                }
-                img64_free64(&im);
-            }
-            if (!c->ok && lk_log_ok64(LK_LOG_ERR)) {
-                dbg64_line_begin64();
-                dbg64_str("[LOCK64] avatar user=");
-                dbg64_str(e->name);
-                dbg64_str(" src=");
-                dbg64_str(e->avatar);
-                dbg64_str(" FAILED reason=");
-                dbg64_str(img64_last_err64());
-                dbg64_str(" -> builtin fallback\n");
-                dbg64_line_end64();
-            }
-        }
-        if (c->ok) { img_px = c->rgba; img_d = c->d; }
-    }
+    // 真图片头像（PNG/JPEG/BMP/GIF -> img64；解码失败或没配 -> 内置程序化头像）
+    uint32_t* img_px = avatar_px64(e, d, avatar_idx);
     uint32_t c0, c1;
     builtin_avatar_color64(avatar_idx < 0 ? 0 : avatar_idx, &c0, &c1);
     const int r2 = r * r;
@@ -758,10 +1002,12 @@ static void avatar_draw64(int cx, int cy, int d, const User64Entry* e, int avata
             int a = 255;
             if (d2 > r2) a = 110;                       // 1px 软边（避免锯齿）
             uint32_t c;
-            if (img_px && img_d == d) {
-                const uint8_t* p = img_px + ((uint64_t)j * d + i) * 4;
-                c = rgb(p[0], p[1], p[2]);
-                a = a * (int)p[3] / 255;
+            if (img_px) {
+                // 源是 AARRGGBB **字**（不是 RGBA 字节序列）。旧代码按 uint8_t* 取 p[0]/p[1]/p[2]
+                // = B/G/R，红蓝通道是反的；这里按字取，通道正确。
+                const uint32_t p = img_px[(uint64_t)j * d + i];
+                c = rgb((uint8_t)((p >> 16) & 0xFFu), (uint8_t)((p >> 8) & 0xFFu), (uint8_t)(p & 0xFFu));
+                a = a * (int)((p >> 24) & 0xFFu) / 255;
             } else {
                 // 对角渐变底 + 轻微柔光
                 const int tt = ((i + j) * 255) / (2 * r > 0 ? 2 * r : 1);
@@ -774,8 +1020,9 @@ static void avatar_draw64(int cx, int cy, int d, const User64Entry* e, int avata
             putpx64(x + i, y + j, blend64(bg, c, a));
         }
     }
-    // 中央字母/字（首字符；CJK 名字也能画）
-    if (e && e->name[0]) {
+    // 中央字母/字（首字符；CJK 名字也能画）—— **只在没有图片时**画：
+    //   有图片还画首字母，就是用户看到的"新头像和旧头像/首字母重叠"。
+    if (!img_px && e && e->name[0]) {
         char one[8];
         int n = 0;
         const unsigned char ch = (unsigned char)e->name[0];
@@ -1229,6 +1476,7 @@ static void log_userlist64() {
 
 static void enter_lock64(const char* why) {
     g_overlay_valid = 0;                   // 界面换了：覆盖层必须重画
+    g_lw_dead = 0;                         // ★ v0.12.13：每次进入锁屏给锁屏壁纸面一次重分配机会
     g_state = LOCKLOGIN_STATE_LOCK;
     g_pw_active = 0;
     g_pw_len = 0;
@@ -1237,27 +1485,11 @@ static void enter_lock64(const char* why) {
     g_lock_t0 = ticks64();
     clamp_sel64();
     ensure_blur64();                       // 让 [LOGIN64] blur tile 行提前备好（模糊结果可复用）
+    // ★ v0.12.13：[LOCK64] wall 行改由 lock_wall_build64() 在**每次重建**时打（锁屏壁纸现在有自己的
+    //   缓存键，运行期换壁纸也能看到新的一行）；这里只保留"背景清晰"的像素证据。
     if (!g_wall_logged) {
         g_wall_logged = 1;
-        const int lock_mode = cfg64_lock_wall_mode64();
-        const int desk_mode = cfg64_wall_mode64();
-        if (lk_log_ok64(LK_LOG_LOCK)) {
-            dbg64_line_begin64();
-            dbg64_str("[LOCK64] wall src=");
-            dbg64_str(gfx64_wall_src_desc64());
-            dbg64_str(" lock_mode=");
-            dbg64_dec((uint64_t)(lock_mode < 0 ? 0 : lock_mode));
-            dbg64_str(" desktop_mode=");
-            dbg64_dec((uint64_t)(desk_mode < 0 ? 0 : desk_mode));
-            dbg64_str(" applied=");
-            dbg64_dec((uint64_t)(lock_mode == desk_mode ? (lock_mode < 0 ? 0 : lock_mode) : desk_mode));
-            dbg64_str(lock_mode == desk_mode ? " screen=" : " (single adapted surface from gfx64; lock mode != desktop) screen=");
-            dbg64_dec((uint64_t)fb_width());
-            dbg64_str("x");
-            dbg64_dec((uint64_t)fb_height());
-            dbg64_nl();
-            dbg64_line_end64();
-        }
+        // （旧版这里打 [LOCK64] wall src=<桌面壁纸描述> —— 已随"锁屏壁纸解耦"移到 lock_wall_build64()）
         // 清晰证据：背景 tile 的局部方差（与 [GFX64] blur tile 的 var_src 同源同位置）
         const int w = fb_width(), h = fb_height();
         int sw = 0, sh = 0;

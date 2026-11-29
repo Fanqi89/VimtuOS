@@ -792,31 +792,42 @@ static int g_markers_cfg = -1;              // -1 = 还没读过配置
 // 组成：主题渐变（对角） + 网格柔光斑（160 间距，半径 62） + 细颗粒（±4）
 //   + 仅当 ui.wall.markers=1 时：4 个定位标记
 //   标记（16x16，不透明，写在最后）：红 TL(96,96) 绿 TR(1088,96) 蓝 BL(96,788) 黄 BR(1088,788)
-void gfx64_wall_build_default64() {
-    const uint64_t t_build0 = ticks64();
+//
+// ★ v0.12.13：把"像素生成"从 gfx64_wall_build_default64() 里抽出来，做成参数化尺寸的
+//   wall_default_into64(dst, w, h) —— 只写调用方给的缓冲，**不碰** g_wallpx / g_wall_desc。
+//   需求来源：锁屏壁纸与桌面壁纸解耦后，"锁屏没有自己的壁纸路径"时必须有一份**自己的**兜底
+//   渐变；旧做法只能借用桌面那份 g_wallpx（用完还要重建，会把用户设的桌面壁纸顶掉），
+//   而借用正是"换桌面壁纸、锁屏跟着变"这个 bug 的来源。
+//   柔光斑网格/定位标记按 w/GFX64_DEF_W、h/GFX64_DEF_H 等比缩放：DEF 尺寸下比例系数全是 1
+//   且取整精确，所以产出与旧实现**逐像素一致**（既有像素断言不受影响）；别的尺寸下是
+//   "同一张壁纸换个尺寸"，观感一致。
+//   返回实际落笔的定位标记数（4 = 正常；ui.wall.markers=0 时不画，返回 0）。
+static int wall_default_into64(uint32_t* dst, int w, int h) {
+    if (!dst || w <= 0 || h <= 0) return 0;
     const Theme64Tokens* t = theme64_tokens64();
-    if (g_wallpx) { kfree_64(g_wallpx); g_wallpx = nullptr; }
-    g_wallw = GFX64_DEF_W;
-    g_wallh = GFX64_DEF_H;
-    g_wallpx = (uint32_t*)kmalloc_64((uint64_t)g_wallw * g_wallh * 4);
-    if (!g_wallpx) { g_wallw = g_wallh = 0; return; }
     const int wa_r = cc_r(t->wall_a), wa_g = cc_g(t->wall_a), wa_b = cc_b(t->wall_a);
     const int wb_r = cc_r(t->wall_b), wb_g = cc_g(t->wall_b), wb_b = cc_b(t->wall_b);
     const int bl_r = cc_r(t->wall_blob), bl_g = cc_g(t->wall_blob), bl_b = cc_b(t->wall_blob);
-    const int denom = g_wallw + g_wallh;
-    for (int y = 0; y < g_wallh; y++) {
-        uint32_t* row = g_wallpx + (uint64_t)y * g_wallw;
-        for (int x = 0; x < g_wallw; x++) {
-            int tt = (x + y) * 256 / denom;
+    const int denom = w + h;
+    // 柔光斑网格（周期 / 半径）按宽度等比缩放；DEF 尺寸 = 160 / 62（与旧实现相同）
+    int per = (160 * w + GFX64_DEF_W / 2) / GFX64_DEF_W;
+    int rad = (62 * w + GFX64_DEF_W / 2) / GFX64_DEF_W;
+    if (per < 2) per = 2;
+    if (rad < 1) rad = 1;
+    const int half = per / 2;
+    for (int y = 0; y < h; y++) {
+        uint32_t* row = dst + (uint64_t)y * w;
+        for (int x = 0; x < w; x++) {
+            const int tt = (x + y) * 256 / denom;
             const int it = 255 - tt;
             int r = (wa_r * it + wb_r * tt) / 255;
             int g = (wa_g * it + wb_g * tt) / 255;
             int b = (wa_b * it + wb_b * tt) / 255;
-            // 柔光斑：网格中心 (80 + 160i, 80 + 160j)，半径 62，软边
-            const int gx = ((x % 160) - 80), gy = ((y % 160) - 80);
+            // 柔光斑：网格中心 (half + per*i, half + per*j)，半径 rad，软边
+            const int gx = ((x % per) - half), gy = ((y % per) - half);
             const int d2 = gx * gx + gy * gy;
-            if (d2 < 62 * 62) {
-                const int a = (62 * 62 - d2) * 90 / (62 * 62);   // 0..~90/255
+            if (d2 < rad * rad) {
+                const int a = (rad * rad - d2) * 90 / (rad * rad);   // 0..~90/255
                 r = (bl_r * a + r * (255 - a)) / 255;
                 g = (bl_g * a + g * (255 - a)) / 255;
                 b = (bl_b * a + b * (255 - a)) / 255;
@@ -831,40 +842,66 @@ void gfx64_wall_build_default64() {
             row[x] = (uint32_t)((r << 16) | (g << 8) | b);
         }
     }
+    // 定位标记（测试用）：inset / 边长也按同一比例缩放（DEF 尺寸 = 96 / 16，与旧实现相同）
+    const int ins_x = (GFX64_DEF_INSET * w + GFX64_DEF_W / 2) / GFX64_DEF_W;
+    const int ins_y = (GFX64_DEF_INSET * h + GFX64_DEF_H / 2) / GFX64_DEF_H;
+    int mk = (GFX64_DEF_MARK * w + GFX64_DEF_W / 2) / GFX64_DEF_W;
+    if (mk < 1) mk = 1;
     struct Mark { int x, y; uint32_t c; const char* n; };
     const Mark marks[4] = {
-        { GFX64_DEF_INSET,                    GFX64_DEF_INSET,                    rgb(192, 48, 48),  "r" },
-        { GFX64_DEF_W - GFX64_DEF_INSET - GFX64_DEF_MARK, GFX64_DEF_INSET,         rgb(32, 160, 64),  "g" },
-        { GFX64_DEF_INSET,                    GFX64_DEF_H - GFX64_DEF_INSET - GFX64_DEF_MARK, rgb(48, 64, 192), "b" },
-        { GFX64_DEF_W - GFX64_DEF_INSET - GFX64_DEF_MARK, GFX64_DEF_H - GFX64_DEF_INSET - GFX64_DEF_MARK, rgb(224, 192, 48), "y" },
+        { ins_x,           ins_y,           rgb(192, 48, 48),  "r" },
+        { w - ins_x - mk,  ins_y,           rgb(32, 160, 64),  "g" },
+        { ins_x,           h - ins_y - mk,  rgb(48, 64, 192),  "b" },
+        { w - ins_x - mk,  h - ins_y - mk,  rgb(224, 192, 48), "y" },
     };
     // ★ 缺陷 5：默认**不画**（生产观感优先）。只有 ui.wall.markers != 0 时才落笔（测试用）。
     const int want_marks = cfg64_wall_markers64();
-    g_markers_cfg = want_marks;
     int marks_drawn = 0;
     if (want_marks) {
         for (int m = 0; m < 4; m++) {
             bool in_range = true;
-            for (int y = marks[m].y; y < marks[m].y + GFX64_DEF_MARK; y++) {
-                if (y < 0 || y >= g_wallh) { in_range = false; continue; }
-                uint32_t* row = g_wallpx + (uint64_t)y * g_wallw;
-                for (int x = marks[m].x; x < marks[m].x + GFX64_DEF_MARK; x++) {
-                    if (x < 0 || x >= g_wallw) { in_range = false; continue; }
+            for (int y = marks[m].y; y < marks[m].y + mk; y++) {
+                if (y < 0 || y >= h) { in_range = false; continue; }
+                uint32_t* row = dst + (uint64_t)y * w;
+                for (int x = marks[m].x; x < marks[m].x + mk; x++) {
+                    if (x < 0 || x >= w) { in_range = false; continue; }
                     row[x] = marks[m].c;
                 }
             }
             if (in_range) marks_drawn++;
         }
     }
+    return marks_drawn;
+}
+
+// ★ v0.12.13：内置兜底壁纸 -> **调用方缓冲**（w*h，0x00RRGGBB）。锁屏在没有自己的壁纸路径时用它，
+//   与桌面内置壁纸同一套产出，但完全不改桌面壁纸源（g_wallpx / g_wall_desc 一动不动）。
+int gfx64_wall_default_into64(uint32_t* dst, int w, int h) {
+    return wall_default_into64(dst, w, h);
+}
+
+void gfx64_wall_build_default64() {
+    const uint64_t t_build0 = ticks64();
+    if (g_wallpx) { kfree_64(g_wallpx); g_wallpx = nullptr; }
+    g_wallw = GFX64_DEF_W;
+    g_wallh = GFX64_DEF_H;
+    g_wallpx = (uint32_t*)kmalloc_64((uint64_t)g_wallw * g_wallh * 4);
+    if (!g_wallpx) { g_wallw = g_wallh = 0; return; }
+    g_markers_cfg = cfg64_wall_markers64();
+    const int marks_drawn = wall_default_into64(g_wallpx, g_wallw, g_wallh);
     g_wall_markers_drawn = (uint64_t)marks_drawn;
     g_wall_build_ticks = ticks64() - t_build0;
     g_wall_desc = "builtin(default wallpaper)";
+    // 打点里给的是 DEF 尺寸下的标记位置（= wall_default_into64 在 1200x900 下算出来的那四个）
+    const int mx_r = GFX64_DEF_INSET;
+    const int mx_g = GFX64_DEF_W - GFX64_DEF_INSET - GFX64_DEF_MARK;
+    const int my_b = GFX64_DEF_H - GFX64_DEF_INSET - GFX64_DEF_MARK;
     dbg64_line_begin64();
     dbg64_str("[GFX64] wall markers r=");
-    dbg64_dec((uint64_t)marks[0].x); dbg64_str(","); dbg64_dec((uint64_t)marks[0].y);
-    dbg64_str(" g="); dbg64_dec((uint64_t)marks[1].x); dbg64_str(","); dbg64_dec((uint64_t)marks[1].y);
-    dbg64_str(" b="); dbg64_dec((uint64_t)marks[2].x); dbg64_str(","); dbg64_dec((uint64_t)marks[2].y);
-    dbg64_str(" y="); dbg64_dec((uint64_t)marks[3].x); dbg64_str(","); dbg64_dec((uint64_t)marks[3].y);
+    dbg64_dec((uint64_t)mx_r); dbg64_str(","); dbg64_dec((uint64_t)mx_r);
+    dbg64_str(" g="); dbg64_dec((uint64_t)mx_g); dbg64_str(","); dbg64_dec((uint64_t)mx_r);
+    dbg64_str(" b="); dbg64_dec((uint64_t)mx_r); dbg64_str(","); dbg64_dec((uint64_t)my_b);
+    dbg64_str(" y="); dbg64_dec((uint64_t)mx_g); dbg64_str(","); dbg64_dec((uint64_t)my_b);
     dbg64_str(" size=");
     dbg64_dec((uint64_t)GFX64_DEF_MARK);
     dbg64_str(" markers_drawn=");
@@ -977,21 +1014,24 @@ static void log_wall_geom64(int mode, int dx, int dy, int dw, int dh, int num, i
 }
 
 // 源的定点采样（双线性，Q16.16）
-static inline uint32_t src_sample64(int fx16, int fy16) {
+// ★ v0.12.13：参数化成 src_sample_of64(源像素, 源宽, 源高, ...) —— 桌面壁纸面与**锁屏自己的**
+//   壁纸面（见 gfx64_wall_surface_of64）共用这一份采样/适应几何，不再各写一份。
+//   桌面路径行为不变：src_sample64 只是把 g_wallpx/g_wallw/g_wallh 传进去的薄壳。
+static inline uint32_t src_sample_of64(const uint32_t* px, int sw, int sh, int fx16, int fy16) {
     // fx16/fy16 = 源坐标 * 65536
     int x0i = fx16 >> 16, y0i = fy16 >> 16;
     int xf = (fx16 >> 8) & 0xFF, yf = (fy16 >> 8) & 0xFF;
     if (x0i < 0) { x0i = 0; xf = 0; }
     if (y0i < 0) { y0i = 0; yf = 0; }
     int x1i = x0i + 1, y1i = y0i + 1;
-    if (x0i >= g_wallw) x0i = g_wallw - 1;
-    if (y0i >= g_wallh) y0i = g_wallh - 1;
-    if (x1i >= g_wallw) { x1i = g_wallw - 1; xf = 0; }
-    if (y1i >= g_wallh) { y1i = g_wallh - 1; yf = 0; }
-    const uint32_t c00 = g_wallpx[(uint64_t)y0i * g_wallw + x0i];
-    const uint32_t c10 = g_wallpx[(uint64_t)y0i * g_wallw + x1i];
-    const uint32_t c01 = g_wallpx[(uint64_t)y1i * g_wallw + x0i];
-    const uint32_t c11 = g_wallpx[(uint64_t)y1i * g_wallw + x1i];
+    if (x0i >= sw) x0i = sw - 1;
+    if (y0i >= sh) y0i = sh - 1;
+    if (x1i >= sw) { x1i = sw - 1; xf = 0; }
+    if (y1i >= sh) { y1i = sh - 1; yf = 0; }
+    const uint32_t c00 = px[(uint64_t)y0i * sw + x0i];
+    const uint32_t c10 = px[(uint64_t)y0i * sw + x1i];
+    const uint32_t c01 = px[(uint64_t)y1i * sw + x0i];
+    const uint32_t c11 = px[(uint64_t)y1i * sw + x1i];
     const int i00 = (255 - xf) * (255 - yf), i10 = xf * (255 - yf);
     const int i01 = (255 - xf) * yf, i11 = xf * yf;
     const int r = (cc_r(c00) * i00 + cc_r(c10) * i10 + cc_r(c01) * i01 + cc_r(c11) * i11) / (255 * 255);
@@ -999,7 +1039,98 @@ static inline uint32_t src_sample64(int fx16, int fy16) {
     const int b = (cc_b(c00) * i00 + cc_b(c10) * i10 + cc_b(c01) * i01 + cc_b(c11) * i11) / (255 * 255);
     return (uint32_t)((r << 16) | (g << 8) | b);
 }
+static inline uint32_t src_sample64(int fx16, int fy16) {
+    return src_sample_of64(g_wallpx, g_wallw, g_wallh, fx16, fy16);
+}
 
+// ★ v0.12.13：适应模式 -> 目标矩形（fill / fit / stretch / tile / center / span）。
+//   从 wall_compose64() 里**原样**抽出（数值一个没改），让锁屏自己的壁纸面走同一套几何。
+//   sw/sh = 源尺寸，W/H = 屏幕尺寸；dx,dy,dw,dh = 目标矩形；num/den = 缩放比（只给日志用）；
+//   tiles_x/tiles_y = 平铺块数（只给日志用）。
+static void wall_geom64(int sw, int sh, int mode, int W, int H,
+                        int* dx, int* dy, int* dw, int* dh,
+                        int* num, int* den, int* tiles_x, int* tiles_y) {
+    int lx = 0, ly = 0, lw = W, lh = H, ln = 1000, ld = 1000, tx = 1, ty = 1;
+    if (sw <= 0 || sh <= 0) sw = sh = 1;
+    if (mode == GFX64_WALL_TILE) {
+        lw = sw; lh = sh; lx = 0; ly = 0;
+        tx = (W + sw - 1) / sw;
+        ty = (H + sh - 1) / sh;
+        ln = 1000; ld = 1000;
+    } else if (mode == GFX64_WALL_CENTER) {
+        lw = sw; lh = sh;
+        lx = (W - lw) / 2; ly = (H - lh) / 2;
+        ln = 1000; ld = 1000;
+    } else if (mode == GFX64_WALL_STRETCH) {
+        lw = W; lh = H; lx = 0; ly = 0;
+    } else {
+        // fill / fit / span：等比缩放
+        const int n1 = W * 1000 / sw, n2 = H * 1000 / sh;
+        const bool fit = (mode == GFX64_WALL_FIT);
+        ln = fit ? (n1 < n2 ? n1 : n2) : (n1 > n2 ? n1 : n2);
+        ld = 1000;
+        // 填充/跨屏必须**铺满**：向上取整（否则最右/最下会留 1px 底色缝）；适应则向下取整不变形
+        lw = fit ? (sw * ln / 1000) : ((sw * ln + 999) / 1000);
+        lh = fit ? (sh * ln / 1000) : ((sh * ln + 999) / 1000);
+        if (lw < 1) lw = 1;
+        if (lh < 1) lh = 1;
+        lx = (W - lw) / 2;
+        ly = (H - lh) / 2;
+    }
+    if (dx) *dx = lx;
+    if (dy) *dy = ly;
+    if (dw) *dw = lw;
+    if (dh) *dh = lh;
+    if (num) *num = ln;
+    if (den) *den = ld;
+    if (tiles_x) *tiles_x = tx;
+    if (tiles_y) *tiles_y = ty;
+}
+
+// ★ v0.12.13：**通用**导出 —— "给一份像素源，按适应模式产出整屏面"。
+//   需求来源（用户实测 bug）：锁屏壁纸跟着桌面壁纸变。根因是锁屏直接复用桌面那份合成面
+//   （gfx64_wall_surface64），ui.wall.lock_mode 只在日志里出现、从不参与合成 —— 也就是说锁屏
+//   根本没有自己的图。锁屏改用 cfg64_lock_wall_path64() 自己的源之后，需要按 lock_mode 铺图，
+//   于是把桌面这套 fit/adapt 几何 + 双线性采样复用出来，**锁屏与桌面共用一份**（不再各写一份）。
+//   dst 由**调用方**提供（dst_w*dst_h 像素，输出 0x00RRGGBB）：本模块不为第二个壁纸面
+//   偷偷分配巨块，占用多少由调用方一头说清（见 locklogin64.cpp 的 g_lw_px 与注释）。
+//   留白用当前主题的 desktop_base 填（与桌面同一口径）。返回 dst；参数非法返回 nullptr。
+const uint32_t* gfx64_wall_surface_of64(const uint32_t* px, int w, int h, int mode,
+                                        uint32_t* dst, int dst_w, int dst_h) {
+    if (!px || w <= 0 || h <= 0 || !dst || dst_w <= 0 || dst_h <= 0) return nullptr;
+    if (mode < 0 || mode >= GFX64_WALL_MODE_COUNT) mode = GFX64_WALL_FILL;
+    const Theme64Tokens* t = theme64_tokens64();
+    int dx = 0, dy = 0, dw = dst_w, dh = dst_h, num = 1000, den = 1000, tx = 1, ty = 1;
+    wall_geom64(w, h, mode, dst_w, dst_h, &dx, &dy, &dw, &dh, &num, &den, &tx, &ty);
+    (void)num; (void)den; (void)tx; (void)ty;
+    // 1) 底色（留白）
+    for (uint64_t i = 0; i < (uint64_t)dst_w * (uint64_t)dst_h; i++) dst[i] = t->desktop_base;
+    // 2) 铺图（行常量在 x 循环外算一次，与 wall_compose64 同一写法）
+    const bool tile = (mode == GFX64_WALL_TILE);
+    for (int y = 0; y < dst_h; y++) {
+        if (!tile && (y < dy || y >= dy + dh)) continue;
+        uint32_t* row = dst + (uint64_t)y * dst_w;
+        int sy16 = 0;
+        if (tile) {
+            int sy = (y - dy) % h; if (sy < 0) sy += h;
+            sy16 = sy << 16;
+        } else {
+            sy16 = (int)(((int64_t)(y - dy) * h << 16) / dh);
+        }
+        for (int x = 0; x < dst_w; x++) {
+            if (!tile && (x < dx || x >= dx + dw)) continue;
+            int sx16;
+            if (tile) {
+                int sx = (x - dx) % w; if (sx < 0) sx += w;
+                sx16 = sx << 16;
+            } else {
+                sx16 = (int)(((int64_t)(x - dx) * w << 16) / dw);
+            }
+            row[x] = src_sample_of64(px, w, h, sx16, sy16);
+        }
+    }
+    return dst;
+}
 static void wall_compose64() {
     const int W = fb_width(), H = fb_height();
     if (!g_wallpx || g_wallw <= 0 || g_wallh <= 0 || W <= 0 || H <= 0) return;
@@ -1015,31 +1146,8 @@ static void wall_compose64() {
     const uint64_t t0 = ticks64();
     int dx = 0, dy = 0, dw = W, dh = H, num = 1000, den = 1000, tiles_x = 1, tiles_y = 1;
     const int mode = g_mode;
-    if (mode == GFX64_WALL_TILE) {
-        dw = g_wallw; dh = g_wallh; dx = 0; dy = 0;
-        tiles_x = (W + g_wallw - 1) / g_wallw;
-        tiles_y = (H + g_wallh - 1) / g_wallh;
-        num = 1000; den = 1000;
-    } else if (mode == GFX64_WALL_CENTER) {
-        dw = g_wallw; dh = g_wallh;
-        dx = (W - dw) / 2; dy = (H - dh) / 2;
-        num = 1000; den = 1000;
-    } else if (mode == GFX64_WALL_STRETCH) {
-        dw = W; dh = H; dx = 0; dy = 0;
-    } else {
-        // fill / fit / span：等比缩放
-        int n1 = W * 1000 / g_wallw, n2 = H * 1000 / g_wallh;
-        const bool fit = (mode == GFX64_WALL_FIT);
-        num = fit ? (n1 < n2 ? n1 : n2) : (n1 > n2 ? n1 : n2);
-        den = 1000;
-        // 填充/跨屏必须**铺满**：向上取整（否则最右/最下会留 1px 底色缝）；适应则向下取整不变形
-        dw = fit ? (g_wallw * num / 1000) : ((g_wallw * num + 999) / 1000);
-        dh = fit ? (g_wallh * num / 1000) : ((g_wallh * num + 999) / 1000);
-        if (dw < 1) dw = 1;
-        if (dh < 1) dh = 1;
-        dx = (W - dw) / 2;
-        dy = (H - dh) / 2;
-    }
+    // ★ v0.12.13：几何计算抽到 wall_geom64()（锁屏/桌面共用，见 gfx64_wall_surface_of64）
+    wall_geom64(g_wallw, g_wallh, mode, W, H, &dx, &dy, &dw, &dh, &num, &den, &tiles_x, &tiles_y);
     // 1) 底色（留白）
     for (uint64_t i = 0; i < (uint64_t)W * H; i++) g_surface[i] = t->desktop_base;
     // 2) 铺图

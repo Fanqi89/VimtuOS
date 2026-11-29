@@ -1296,6 +1296,15 @@ static inline int gamma_cov64(int a) {
 //   p 指向**已被 fb_row64() 裁剪过**的像素；数学与 draw_blend 的 AA 分支完全相同。
 static inline void blend_px(uint32_t* p, uint32_t fg, int a) {
     if (a >= 255) { *p = fg; return; }
+    // ★ v0.12.13：`ui.antialias=off` 以前是**死开关** —— fontcfg64 把 g_ui_aa 写进来，
+    //   但 blend_px / 两个贴图循环从头到尾没有读过它，"关掉抗锯齿"这件事从来没发生过。
+    //   现在真的生效：覆盖率低于阈值就整点不落墨（1-bit），与终端单色同一口径。
+    //   默认 ui.antialias=1 => 下面这条分支不执行，所有文字都是 8-bit 覆盖率抗锯齿。
+    if (!g_ui_aa) {
+        if (a < FONT64_MONO_THRESHOLD) return;
+        *p = fg;
+        return;
+    }
     if (g_stem_pct != 100) {
         a = a * g_stem_pct / 100;
         if (a > 255) a = 255;

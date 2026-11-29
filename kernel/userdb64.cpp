@@ -17,6 +17,7 @@
 #include "img64.h"
 #include "debug64.h"
 #include "x86_64.h"
+#include "userconf64.h"   // ★ v0.12.13：bootstrap 用户名/口令取自安装向导写的 /etc/user.conf
 
 // ==================== 打点（每类上限，防刷屏）====================
 enum { LOGK_INIT = 0, LOGK_LOGIN, LOGK_CMD, LOGK_ERR, LOGK_N };
@@ -537,15 +538,44 @@ void userdb64_init64() {
     s_cpy(g_ent[g_root_idx].desktop, USERDB64_PATH_MAX, "/root/Desktop");
 
     // 4) 引导用户：表里一个普通用户都没有时建一个（否则开机会没任何可登录账户）
+    // ★ v0.12.13（用户实测缺陷："安装向导里设了用户名，装完系统用户名没变"）：
+    //   根因 = 这里**从不读 /etc/user.conf**，直接写死 add_user64("vimtu", …)。
+    //   安装向导确实把 user=…/pass_salt/pass_hash 写进了目标卷的 /etc/user.conf
+    //   （setup64.cpp install_write_user_conf：vfs64 write /etc/user.conf），但首启时
+    //   users.db 是空的 -> 走这条 bootstrap -> 名字固定 "vimtu" -> 显示名、主目录
+    //   /home/<name>、口令策略全部跟向导无关（lk_uc_applies64() 也因此永远匹配不上）。
+    //   修法：先读 user.conf（幂等、自带 [USERCONF] load 打点），把向导的用户名当 bootstrap 名，
+    //   并把向导的 salt/hash 原样搬进 users.db（同一算法同一格式，无需重算口令）。
     if (userdb64_normal_count64() == 0) {
-        const int idx = add_user64("vimtu", next_uid64(), 0, 0);
+        (void)userdb64_userconf_load64();
+        const char* wiz = userdb64_userconf_user64();
+        const int wiz_ok = (wiz && wiz[0] && s_len(wiz) < USERDB64_NAME_MAX) ? 1 : 0;
+        const char* boot_name = wiz_ok ? wiz : "vimtu";
+        const int idx = add_user64(boot_name, next_uid64(), 0, 0);
+        int pw_moved = 0;
+        if (idx >= 0 && wiz_ok && userdb64_userconf_pass_set64()) {
+            const char* sh = userdb64_userconf_salt_hex64();
+            const char* hh = userdb64_userconf_hash_hex64();
+            const int sh_n = s_len(sh), hh_n = s_len(hh);
+            // 长度必须与 users.db 的字段容量一致（16B salt / 32B hash 的十六进制）
+            if (sh_n > 0 && sh_n < USERDB64_SALT_MAX && hh_n > 0 && hh_n < USERDB64_HASH_MAX) {
+                s_cpy(g_ent[idx].salt, USERDB64_SALT_MAX, sh);
+                s_cpy(g_ent[idx].hash, USERDB64_HASH_MAX, hh);
+                g_dirty = 1;
+                pw_moved = 1;
+            }
+        }
         if (log_ok64(LOGK_INIT)) {
             dbg64_line_begin64();
             dbg64_str("[USER64] userdb firstboot bootstrap user=");
-            dbg64_str("vimtu");
+            dbg64_str(g_ent[idx >= 0 ? idx : 0].name);
             dbg64_str(" uid=");
             dbg64_dec((uint64_t)(idx >= 0 ? g_ent[idx].uid : 0));
-            dbg64_str(" (no password)\n");
+            dbg64_str(" src=");
+            dbg64_str(wiz_ok ? "user.conf" : "default");
+            dbg64_str(" pass_moved=");
+            dbg64_dec((uint64_t)pw_moved);
+            dbg64_str(pw_moved ? " (password from installer)\n" : " (no password)\n");
             dbg64_line_end64();
         }
     }
@@ -1057,7 +1087,9 @@ int userdb64_selftest64() {
         set_home64(&t);
         s_cpy(t.hash, USERDB64_HASH_MAX, "00112233");
         s_cpy(t.salt, USERDB64_SALT_MAX, "ffeeddcc");
-        s_cpy(t.avatar, USERDB64_PATH_MAX, "builtin:2");
+        // ★ v0.12.13：旧头像预设（builtin:N）已随"删除旧用户头像预设"下线，
+        //   自检样本改成**文件路径**（现在头像字段唯一合法的形态），顺带证明路径能原样往返。
+        s_cpy(t.avatar, USERDB64_PATH_MAX, "/av/x.png");
         t.theme = 3;
         s_cpy(t.wall, USERDB64_PATH_MAX, "/wall/x.png");
         t.lock_mode = 1;
@@ -1093,7 +1125,7 @@ int userdb64_selftest64() {
             if (!s_eq(r.name, "selftest") || r.uid != 4242) fails |= 128;
             if (!s_eq(r.home, "/home/selftest") || !s_eq(r.desktop, "/home/selftest/Desktop")) fails |= 128;
             if (!s_eq(r.hash, "00112233") || !s_eq(r.salt, "ffeeddcc")) fails |= 128;
-            if (!s_eq(r.avatar, "builtin:2") || r.theme != 3 || r.lock_mode != 1) fails |= 128;
+            if (!s_eq(r.avatar, "/av/x.png") || r.theme != 3 || r.lock_mode != 1) fails |= 128;
             if (!s_eq(r.wall, "/wall/x.png")) fails |= 128;
         }
     }

@@ -85,7 +85,7 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 # ★ 唯一真源护栏（v0.5.8 实测踩过）：这里**只能有一个** VIMTUOS_VERSION 定义。曾经因为编辑
 #   插行把旧版本号留在下面，后定义的 0.5.6 覆盖了 0.5.8 —— 内核串、设置页"关于"、ISO 的
 #   /VERSION 全都跟着错，而且构建照样 EXIT=0。下面这条断言让"多写一行"立刻构建失败。
-VIMTUOS_VERSION="0.12.12"   # ★ v0.12.4：真 HTTPS 打通（mbedTLS 3.6.2 + TLS 1.3 + 证书链校验 + 错证书必须失败）；CLOCK_REALTIME 改真墙钟；用户栈 16→64 KiB；内核网关路由 + TCP 校验和根因
+VIMTUOS_VERSION="0.12.13"   # ★ v0.12.13：用户 15 项实机缺陷批修（新建文件夹/拖影/多选拖动/滚轮+滚动条/壁纸解耦/头像/安装向导用户名/删商店/缩略图网格/文字与窗口打磨）   # ★ v0.12.4：真 HTTPS 打通（mbedTLS 3.6.2 + TLS 1.3 + 证书链校验 + 错证书必须失败）；CLOCK_REALTIME 改真墙钟；用户栈 16→64 KiB；内核网关路由 + TCP 校验和根因
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，
@@ -1607,20 +1607,25 @@ fi
 #   4) probe64.py 断言内核二进制里搜不到这四个程序的字节（交付 = 卷里的文件）。
 #   端到端验收：python tests/vpkg64_test.py（CLI / deb / GUI 三路 + 反例 + 宿主侧卷校验）。
 # ============================================================================
-echo "==> ★ 应用商店/包管理器：/bin/vpkg + /bin/store + /opt/vpkg 仓库（全用户态，内核 0 字节）"
+echo "==> ★ 包管理器：/bin/vpkg + /opt/vpkg 仓库（全用户态，内核 0 字节）"
+# ★ v0.12.13（用户要求"删除旧的应用商店"）：/bin/store（GUI 商店）**整套下线** ——
+#   ① user/store/build_store.sh 不再编译 store.c；
+#   ② 这里不再把 store.elf 传给打包器，所以系统卷里没有 /bin/store；
+#   ③ kernel/app64.cpp 的内置应用表与种子快捷方式里的"商店"一并删除。
+#   包的安装能力保留：/bin/vpkg（以及由同一份字节派生的 /usr/bin/dpkg、/usr/bin/apt）。
 bash user/store/build_store.sh
 "$PY" tools/probe64.py --kernel "$BUILD/kernel64_os.bin" --mode mid \
-      "$BUILD/store/vpkg.elf" "$BUILD/store/store.elf" "$BUILD/store/demo_cli.elf" "$BUILD/store/demo_gui.elf"
+      "$BUILD/store/vpkg.elf" "$BUILD/store/demo_cli.elf" "$BUILD/store/demo_gui.elf"
 "$PY" tools/store_pack_win.py --make-shipped --repo-out "$BUILD/store/repo" \
-      --vpkg "$BUILD/store/vpkg.elf" --store "$BUILD/store/store.elf"
+      --vpkg "$BUILD/store/vpkg.elf"
 STORE_VOL_IN="$BUILD/netvol.img"
 [ -f "$STORE_VOL_IN" ] || STORE_VOL_IN="$BUILD/fontvol.img"
-if [ -f "$STORE_VOL_IN" ] && [ -f "$BUILD/store/vpkg.elf" ] && [ -f "$BUILD/store/store.elf" ]; then
+if [ -f "$STORE_VOL_IN" ] && [ -f "$BUILD/store/vpkg.elf" ]; then
     "$PY" tools/store_pack_win.py --vol-in "$STORE_VOL_IN" --vol-out "$BUILD/storevol.img" \
-          --vpkg "$BUILD/store/vpkg.elf" --store "$BUILD/store/store.elf" \
+          --vpkg "$BUILD/store/vpkg.elf" \
           --repo "$BUILD/store/repo" --system "$BUILD/system.img" --disk "$BUILD/sysdisk.img"
 else
-    echo "ERROR: 缺少 $STORE_VOL_IN 或 build64/store/*.elf —— 应用商店没装进系统卷" >&2
+    echo "ERROR: 缺少 $STORE_VOL_IN 或 build64/store/vpkg.elf —— 包管理器没装进系统卷" >&2
     exit 1
 fi
 

@@ -173,6 +173,11 @@ static inline const char* userdb64_userconf_tz64(void)    { return g_uc_tz; }
 static inline int  userdb64_userconf_tz_offset64(void)    { return g_uc_off; }
 static inline int  userdb64_userconf_pass_set64(void)     { return g_uc_pass; }
 static inline int  userdb64_userconf_lang64(void)         { return g_uc_lang; }
+// ★ v0.12.13（安装向导用户名不生效）：把向导写下的 salt/hash **原样**交给用户表。
+//   两处用的是同一套算法与同一份十六进制格式（USERDB64_* 常量），所以不需要重算口令 ——
+//   直接搬字符串即可让"安装时设的口令"在 users.db 里生效。
+static inline const char* userdb64_userconf_salt_hex64(void) { return g_uc_salt; }
+static inline const char* userdb64_userconf_hash_hex64(void) { return g_uc_hash; }
 
 // 校验口令：pass_set=0 -> 1（无需口令）；否则按 salt+hash 重算一遍再定长比较
 static inline int userdb64_userconf_check_pw64(const char* pw) {

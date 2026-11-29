@@ -247,6 +247,8 @@ void* page_alloc_64();
 void page_free_64(void* p);
 
 #define FB64_2MB 0x200000ull
+// ★ v0.12.13：1 GiB 大页（真机固件常用它覆盖 0..N GiB；LFB 就可能落在里面）
+#define FB64_1GB 0x40000000ull
 
 static inline uint64_t fb64_cr0_get64(void) {
     uint64_t v; __asm__ volatile("mov %%cr0, %0" : "=r"(v)); return v;
@@ -323,10 +325,27 @@ static int fb64_upgrade_ro64(uint64_t pa, uint64_t bytes) {
     for (uint64_t chunk = first; chunk < last; chunk += FB64_2MB) {
         const uint64_t e4 = l4[(chunk >> 39) & 511u];
         if (!(e4 & 1u)) continue;
-        const uint64_t* l3 = (const uint64_t*)(uintptr_t)(e4 & FB64_PA_MASK);
+        uint64_t* l3 = (uint64_t*)(uintptr_t)(e4 & FB64_PA_MASK);
         const uint64_t e3 = l3[(chunk >> 30) & 511u];
         if (!(e3 & 1u)) continue;
-        if (e3 & 0x80u) continue;                    // 1 GiB 大页：要拆分才能改，本层**不做**（如实跳过）
+        // ★ v0.12.13：**1 GiB 大页也要能升级**（真机"亮屏但不显示画面"的一条实因）。
+        //   原来这里 `if (e3 & 0x80) continue;` —— 而真机固件/我们的早期映射经常用
+        //   1 GiB 页把 0..N GiB 整段盖住。于是 LFB 落在这段里时：
+        //     走查报 ro -> fb64_remap64 无项可补（映射已存在）-> 本函数又跳过 ->
+        //     fb_usable=0 -> 按设计"一律不碰屏" -> 屏幕亮着但一块像素都不画。
+        //   修法与 2 MiB 那条同一纪律：**只翻 RW(bit1)**，地址位/页大小一概不动，
+        //   并且必须先确认该项真的指向目标物理页（否则等于放开无关物理页的写权限），
+        //   改完每页跟一条 invlpg（改的是已存在、可能已被 TLB 缓存的项）。
+        //   不拆大页（拆页要新建页表页，风险与收益不成比例）。
+        if (e3 & 0x80u) {                            // 1 GiB 大页
+            const uint64_t g = chunk & ~(FB64_1GB - 1ull);
+            if ((e3 & FB64_PA_MASK) != g) continue;         // 非恒等：不猜，跳过
+            if (e3 & 2u) continue;                          // 本来就可写
+            fb64_cr0_set64(cr0_nw); l3[(chunk >> 30) & 511u] = e3 | 2u; fb64_cr0_set64(cr0);
+            __asm__ volatile("invlpg (%0)" : : "r"((void*)(uintptr_t)chunk) : "memory");
+            up++;
+            continue;
+        }
         uint64_t* l2 = (uint64_t*)(uintptr_t)(e3 & FB64_PA_MASK);
         const uint64_t i2 = (chunk >> 21) & 511u;
         const uint64_t e2 = l2[i2];
@@ -387,9 +406,24 @@ static int fb64_set_uc_pages64(uint64_t pa, uint64_t bytes) {
     for (uint64_t chunk = first; chunk < last; chunk += FB64_2MB) {
         const uint64_t e4 = l4[(chunk >> 39) & 511u];
         if (!(e4 & 1u)) continue;
-        const uint64_t* l3 = (const uint64_t*)(uintptr_t)(e4 & FB64_PA_MASK);
+        uint64_t* l3 = (uint64_t*)(uintptr_t)(e4 & FB64_PA_MASK);
         const uint64_t e3 = l3[(chunk >> 30) & 511u];
-        if (!(e3 & 1u) || (e3 & 0x80u)) continue;                 // 1 GiB 大页：不拆
+        if (!(e3 & 1u)) continue;
+        // ★ v0.12.13：**1 GiB 大页也要改成不缓存**（真机"亮屏但不显示画面"的另一条实因）。
+        //   原来这里直接跳过 1 GiB 项，于是 LFB 落在大页里时 `[FB64] lfb cache=wb` ——
+        //   写下去的像素停在 CPU cache 里，带脏页跟踪的显示端（真机独显 / 虚拟 GPU）
+        //   永远看不到我们画的东西：屏幕亮着，画面停在固件那张。
+        //   只加 PCD|PWT(0x18)，地址位/页大小/RW 一概不动（与 2 MiB 那条完全同纪律），
+        //   并且同样先确认该项真的指向目标物理页；改完 invlpg（改的是已存在项）。 
+        if (e3 & 0x80u) {                                         // 1 GiB 大页
+            const uint64_t g = chunk & ~(FB64_1GB - 1ull);
+            if ((e3 & FB64_PA_MASK) != g) continue;                // 非恒等：不猜，跳过
+            if ((e3 & 0x18u) == 0x18u) { n++; continue; }          // 已经 UC
+            fb64_cr0_set64(cr0_nw); l3[(chunk >> 30) & 511u] = e3 | 0x18u; fb64_cr0_set64(cr0);
+            __asm__ volatile("invlpg (%0)" : : "r"((void*)(uintptr_t)chunk) : "memory");
+            n++;
+            continue;
+        }
         uint64_t* l2 = (uint64_t*)(uintptr_t)(e3 & FB64_PA_MASK);
         const uint64_t i2 = (chunk >> 21) & 511u;
         const uint64_t e2 = l2[i2];
@@ -536,6 +570,9 @@ __attribute__((noinline)) static void fb64_log_source64(int st_first, int st_las
     dbg64_str(" w=");               dbg64_dec((uint64_t)fb_w);
     dbg64_str(" h=");               dbg64_dec((uint64_t)fb_h);
     dbg64_str(" pitch=");           dbg64_dec((uint64_t)fb_pitch);
+    // ★ v0.12.13：bpp 也留证 —— 真机"屏幕亮但没画面"第一件事就是确认固件给的
+    //   bpp/编码是否与我们写屏的假设（32bpp、BGRx）一致。
+    dbg64_str(" bpp=");             dbg64_dec((uint64_t)fb_bpp);
     dbg64_str(" hi4g=");            dbg64_putc(fb_addr > 0xFFFFFFFFull ? '1' : '0');
     dbg64_str(" pt=");
     dbg64_str(st_first == 0 ? "unmapped" : (st_first == 1 ? "ro" : "rw"));

@@ -1705,6 +1705,12 @@ int64_t wl64_surface_title_alpha64(uint64_t surf, uint64_t out_uptr, uint64_t ca
     const uint64_t need = (uint64_t)WL64_TITLE_BMP_W64 * (uint64_t)WL64_TITLE_BMP_H64;
     if (cap < need) return WL64_EINVAL64;
     if (!user64_range_ok64(out_uptr, need)) return WL64_EFAULT64;
+    // ★ v0.12.13（文字一致性）：这里原来**没有 font_select** —— 用的是全局 `cur`，
+    //   而它会随最后调用 font_select() 的地方漂移（内核机身每次画字都 select(2)，
+    //   但 ring3 合成器/其它模块可能把它留在别的面上）。结果是同一套标题有时用
+    //   比例面、有时用等宽面，字宽/字重都不一样 —— 观感上就是"标题字突然变形"。
+    //   与内核 UI 正文用同一条字体查询链（face 2 = 等宽面，汉字经查询链落到 CJK 面）。
+    font_select(2);
     const int w = font_raster_text64(s->title, g_wl64_title_bmp64, (int)WL64_TITLE_BMP_W64,
                                      (int)WL64_TITLE_BMP_W64, (int)WL64_TITLE_BMP_H64);
     for (uint64_t i = 0; i < need; i++) *(uint8_t*)(uintptr_t)(out_uptr + i) = g_wl64_title_bmp64[i];

@@ -123,7 +123,11 @@ void cfg64_set_lock_wall_mode64(int mode);
 // 壁纸文件路径（VimtuFS2 卷内；空 = 用内核内置兜底壁纸）
 int  cfg64_wall_path64(char* out, int out_max);
 void cfg64_set_wall_path64(const char* path);
-// 头像路径（下一波锁屏/开始菜单用；本批建键）
+// ★ v0.12.13（用户需求"桌面壁纸与锁屏壁纸互相独立"）：锁屏壁纸**自己的**路径。
+//   与 ui.wall.path 完全解耦：空 = 用内置兜底渐变（**不是**桌面那张图 —— 那正是要修的缺陷）。
+int  cfg64_lock_wall_path64(char* out, int out_max);
+void cfg64_set_lock_wall_path64(const char* path);
+// 头像路径（锁屏/开始菜单/设置都用它；空 = 首字母兜底）
 int  cfg64_avatar_path64(char* out, int out_max);
 void cfg64_set_avatar_path64(const char* path);
 // Dock 几何：长度（0 = 自动=图标数）/ 高度 / 图标边长 / 图标间距

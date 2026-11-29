@@ -109,7 +109,12 @@ static const Cfg64Def kDefs[] = {
     { "ui.wall.mode",      CFG64_T_INT,  0,    nullptr },   // 桌面壁纸适应模式（0 填充=默认）
     { "ui.wall.markers",   CFG64_T_INT,  0,    nullptr },   // ★ 缺陷 5：内置壁纸四角定位标记（默认 0=不可见）
     { "ui.wall.lock_mode", CFG64_T_INT,  0,    nullptr },   // 锁屏壁纸适应模式（下一波锁屏用）
-    { "ui.wall.path",      CFG64_T_STR,  0,    ""        }, // 壁纸文件路径（VimtuFS2 内；空=内置兜底）
+    // ★ v0.12.13：默认桌面壁纸改成 beijing1920x1080.png（用户指定）。落点是**卷内真实路径**
+    //   （/Wallpapers/ 只是打包期别名，vfs64 的 kPathAlias 里没有它）。文件不在卷里时
+    //   gui64 的加载会失败并回落到内置兜底壁纸 —— 所以这条默认值不会造成黑屏/空桌面。
+    { "ui.wall.path",      CFG64_T_STR,  0,    "/System/themes/wallpapers/beijing1920x1080.png" },
+    // ★ v0.12.13：锁屏壁纸与桌面壁纸**互相独立**（空 = 内置兜底渐变，不是桌面那张图）
+    { "ui.wall.lock_path", CFG64_T_STR,  0,    ""        },
     { "ui.avatar.path",    CFG64_T_STR,  0,    ""        }, // 头像文件路径（下一波用）
     { "dock.len",          CFG64_T_INT,  0,    nullptr },   // Dock 长度（0 = 自动）
     { "dock.size",         CFG64_T_INT,  60,   nullptr },   // Dock 高（Token 60）
@@ -754,6 +759,13 @@ void cfg64_set_lock_wall_mode64(int mode) {
 int  cfg64_wall_path64(char* out, int out_max) { return config64_get_str64("ui.wall.path", "", out, out_max); }
 void cfg64_set_wall_path64(const char* path) { config64_set_str64("ui.wall.path", path ? path : ""); }
 int  cfg64_avatar_path64(char* out, int out_max) { return config64_get_str64("ui.avatar.path", "", out, out_max); }
+// ★ v0.12.13：锁屏壁纸独立路径（与 ui.wall.path 解耦）
+int  cfg64_lock_wall_path64(char* out, int out_max) {
+    return config64_get_str64("ui.wall.lock_path", "", out, out_max);
+}
+void cfg64_set_lock_wall_path64(const char* path) {
+    config64_set_str64("ui.wall.lock_path", path ? path : "");
+}
 void cfg64_set_avatar_path64(const char* path) { config64_set_str64("ui.avatar.path", path ? path : ""); }
 
 int  cfg64_dock_len64() { int v = config64_get_int64("dock.len", 0); return v < 0 ? 0 : v; }

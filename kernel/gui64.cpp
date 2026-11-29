@@ -107,8 +107,7 @@ extern "C" const uint8_t _binary_icon_start_mini_bin_end[];
 // ★ 本批（Windows 11 现代外观）：底部 32px 老任务栏 → Dock（高 60 + 离底 16 = 76）。
 //   TASKBAR_H 这个名字**保留**，语义改为"底部保留区高度"（窗口最大化/拖拽钳制、图标拖动边界、
 #define GUI64_GRIP   6          // ★ P5：窗口边缘/四角抓取带宽（px；窗口布局常数，不是视觉 Token）
-#define TITLE_H      24         // 标题栏高
-#define TITLE_H      24         // 标题栏高
+#define TITLE_H      24         // 标题栏高（★ v0.12.13：原来这几行被重复定义两次，去掉一份）
 #define BORDER       1          // 边框
 #define DECO_H       (TITLE_H + BORDER)     // 客户区相对窗口顶部的偏移
 #define DECO_W       (BORDER * 2)           // 客户区相对窗口左侧的偏移
@@ -2760,7 +2759,12 @@ static void draw_title_buttons_rect64(int x, int y, int w) {
         uint32_t bg;
         if (b == 2) bg = hov ? t->btn_close_hover : t->btn_close;
         else        bg = hov ? t->btn_bg_hover : t->btn_bg;
-        gfx64_fill_round64(x, by, bw, bh, THEME64_R_BUTTON, bg, 255);
+        // ★ v0.12.13（UI 打磨）：圆角原来直接传 THEME64_R_BUTTON(9)，而按钮是 24x16，
+        //   fill_round 会把半径夹到 h/2=8 —— 24x16 + r8 实际画出来是**胶囊形**（两端半圆），
+        //   和 Windows 10/11 的"圆角小方块"观感差很远。这里按 h 夹到 5，得到明确的圆角方块，
+        //   同时保留 Token 更小时以 Token 为准（主题可继续调小）。
+        const int r_btn = (THEME64_R_BUTTON < 5) ? THEME64_R_BUTTON : 5;
+        gfx64_fill_round64(x, by, bw, bh, r_btn, bg, 255);
         const int cx = x + bw / 2;
         const int cy = by + bh / 2;
         if (b == 0) {                       // 最小化：底部短横线
@@ -2810,6 +2814,18 @@ void gui64_deco_frame64(int x, int y, int w, int h, const char* title, int activ
         icons64_draw_kind64(icon_kind, x + 6, y + BORDER + 4, 16,
                             icons64_app_color64(icon_kind), 255) == 0) {
         tx = x + 26;
+    }
+    // ★ v0.12.13（UI 打磨 · 焦点线索）：标题栏与客户区之间补一条 1px 分隔线。
+    //   原来两者之间什么都没有 —— 标题栏玻璃直接压在内容上，观感"糊成一片"、
+    //   而且看不出哪个窗口是活动的（v0.12.10 把焦点做成"指针按下才迁移"之后更需要这个线索）。
+    //   线画在标题带的**最后一行**（y + DECO_H - 1，仍在客户区之外），
+    //   所以不会被客户区内容覆盖，也不需要改任何 clip；两端各留 6px 避开圆角。
+    {
+        const int sy = y + DECO_H - 1;
+        const uint32_t lc = active ? t->accent : t->win_frame;
+        const int la = active ? 130 : 70;
+        for (int i = BORDER + 6; i < w - BORDER - 6; i++)
+            gfx64_blend64(x + i, sy, lc, la);
     }
     text_ttf(tx, ty, (title && title[0]) ? title : "", t->title_txt);
     // 4) 三个按钮（简化绘制：三条横线/方块；关闭按钮红底）
@@ -3844,7 +3860,12 @@ static void handle_mouse_press(int mx, int my, int button) {
             dbg64_str("[UI] desktop icon select kind=");
             dbg64_dec((uint64_t)desktopops64_kind64(hit));
             dbg64_nl();
-            dirty_add(icx - 6, icy - 6, ICON_CELL_W + 12, ICON_CELL_H + 12);
+            // ★ v0.12.13：图标脏区必须盖住**中文标签底板**的真实范围（缺陷 #2）。
+            //   根因：底板宽度是"标签实测宽 + 8"且按 48 的图标居中，"我的电脑/新建文件夹"这类 4~5 汉字
+            //   名字会让底板左缘跑到 x-12/x-20，而旧脏区只到 x-6 —— 左边 6~14px 永远不被重绘（半截字/残影）。
+            //   现在左侧外扩 20（= desktopops64 的 DOPS_DIRTY_L，那边同时把标签按整字符截到 72px 以内），
+            //   与 desktopops64 的 sel_dirty_one 逐字一致：画到哪里就脏到哪里。
+            dirty_add(icx - 20, icy - 6, ICON_CELL_W + 28, ICON_CELL_H + 12);
             return;
         }
     }
@@ -3973,7 +3994,8 @@ static void handle_mouse(void) {
                 if (ii < 0) break;
                 int ox = 0, oy = 0;
                 desktopops64_pos64(ii, &ox, &oy);
-                dirty_add(ox - 6, oy - 6, ICON_CELL_W + 12, ICON_CELL_H + 12);
+                // ★ v0.12.13：旧位置的脏区同样要左扩 20（中文标签底板越界，见 3847 处的说明）
+                dirty_add(ox - 20, oy - 6, ICON_CELL_W + 28, ICON_CELL_H + 12);
             }
             if (desktopops64_drag_group64(dx, dy)) {
                 // 组内每项的"新位置"
@@ -3982,7 +4004,7 @@ static void handle_mouse(void) {
                     if (ii < 0) break;
                     int nx = 0, ny = 0;
                     desktopops64_pos64(ii, &nx, &ny);
-                    dirty_add(nx - 6, ny - 6, ICON_CELL_W + 12, ICON_CELL_H + 12);
+                    dirty_add(nx - 20, ny - 6, ICON_CELL_W + 28, ICON_CELL_H + 12);   // ★ v0.12.13：同上（左扩 20）
                 }
             }
         }
@@ -3993,13 +4015,15 @@ static void handle_mouse(void) {
         if (desktopops64_selbox_update64(mx, my)) {
             desktopops64_select_rect64();
             // 重绘所有图标格（选中底色变化）：取全部图标格的并集作为脏区
+            // ★ v0.12.13：左边界同样左扩 20（= 中文标签底板的最大越界），右/下边界沿用 6/6 ——
+            //   与 gui64 里其它图标脏区、desktopops64 的 sel_dirty_one 用的是**同一组数字**。
             int ux0 = 1 << 30, uy0 = 1 << 30, ux1 = -1, uy1 = -1;
             for (int ii = 0; ii < desktopops64_count64(); ii++) {
                 int x = 0, y = 0;
                 desktopops64_pos64(ii, &x, &y);
-                if (x - 6 < ux0) ux0 = x - 6;
+                if (x - 20 < ux0) ux0 = x - 20;
                 if (y - 6 < uy0) uy0 = y - 6;
-                if (x + ICON_CELL_W + 6 > ux1) ux1 = x + ICON_CELL_W + 6;
+                if (x + ICON_CELL_W + 8 > ux1) ux1 = x + ICON_CELL_W + 8;
                 if (y + ICON_CELL_H + 6 > uy1) uy1 = y + ICON_CELL_H + 6;
             }
             if (ux1 > ux0) dirty_add(ux0, uy0, ux1 - ux0, uy1 - uy0);

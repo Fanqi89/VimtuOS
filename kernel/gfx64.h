@@ -56,6 +56,19 @@ void  gfx64_blur_invalidate64();
 void  gfx64_wall_draw64(int x, int y, int w, int h);      // 把壁纸画进后备缓冲（只动这个矩形）
 const char* gfx64_wall_last_geom64();                    // 最近一次 [GFX64] wall 打点原文（验收用）
 
+// ==================== ★ v0.12.13：锁屏壁纸与桌面壁纸解耦 ====================
+// 需求来源（用户实测）：换了桌面壁纸，锁屏壁纸跟着变。根因是锁屏直接复用桌面那份合成面
+// （gfx64_wall_surface64），ui.wall.lock_mode 只进日志、从不参与合成 —— 锁屏没有自己的图。
+// 下面两个导出把"锁屏自己的图"这条路打通，并且**桌面壁纸源完全不受影响**：
+//   * gfx64_wall_default_into64：把内置兜底壁纸（同一套渐变+柔光斑+细颗粒）画进调用方缓冲，
+//     不碰 g_wallpx/g_wall_desc —— 锁屏在没有自己的壁纸路径时用它，而不是借用桌面那张图；
+//   * gfx64_wall_surface_of64：给一份像素源，按适应模式（fill/fit/stretch/tile/center/span）
+//     铺成整屏面。锁屏与桌面共用同一套 fit/adapt 几何 + 双线性采样，不各写一份。
+//   dst 一律由**调用方**提供（本模块不为第二个壁纸面偷偷分配巨块）；输出 0x00RRGGBB。
+int gfx64_wall_default_into64(uint32_t* dst, int w, int h);   // 返回落笔的定位标记数（0..4）
+const uint32_t* gfx64_wall_surface_of64(const uint32_t* px, int w, int h, int mode,
+                                        uint32_t* dst, int dst_w, int dst_h);
+
 // ==================== 基础图元 ====================
 void gfx64_blend64(int x, int y, uint32_t c, int a);                       // 单像素 alpha 混合（受裁剪）
 void gfx64_fill_round64(int x, int y, int w, int h, int r, uint32_t c, int a);

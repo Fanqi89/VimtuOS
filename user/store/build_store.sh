@@ -80,12 +80,12 @@ $CC $CFLAGS_COMMON $CFLAGS_NOSSE -Os -c user/store/vpkg.c -o "$OBJ/vpkg.o"
 $LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/store/vpkg64.ld \
     -o "$BUILD/vpkg.elf" $OBJ/vpkg.o $VS_OBJS $LIB_OBJS
 
-# ---- ② /bin/store（GUI：合成器客户端 + font64；-Os 换体积）----
+# ---- ② /bin/store（GUI 商店）—— ★ v0.12.13：**已下线，不再编译**（用户要求删除旧应用商店）。
+#   历史：这里编 store.c（走 /bin/wm 合成器 + font64）并装到 /bin/store。用户明确要求
+#   "删除旧的应用商店，不需要再做一个"，所以整条产出线摘除；包管理能力保留在 /bin/vpkg
+#   （以及由它派生的 /usr/bin/dpkg、/usr/bin/apt），GUI 商店不再存在。
+#   仍然编译 wl.o：下一段的 demo_gui.elf 要用它。
 $CC $CFLAGS_COMMON $CFLAGS_NOSSE -Os -c user/lib/wl.c -o "$OBJ/wl.o"
-$CC $CFLAGS_COMMON -msse -msse2 -Os -c user/lib/font64.c -o "$OBJ/font64.o"
-$CC $CFLAGS_COMMON $CFLAGS_NOSSE -DVS_STORE_GUI -Os -c user/store/store.c -o "$OBJ/store.o"
-$LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/store/store64.ld \
-    -o "$BUILD/store.elf" $OBJ/store.o $VS_OBJS_GUI $OBJ/wl.o $OBJ/font64.o $LIB_OBJS
 
 # ---- ③④ 示例包载荷（.vap64 的 payload；ELF 且 <= 32768 B）----
 $CC $CFLAGS_COMMON $CFLAGS_NOSSE -c user/store/demo_cli.c -o "$OBJ/demo_cli.o"
@@ -96,7 +96,8 @@ $LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/apps/evshm_demo.l
     -o "$BUILD/demo_gui.elf" $OBJ/demo_gui.o $OBJ/wl.o $LIB_OBJS
 PYBIN="${PY:-py -3}"
 # ---- 自检：静态 ELF64 + PT_LOAD 落在 4GiB..4GiB+64KiB + 入口在段内 ----
-$PYBIN - "$BUILD/vpkg.elf" "$BUILD/store.elf" "$BUILD/demo_cli.elf" "$BUILD/demo_gui.elf" <<'PYEOF'
+# ★ v0.12.13：/bin/store 已下线，自检列表里不再包含 store.elf（它现在不产出）
+$PYBIN - "$BUILD/vpkg.elf" "$BUILD/demo_cli.elf" "$BUILD/demo_gui.elf" <<'PYEOF'
 import os, struct, sys
 lo, hi = 0x100000000, 0x100000000 + 0x10000
 # ★ v0.10.3: /bin/vpkg 走大映像基址（user/store/vpkg64.ld, 4GiB+576KiB）。

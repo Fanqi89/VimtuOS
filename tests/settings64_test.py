@@ -79,7 +79,9 @@ CID_WALLFIT_BASE = 90             # +0..5 = 填充/适应/拉伸/平铺/居中/�
 CID_LOCKFIT_BASE = 100
 CID_DOCK_LEN, CID_DOCK_ICON, CID_DOCK_GAP = 110, 111, 112
 CID_FONT_BASE = 120               # +0/1/2 = 14/16/18
-CID_AVATAR_PRESET = 147
+# ★ v0.12.13：旧预设按钮（147）已删除；头像页只剩"自定义路径框 + 应用"这条写入路径
+CID_AVATAR_FIELD, CID_AVATAR_APPLY = 145, 146
+CID_AVATAR_PRESET = 147            # 已下线（保留常量只为了断言"它不再出现"）
 CID_UNAME_FIELD = 150
 CID_PW_FIELD, CID_PW_CLEAR = 160, 162
 CID_HW_CHECK = 170
@@ -688,31 +690,35 @@ def main():
         if not open_settings(vm, checks, "第1遍(头像)"):
             raise SystemExit(1)
         goto_page(vm, P_AVATAR, checks, "第1遍")
-        # ★ v0.5.8：点击成功判据改成 `[SET64] avatar preset`（预设头像按钮的新打点）——
-        #   它**成功与无预设都会打**，比旧行为里的 `[USER64] avatar user=` 更准（后者只在真换了
-        #   文件头像时才打；夹具没有 /Avatars 时永远等不到，会被误判成"点击没生效"）。
-        _, since = click_ctl(vm, P_AVATAR, CID_AVATAR_PRESET, checks, "第1遍-头像",
-                             expect="[SET64] avatar preset")
+        # ★ v0.12.13（需求变更，判据同步改、强度不降）：用户要求"删除设置里的旧用户头像预设"，
+        #   所以 ① 3 个程序化内置头像（builtin:0/1/2）与 ② "预设头像（/Avatars 循环）"按钮
+        #   （CID_AVATAR_PRESET=147）**整套删除**，旧断言"点预设按钮换头像"不再成立 ——
+        #   那是功能被设计删除，不是被改坏。新的等价强度落在三件**仍必须成立**的事上：
+        #     a) 旧预设入口真的没了（反向断言：日志里不许再出现 [SET64] avatar preset）；
+        #     b) 唯一保留的头像写入路径（自定义路径框 145 + 应用 146）仍然登记且可点；
+        #     c) 点下去要么真换成功（src 必须是真实 *.png）、要么如实报具体 FAIL 原因且不写假路径。
+        check("旧头像预设入口已删除（日志里不再出现 [SET64] avatar preset）",
+              last(r"\[SET64\] avatar preset", vm.log()) is None, "未出现（正确）")
+        f_field = ctl_xy(vm, P_AVATAR, CID_AVATAR_FIELD)
+        f_apply = ctl_xy(vm, P_AVATAR, CID_AVATAR_APPLY)
+        check("头像页仍保留自定义路径输入框(145)与应用按钮(146)",
+              f_field is not None and f_apply is not None,
+              "field=%s apply=%s" % ("有" if f_field else "无", "有" if f_apply else "无"))
+        _, since = click_ctl(vm, P_AVATAR, CID_AVATAR_APPLY, checks, "第1遍-头像应用",
+                             expect="[USER64] avatar")
         av = last(r"\[USER64\] avatar user=(\S+) src=(\S+) via=settings px=(\d+)x(\d+) saved=1", vm.log())
-        # ★ v0.5.8 判据对齐（需求变更 + 夹具差异，两条分支都是硬断言，强度不降）：
-        #   "预设头像"按钮不再写死 /logo/kaisi.png，而是按 **/Avatars 目录循环**。
-        #   · 真实系统盘（build64/sysdisk.img）里有 6 张预设 -> 必须换成 /Avatars/*.png 且 px 来自真解码；
-        #     （这条由 tests/presets64_test.py 在真实盘上端到端覆盖）
-        #   · 本测试用的是 tests/fs_tree_test.make_small_system_disk 生成的**空 v3 卷夹具**，
-        #     里面没有 /Avatars -> 内核必须**如实报 no-presets**，不许假装换了头像。
-        # 用**整个日志**匹配：click_ctl 失败重试 3 次后返回的 since 已是"要点之后"，按 since-400 回看会把
-        # 这条打点切掉（本批实测踩到：日志里明明有，正则却取不到）。该打点每次运行只会出现一次。
-        no_presets = last(r"\[SET64\] avatar preset ok=0 reason=no-presets dir=" + AVA, vm.log())
-        if no_presets is not None:
-            check("夹具没有 /Avatars 时如实报 no-presets（不假装换了头像）", True,
-                  no_presets.group(0))
-            check("此时头像保持原值不变（不写入假路径）",
-                  av is None or not av.group(2).startswith(("/Avatars/", "/System/themes/avatars/")),
-                  (av.group(2) if av else "（未变更）"))
+        # ★ v0.12.13：空输入时内核必须给**具体原因**（原来会打出自相矛盾的 `FAIL … src= reason=ok`），
+        #   所以这里 src 允许为空串，但 reason 明确不许是 "ok"。
+        avfail = last(r"\[USER64\] avatar FAIL user=\S+ src=(\S*) reason=(\S+)", vm.log())
+        if avfail is not None:
+            check("头像失败时如实报具体原因（reason 非 ok、非空）",
+                  len(avfail.group(2)) > 0 and avfail.group(2) != "ok", avfail.group(0))
+            check("失败时头像保持原值（不写入假路径）",
+                  av is None or av.group(2) == avfail.group(1),
+                  av.group(2) if av else "（未变更）")
         else:
-            check("头像换成预设目录里的 PNG（src=/System/themes/avatars|/Avatars *.png via=settings saved=1）",
-                  av is not None and av.group(2).startswith(("/Avatars/", "/System/themes/avatars/")) and
-                  av.group(2).endswith(".png"),
+            check("头像换成功时 src 必须是真实 PNG 路径（via=settings saved=1）",
+                  av is not None and av.group(2).endswith(".png"),
                   av.group(0) if av else (last(r"\[USER64\] avatar[^\r\n]*", vm.log()) or ["（无）"])[0])
             check("头像像素尺寸来自真解码（px=WxH 非空）",
                   av is not None and int(av.group(3)) > 0 and int(av.group(4)) > 0,

@@ -877,10 +877,12 @@ static void shell_prompt(TerminalState* ts) {
 // ★ 版本号唯一真源：build64.sh 的 VIMTUOS_VERSION（编译期宏 VIMTUOS_VERSION_STR，
 //   与设置页"关于"同源）。未定义时（裸编译）打 unknown —— 与 settings64.cpp 同一套兜底。
 static void shell_banner(TerminalState* ts) {
-    // ★ v0.12.11：欢迎信息 = **深蓝**（ANSI 4 = kTermAnsi16[4] = #0000AA）。
-    //   颜色是 per-cell 的（ts->attr 在写字符时盖进 attrs[]），所以这里只要在 ts_puts 前后
-    //   设/清 ts->attr 就行；0x40 = "带颜色"，低 4 位 = ANSI 序号。
-    ts->attr = (uint8_t)(0x40u | 4u);
+    // ★ v0.12.13：欢迎信息 = **浅蓝**（ANSI 12 = kTermAnsi16[12] = #5555FF）。
+    //   用户要求"第一条欢迎信息（版本号等）改成浅蓝色"。索引 12 = 8(亮色位) + 4(蓝)，
+    //   所以位模式是 0x40(带颜色) | 0x08(亮) | 4(蓝)；不设 0x10（那是 bold，会再抬一档）。
+    //   颜色是 per-cell 的（ts->attr 在写字符时盖进 attrs[]），所以只要在 ts_puts 前后
+    //   设/清 ts->attr 就行。
+    ts->attr = (uint8_t)(0x40u | 0x08u | 4u);
     ts_puts(ts, "VimtuOS Terminal v" VIMTUOS_VERSION_STR " (64-bit long mode)\n");
     ts_puts(ts, gui64_tr("type 'help' for commands\n", "输入 help 查看命令\n"));
     ts->attr = 0;                                            // 复位：后面都是默认前景色

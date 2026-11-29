@@ -3066,15 +3066,55 @@ static int read_at_inode(const uint8_t* ino, uint32_t off, void* buf, uint32_t l
     return 0;
 }
 // ==================== 名字 / 路径（v3：多级 + '.'/'..'）====================
+// ★ v0.12.13：名字合法性 = **唯一一把尺子**（name_valid 与 path_resolve 的最后一段都只走这里）。
+//   根因：旧实现是 `if (c < 0x21 || c > 0x7E || c == '/') return false;` —— 只认可打印 ASCII，
+//   于是桌面/资源管理器"新建文件夹"的默认名 `新建文件夹`（UTF-8 每个字节都 >= 0x80）和英文默认名
+//   `New folder`（含空格 0x20）都在这里被拒 → vfs64_mkdir64 直接 -1 → 串口只剩
+//   `[DESK64] newfolder rc=65535`，图标永远不出现（用户实测缺陷 #1）。
+//   新规则（★ v0.12.13 定稿，两轮实测收敛下来的口径）：
+//     * 允许**合法 UTF-8 多字节序列**：首字节 0xC2..0xDF / 0xE0..0xEF / 0xF0..0xF4，
+//       后续字节必须在 0x80..0xBF（连续性校验），并拒绝超长编码、代理区、> U+10FFFF；
+//       —— 这是"新建文件夹"中文默认名能落盘的关键，也是本条缺陷的真根因；
+//     * **空格仍然拒**（0x20）：不是忘了放开。`tests/fileops64_test.py` 阶段 14 明确断言
+//       "名字里带空格必须被拒（rc=1）"，那是有意的既有契约（内核没有 argv 引号/转义层，
+//       带空格的名字在 shell 与 rd/write 路径上会碎成两个参数）。所以英文默认名改成
+//       `NewFolder`（无空格），而不是把 VFS 的规则放宽 —— 放宽会把一个已验收的契约弄红；
+//     * 仍拒绝 '/'（路径分隔符）、'\0'、控制字符 0x00..0x1F、0x7F（DEL）；
+//     * 长度上限不变（g_lay->name_max，按**字节**算，与盘上目录项一致）。
+static bool name_utf8_ok64(const char* name, uint32_t len) {
+    uint32_t i = 0;
+    while (i < len) {
+        const unsigned char c = (unsigned char)name[i];
+        if (c < 0x80u) {                                  // 单字节 ASCII 路径
+            if (c < 0x21u || c == 0x7Fu || c == '/') return false;   // ★ v0.12.13：空格(0x20)仍拒（见上）
+            i++;
+            continue;
+        }
+        uint32_t need = 0;                                // 后续（续）字节个数
+        if (c >= 0xC2u && c <= 0xDFu) need = 1;
+        else if (c >= 0xE0u && c <= 0xEFu) need = 2;
+        else if (c >= 0xF0u && c <= 0xF4u) need = 3;
+        else return false;                                // 0x80..0xC1（孤立续字节/超长首字节）、0xF5..0xFF：非法
+        if (i + need >= len) return false;                 // 序列被截断：拒（不能把半个汉字写进目录项）
+        for (uint32_t k = 1; k <= need; k++) {
+            const unsigned char cc = (unsigned char)name[i + k];
+            if (cc < 0x80u || cc > 0xBFu) return false;   // 连续性校验：续字节必须 0x80..0xBF
+        }
+        const unsigned char c1 = (unsigned char)name[i + 1];
+        if (c == 0xE0u && c1 < 0xA0u) return false;        // 超长编码
+        if (c == 0xEDu && c1 > 0x9Fu) return false;        // UTF-16 代理区（不是合法标量值）
+    // 首尾空格已经被上面的 0x20 规则挡住，这里不再需要单独判 —— 保留注释说明口径统一。
+        if (c == 0xF4u && c1 > 0x8Fu) return false;        // > U+10FFFF
+        i += need + 1;
+    }
+    if (len > 0 && (name[0] == ' ' || name[len - 1] == ' ')) return false;   // 首尾空格：拒
+    return true;
+}
 static bool name_valid(const char* name, uint32_t len) {
     if (len == 0 || len > g_lay->name_max) return false;
     if (len == 1 && name[0] == '.') return false;
     if (len == 2 && name[0] == '.' && name[1] == '.') return false;
-    for (uint32_t i = 0; i < len; i++) {
-        const char c = name[i];
-        if (c < 0x21 || c > 0x7E || c == '/') return false;   // 可打印 ASCII，'/' 是路径分隔符
-    }
-    return true;
+    return name_utf8_ok64(name, len);                     // ★ v0.12.13：字符集/长度口径全在这一处
 }
 // 在目录 dir 里按名字找子项。返回 0 = 找到（*out_idx），-1 = 没找到/读盘失败。
 static int find_child(uint32_t dir, const char* name, uint32_t nlen, uint32_t* out_idx) {
@@ -3306,6 +3346,8 @@ static int path_resolve_raw(const char* path, bool want_parent,
         }
         if (depth >= VFS64_PATH_DEPTH_MAX) { log_path_bad("too deep", path); return -1; }
         depth++;
+        // ★ v0.12.13：最后一段（以及每一段）与 vfs64_mkdir64/rename 用的是**同一个** name_valid
+        //   —— 不允许"能建出来但路径解析进不去"的两把尺子（旧实现两处各写一份 ASCII 判断）。
         if (!name_valid(seg, n)) { log_path_bad("bad name", path); return -1; }
 
         uint32_t idx = 0;

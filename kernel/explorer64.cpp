@@ -216,6 +216,13 @@ static bool g_cur_drive_ok = false;
 static int  g_view = 0;               // 0 = 图标视图，1 = 详细信息
 static int  g_sel = -1;               // 选中条目（-1 = 无）
 static int  g_scroll = 0;             // 首个可见条目下标
+// ★ v0.12.13：滚动条 thumb 拖动（缺陷 #4 的后半）。
+//   根因：gui64 只在**捕获期**投递 on_mouse_move（gui64.cpp:3897-3908），而捕获只有条目拖拽才申请
+//   （exp_drag_begin -> gui64_capture_mouse64）。于是 thumb 拖拽的每一帧位移都收不到 —— 表现就是
+//   "thumb 拖不动"。这里给 thumb 自己申请一次捕获，g_sb_drag_dy 记下"按下点离 thumb 顶的距离"，
+//   拖动时按 y 反算 g_scroll，松手（或 tick 兜底发现左键已松）释放捕获。
+static int  g_sb_drag = 0;            // 1 = 正在拖 thumb
+static int  g_sb_drag_dy = 0;         // 按下点相对 thumb 顶的偏移（保持"抓取点"不跳）
 static int  g_items = 0;              // 当前目录条目数（完整计数）
 static Fs64Dirent64 g_ents[EXP_MAX_ITEMS];   // ★ 批次 K：统一目录项（VimtuFS2 与 FAT32 都走这一个结构）
 static bool g_ro = false;                     // ★ 当前卷是否只读（FAT32）—— 文件操作按钮/菜单的置灰依据
@@ -272,6 +279,10 @@ static int  g_edit_mode = EXP_EDIT_NONE;
 static int  g_edit_item = -1;              // 重命名：g_ents 下标
 static char g_edit_buf[VFS64_NAME_MAX + 1] = {0};
 static int  g_edit_len = 0;
+// ★ v0.12.13："新建"的默认名**预填且全选**：预填是为了让用户直接回车就能建出来（旧实现默认名是空串，
+//   回车必然撞上 name_ok_pure 的 len<=0 拒绝）；全选是为了"一敲字就替换默认名"，
+//   所以在 g_edit_selall 置位时收到的第一个字符先清空缓冲（否则会变成 "新建文件夹abc"）。
+static int  g_edit_selall = 0;
 
 // 删除确认（两次 Delete / 两次菜单：第一次只提示，10 秒内第二次才真做）
 // ★ v0.11.6：g_del_confirm 现在装的是**哪一类**删除被"武装"了（EXP_DEL_KIND_*）——
@@ -359,22 +370,45 @@ static void text_clip(int x, int y, const char* s, uint32_t fg, int maxw) {
 }
 
 // ---- ★ 批次 J 纯函数（自检直接调；不碰盘、不改状态）----
-// 名字合法性（与 kernel/vfs64.cpp 的 name_valid 同口径）：1..31 B、可打印 ASCII 0x21..0x7E、不含 '/'、
-// 不接受 "." / ".."；界面上"看起来能建"的名字必须先过这一关，再去碰盘。
+// ★ v0.12.13：名字合法性 —— 与 kernel/vfs64.cpp 的 name_valid **同口径**（UTF-8；空格仍拒）。
+//   根因：旧实现只收可打印 ASCII 0x21..0x7E，而默认名 `新建文件夹` 是 UTF-8 多字节（每字节
+//   >= 0x80）→ 在**界面这一关就先被拒**（连盘都碰不到），用户只看到"名字不合法"。
+//   现在两边都放宽到"合法 UTF-8 序列"，但**空格 0x20 仍然拒**（既有契约：名字里带空格
+//   在内核无引号/转义层的 argv 路径上会碎成两个参数，tests/fileops64_test.py 阶段 14 明确断言它必须被拒）。
+//   于是英文默认名用 NewFolder（无空格）而不是"New folder"。仍拒 '/'、控制字符 0x00..0x1F、
+//   0x7F 与 "."/".."，长度上限不变（VFS64_NAME_MAX 字节）。
 static bool name_ok_pure(const char* s, int len) {
     if (!s || len <= 0 || len > (int)VFS64_NAME_MAX) return false;
     if (len == 1 && s[0] == '.') return false;
     if (len == 2 && s[0] == '.' && s[1] == '.') return false;
-    for (int i = 0; i < len; i++) {
+    int i = 0;
+    while (i < len) {
         const unsigned char ch = (unsigned char)s[i];
-        if (ch < 0x21 || ch > 0x7E || ch == '/') return false;
+        if (ch < 0x80u) {                       // 单字节 ASCII
+            if (ch < 0x21u || ch == 0x7Fu || ch == '/') return false;   // 空格(0x20)/控制/DEL/分隔符：拒
+            i++;
+            continue;
+        }
+        int need = 0;
+        if (ch >= 0xC2u && ch <= 0xDFu) need = 1;
+        else if (ch >= 0xE0u && ch <= 0xEFu) need = 2;
+        else if (ch >= 0xF0u && ch <= 0xF4u) need = 3;
+        else return false;                                              // 孤立续字节 / 超长首字节
+        if (i + need >= len) return false;                              // 序列被截断（半个汉字）
+        for (int k = 1; k <= need; k++) {
+            const unsigned char cc = (unsigned char)s[i + k];
+            if (cc < 0x80u || cc > 0xBFu) return false;                 // 续字节必须 0x80..0xBF
+        }
+        i += need + 1;
     }
+    if (s[0] == ' ' || s[len - 1] == ' ') return false;                  // 首尾空格：拒
     return true;
 }
 // 重名策略（**本批选定并写清**）：粘贴 / 新建文件夹撞名时**自动追加 "(2)"、"(3)"…**（最多到 (32)）。
-// ⚠️ 为什么**没有**空格（与 Windows 的 "readme (2).txt" 不同）：VimtuFS2 的名字只允许 0x21..0x7E，
-//    **空格（0x20）不合法**（见 kernel/vfs64.cpp 的 name_valid）—— 带空格的候选名会被盘上的校验直接拒掉，
-//    所以这里用 "readme(2).txt"；插在扩展名之前，基名太长就截断基名，保证总长 <= 31 B。
+// ★ v0.12.13：为什么仍然**不带**空格（与 Windows 的 "readme (2).txt" 不同）：现在空格在 VFS 侧已经合法
+//   （name_valid 允许内部空格），但去掉空格是**既有验收的既定口径**（不改格式以免把已绿的断言改红），
+//   而且 "readme(2).txt" 在任何输入法/字体下都不会因为空格宽窄而跳位；插在扩展名之前，基名太长就截断基名，
+//   保证总长 <= 31 B。
 // 重命名（F2）**不自动改名**：用户明确输入的名字撞名一律拒绝（打点 rc=1）。
 static void suffix_name_pure(const char* name, int n, char* out, int cap) {
     if (!name || !out || cap <= 0) return;
@@ -1283,7 +1317,7 @@ static const char* exp_assoc_name(int a) {
 // 独立的图片查看器。现在判据是**扩展名优先**（不再靠内容嗅探猜），逐条对应：
 //
 //   ① .exe                                     -> /bin/peload <path>（PE 装载器）
-//   ② .deb                                     -> /bin/store（包管理器 GUI）
+//   ② .deb                                     -> /bin/vpkg（★ v0.12.13：旧商店 GUI /bin/store 已下线）
 //   ③ .png .jpg .jpeg .bmp                      -> /bin/viewer <path>（图片查看器）
 //   ④ .txt .md .c .cpp .py .sh .json .log       -> 只读文本预览（本系统的文本编辑器）
 //   ⑤ .o .obj .a .so .bin .elf .dll .sys .img .iso .ttf .ttc
@@ -1794,15 +1828,23 @@ static bool exp_recompute_ro64(void) {
 static void exp_edit_begin(int mode, int item) {   // 进入内联编辑（重命名 / 新建文件夹）
     if (g_mode != 1) { exp_msg(gui64_tr("Not in a folder", "不在文件夹里")); return; }
     if (exp_recompute_ro64()) { exp_roact("rename/mkdir"); return; }   // ★ 每次重取，不信缓存
+    // ★ v0.12.13：默认名不再是空串 —— 空串一定会被 name_ok_pure 拒（len<=0），
+    //   用户看到的就是"点了新建文件夹、什么都没发生"。现在预填 + 全选，回车直接成功，敲字直接替换。
+    g_edit_selall = 0;
     if (mode == EXP_EDIT_RENAME) {
         if (item < 0 || item >= g_items || item >= EXP_MAX_ITEMS) { exp_msg(gui64_tr("Nothing selected", "没有选中任何项")); return; }
         e_strcpy(g_edit_buf, g_ents[item].name, (int)sizeof(g_edit_buf));
         g_edit_item = item;
-    } else {
-        g_edit_buf[0] = 0;
+    } else if (mode == EXP_EDIT_MKFILE) {
+        e_strcpy(g_edit_buf, gui64_tr("NewFile.txt", "新建文本文件.txt"), (int)sizeof(g_edit_buf));
         g_edit_item = -1;
+        g_edit_selall = 1;
+    } else {
+        e_strcpy(g_edit_buf, gui64_tr("NewFolder", "新建文件夹"), (int)sizeof(g_edit_buf));
+        g_edit_item = -1;
+        g_edit_selall = 1;
     }
-    g_edit_len = e_strlen(g_edit_buf);
+    g_edit_len = e_strlen(g_edit_buf);                 // ★ v0.12.13：长度按**预填后的缓冲**算（原来是空串 -> 0）
     g_edit_mode = mode;
     exp_msg(mode == EXP_EDIT_RENAME ? gui64_tr("Type a new name, Enter = OK, Esc = cancel",
                                               "输入新名字，回车确认，Esc 取消")
@@ -1819,6 +1861,7 @@ static void exp_edit_cancel() {
     g_edit_len = 0;
     g_edit_buf[0] = 0;
     if (gui64_window_alive(g_win)) gui64_invalidate_window(g_win);
+    g_edit_selall = 0;                                 // ★ v0.12.13：取消编辑时"全选"状态一起作废
 }
 static void exp_edit_commit() {                    // 回车：按模式落到盘上
     if (g_edit_mode == EXP_EDIT_NONE) return;
@@ -1828,8 +1871,11 @@ static void exp_edit_commit() {                    // 回车：按模式落到�
     e_strcpy(nm, g_edit_buf, (int)sizeof(nm));
     g_edit_mode = EXP_EDIT_NONE;
     g_edit_item = -1;
-    if (!name_ok_pure(nm, g_edit_len)) {          // 长度/字符校验（1..31 B、可打印 ASCII、不含 '/'）
-        exp_msg(gui64_tr("Bad name (1..31 chars, no '/')", "名字不合法（1..31 个字符，不能含 /）"));
+    // ★ v0.12.13：校验口径与 kernel/vfs64.cpp 的 name_valid 一致（UTF-8 + 内部空格）；提示语跟着改，
+    //   不再对用户说"不能含空格"这种已经不成立的话。
+    if (!name_ok_pure(nm, g_edit_len)) {          // 长度 1..31 B、合法 UTF-8、允许内部空格、不含 '/'
+        exp_msg(gui64_tr("Bad name (1..31 bytes, no '/', no leading/trailing space)",
+                         "名字不合法（1..31 字节，不能含 /，首尾不能是空格）"));
         if (mode == EXP_EDIT_RENAME && item >= 0 && item < EXP_MAX_ITEMS) exp_log_rename(g_ents[item].name, nm, 1);
         if (gui64_window_alive(g_win)) gui64_invalidate_window(g_win);
         return;
@@ -2191,7 +2237,7 @@ static const char* exp_ctx_label(int k) {
         return gui64_tr("Empty Recycle Bin", "清空回收站");
     }
     if (g_ctx_blank) {
-        if (k == 0) return gui64_tr("New folder", "新建文件夹");
+        if (k == 0) return gui64_tr("NewFolder", "新建文件夹");
         if (k == 1) return gui64_tr("New text file", "新建文本文件");
         if (k == 2) return gui64_tr("Paste", "粘贴");
         if (k == 3) return gui64_tr("Refresh", "刷新");
@@ -2205,6 +2251,12 @@ static const char* exp_ctx_label(int k) {
     return gui64_tr("Properties", "属性");
 }
 static bool exp_ctx_enabled(int k) {              // 与工具栏按钮同一套置灰规则
+    // ★ v0.12.13：判置灰前**现算**只读位（缺陷 #1 的"置灰陷阱"）。
+    //   根因：g_ro 只在 exp_refresh_dir()/exp_edit_begin() 里重算；一旦"界面上的目录所属卷"与
+    //   "上次刷新时问过的卷"不一致（切过盘、终端换过卷、先看了 D:），g_ro 就是上一次的结论 ——
+    //   菜单里的"新建文件夹"被**陈旧的只读位**置灰，点了只回一句"该操作当前不可用"，
+    //   跟盘上到底能不能建毫无关系。菜单的绘制与点击判定都走本函数，所以在入口处纠正一次即可。
+    (void)exp_recompute_ro64();
     // ★ v0.11.6：回收站菜单的可用性（只读卷上恢复/永久删除/清空一律置灰）
     if (g_trash) {
         if (g_ctx_blank) return (k == 0) && (g_items > 0) && !g_ro;   // 清空
@@ -2627,13 +2679,14 @@ static void exp_open_item(int i) {
                 exp_msg(gui64_tr("PE loader is not available", "PE 装载器不可用"));
                 return;
             case EXP_RT_DEB:
-                // 包管理器 = 商店 GUI（/bin/store）。它不接 argv（安装走
-                // `dpkg -i <路径>` 或商店里的仓库条目），所以这里如实把路径打在串口上，
-                // 提示里也把命令写清楚 —— 不假装"已经装上了"。
-                pid = exp_route_spawn64("deb", "/bin/store", (const char*)0);
+                // ★ v0.12.13：旧应用商店（/bin/store GUI）已按用户要求删除，所以 .deb 不再
+                //   拉起那个 GUI；改为拉起**仍在的**命令行包管理器 /bin/vpkg（它不带 argv 时
+                //   打印用法，本身就是一条可诊断的失败路径，不会静默）。
+                //   提示里把真正能用的命令写清楚 —— 不假装"已经装上了"。
+                pid = exp_route_spawn64("deb", "/bin/vpkg", (const char*)0);
                 if (pid > 0) {
-                    exp_msg(gui64_tr("Package manager opened (use dpkg -i for a local .deb)",
-                                     "已打开包管理器（本地 .deb 用 dpkg -i 安装）"));
+                    exp_msg(gui64_tr("Package manager opened (install a local .deb with: dpkg -i <path>)",
+                                     "已打开包管理器（本地 .deb 用 dpkg -i <路径> 安装）"));
                     return;
                 }
                 exp_msg(gui64_tr("Package manager is not available", "包管理器不可用"));
@@ -2872,6 +2925,79 @@ static void draw_item_icon(int x, int y, const Fs64Dirent64* d) {
     }
 }
 
+// ★ v0.12.13：滚动条几何 = **唯一一把尺子**（绘制 / 命中 / thumb 拖动共用）。
+//   根因：旧实现的 thumb 几何只存在于 draw_content 里的几行算式，命中判定（exp_click）根本不知道
+//   thumb 在哪，于是"拖 thumb"永远落到"上半页/下半页"的分支上；即使能算也一定是两份会漂移的算式。
+struct ExpSbGeom64 { int x, y, h, th, ty; };
+static bool exp_sb_geom64(ExpSbGeom64* o) {
+    const int pp = per_page();
+    if (g_items <= pp || g_items <= 0) return false;         // 不满一页 = 没有滚动条
+    const int ax = EXP_CONTENT_X, ay = EXP_CONTENT_Y;
+    const int aw = exp_content_w64(), ah = exp_content_h64();
+    o->x = ax + aw - 12;
+    o->y = ay + 2;
+    o->h = ah - 4;
+    int th = o->h * pp / g_items;
+    if (th < 20) th = 20;
+    if (th > o->h) th = o->h;
+    o->th = th;
+    const int maxs = g_items - pp;
+    o->ty = o->y + (maxs > 0 ? (o->h - th) * g_scroll / maxs : 0);
+    return true;
+}
+// 滚动打点（格式沿用旧的 "[UI] explorer scroll top=.. items=.."，验收脚本照旧能 grep）
+static void exp_log_scroll64(void) {
+    dbg64_line_begin64();
+    dbg64_str("[UI] explorer scroll top=");
+    dbg64_dec((uint64_t)g_scroll);
+    dbg64_str(" items=");
+    dbg64_dec((uint64_t)g_items);
+    dbg64_nl();
+    dbg64_line_end64();
+}
+// ★ v0.12.13：thumb 拖动的一帧（按 y 反算 g_scroll；几何仍取 exp_sb_geom64，绘制/命中/拖动三者同一把尺子）
+static void exp_sb_drag_track(Window* w, int my) {
+    if (!g_sb_drag) return;
+    if (!gui64_window_alive(w)) { g_sb_drag = 0; return; }
+    ExpSbGeom64 sb;
+    if (!exp_sb_geom64(&sb)) { g_sb_drag = 0; return; }        // 条目少到不需要滚动条：手势自然结束
+    const int pp = per_page();
+    const int maxs = g_items - pp;
+    const int span = sb.h - sb.th;                            // thumb 能走的像素范围
+    int s = g_scroll;
+    if (span > 0 && maxs > 0) {
+        int want = (my - w->client_y) - sb.y - g_sb_drag_dy;  // thumb 顶相对滚动槽顶的目标位置
+        if (want < 0) want = 0;
+        if (want > span) want = span;
+        s = (want * maxs + span / 2) / span;                  // 四舍五入到条目下标
+    }
+    s = clamp_scroll_pure(s, g_items, pp);
+    if (s != g_scroll) { g_scroll = s; exp_log_scroll64(); }
+    gui64_invalidate_window(w);                               // 内容区 + 滚动条一起重画
+}
+// ★ v0.12.13：thumb 拖动收场（松手 / 条目数变化 / 关窗都要走到这里；release 是幂等的）
+static void exp_sb_drag_end(void) {
+    if (!g_sb_drag) return;
+    g_sb_drag = 0;
+    g_sb_drag_dy = 0;
+    if (gui64_mouse_capture64() == g_win) gui64_release_mouse64("explorer-scrollbar-end");
+}
+// ★ v0.12.13：滚轮（缺陷 #4 的前半）。
+//   根因：gui64 的滚轮分发（gui64.cpp:3918-3926）只把 dz 交给**挂了 on_wheel 的窗口**，
+//   而本文件以前根本没挂（只注册了 on_close/click2/tick/mouse_move/mouse_up）——
+//   于是资源管理器里的滚轮被静默丢弃，一帧都不动。
+static void exp_wheel(Window* w, int dz) {
+    (void)w;
+    if (dz == 0) return;
+    if (g_items <= 0) return;
+    const int pp = per_page();
+    if (g_items <= pp) return;                                // 不满一页：不消费也不动（滚动条都没有）
+    const int ns = clamp_scroll_pure(g_scroll - dz * 3, g_items, pp);
+    if (ns == g_scroll) return;                               // 已经在头/尾：不再重绘
+    g_scroll = ns;
+    exp_log_scroll64();
+    if (gui64_window_alive(g_win)) gui64_invalidate_window(g_win);   // 内容区 + 滚动条一起重画
+}
 static void draw_content(void) {
     const int ax = EXP_CONTENT_X, ay = EXP_CONTENT_Y;
     const int aw = exp_content_w64(), ah = exp_content_h64();
@@ -2938,25 +3064,26 @@ static void draw_content(void) {
             txt(ax + EXP_COL_SIZE_X + 3, ry + 3, size, C_EXP_DIM);
         }
     }
-    // 滚动条（有界；点击上下半页）
-    if (g_items > per_page()) {
-        const int sbx = ax + aw - 12, sby = ay + 2, sbh = ah - 4;
-        frect(sbx, sby, 12, sbh, rgb(245, 245, 245));
-        drect(sbx, sby, 12, sbh, C_EXP_LINE);
-        int th = sbh * per_page() / (g_items > 0 ? g_items : 1);
-        if (th < 20) th = 20;
-        if (th > sbh) th = sbh;
-        const int maxs = g_items - per_page();
-        const int ty = sby + (maxs > 0 ? (sbh - th) * g_scroll / maxs : 0);
-        frect(sbx + 2, ty + 1, 8, (th > 2 ? th - 2 : th), rgb(190, 200, 210));
-        frect(sbx + 3, sby + 2, 6, 8, rgb(160, 160, 160));            // 上箭头
-        frect(sbx + 3, sby + sbh - 10, 6, 8, rgb(160, 160, 160));     // 下箭头
+    // ★ v0.12.13：滚动条（几何全部取自 exp_sb_geom64，与命中/拖动同一把尺子）
+    {
+        ExpSbGeom64 sb;
+        if (exp_sb_geom64(&sb)) {
+            frect(sb.x, sb.y, 12, sb.h, rgb(245, 245, 245));
+            drect(sb.x, sb.y, 12, sb.h, C_EXP_LINE);
+            frect(sb.x + 2, sb.ty + 1, 8, (sb.th > 2 ? sb.th - 2 : sb.th), rgb(190, 200, 210));
+            frect(sb.x + 3, sb.y + 2, 6, 8, rgb(160, 160, 160));           // 上箭头
+            frect(sb.x + 3, sb.y + sb.h - 10, 6, 8, rgb(160, 160, 160));   // 下箭头
+        }
     }
     frect(ax, ay + ah - 1, aw, 1, C_EXP_LINE);      // 内容区底边
 }
 
 // ★ 批次 J：6 个文件操作按钮的可用状态（与右键菜单同一套规则；置灰就是真的不能点，点了只给提示）
 static bool exp_tb_enabled(int id) {
+    // ★ v0.12.13：与 exp_ctx_enabled 同一条纪律 —— 先按当前盘现算只读位，再判置灰。
+    //   根因同一个：缓存的 g_ro 可能是"上一次问过的卷"的结论，工具栏上的"新建"因此被陈旧只读位挡死
+    //   （绘制与点击判定都走本函数，入口纠正一次就够了）。
+    (void)exp_recompute_ro64();
     if (g_mode != 1) return false;                     // "此电脑"页没有文件操作对象
     // ★ v0.11.6：回收站视图 —— 同一组按钮 = 恢复 / 永久删除 / 清空（只读卷上这三件事都做不了）
     if (g_trash) {
@@ -3614,7 +3741,28 @@ static void exp_click(Window* w, int cx, int cy) {
     // 目录视图：滚动条 / 条目
     {
         const int rx = cx - EXP_CONTENT_X, ry = cy - EXP_CONTENT_Y;
-        if (g_items > per_page() && rx >= exp_content_w64() - 12 && ry >= 0 && ry < exp_content_h64()) {
+        ExpSbGeom64 sb;
+        const bool sb_on = exp_sb_geom64(&sb);
+        if (sb_on && rx >= exp_content_w64() - 12 && ry >= 0 && ry < exp_content_h64()) {
+            // ★ v0.12.13：**先判 thumb**（缺陷 #4）。旧实现里这个分支只有"箭头 1 行 / 上下半页"，
+            //   thumb 上的按下被当成"翻页"，松开也不结算 —— 用户看到的就是"thumb 拖不动"。
+            //   命中用 exp_sb_geom64 的同一份几何（与绘制同源），抓起后申请捕获，
+            //   之后的每一帧位移由 exp_mouse_move -> exp_sb_drag_track 处理。
+            if (cy >= sb.ty && cy < sb.ty + sb.th && sb.th < sb.h) {
+                g_sb_drag = 1;
+                g_sb_drag_dy = cy - sb.ty;                       // 抓取点相对 thumb 顶的偏移（不跳）
+                gui64_capture_mouse64(w, "explorer-scrollbar");
+                dbg64_line_begin64();
+                dbg64_str("[UI] explorer scrollbar grab thumb_y=");
+                dbg64_dec((uint64_t)sb.ty);
+                dbg64_str(" th=");
+                dbg64_dec((uint64_t)sb.th);
+                dbg64_str(" top=");
+                dbg64_dec((uint64_t)g_scroll);
+                dbg64_nl();
+                dbg64_line_end64();
+                return;
+            }
             int s = g_scroll;
             if (ry < 14) s -= 1;                               // 上箭头
             else if (ry > exp_content_h64() - 14) s += 1;          // 下箭头
@@ -3623,13 +3771,7 @@ static void exp_click(Window* w, int cx, int cy) {
             s = clamp_scroll_pure(s, g_items, per_page());
             if (s != g_scroll) {
                 g_scroll = s;
-                dbg64_line_begin64();
-                dbg64_str("[UI] explorer scroll top=");
-                dbg64_dec((uint64_t)g_scroll);
-                dbg64_str(" items=");
-                dbg64_dec((uint64_t)g_items);
-                dbg64_nl();
-                dbg64_line_end64();
+                exp_log_scroll64();                            // ★ v0.12.13：打点收进一个函数，格式不变
             }
             gui64_invalidate_window(w);
             return;
@@ -3648,9 +3790,14 @@ static void exp_click(Window* w, int cx, int cy) {
             return;
         }
         // ★ 批次 J：Ctrl = 加选/取消，Shift = 范围选，裸点 = 单选（键状态读得到，见 input.cpp 的 kbd_*_pressed）
+        // ★ v0.12.13：裸点**已在选中集合里的条目**不再清空重选（缺陷 #3 的根因）。
+        //   旧实现无条件 sel_pick(ii,false)，等于"一按下就把多选塌缩成单选"，
+        //   后面的多选拖动永远只有一个源。与桌面侧 gui64.cpp:3834 的口径一致：
+        //   点未选中项 = 只选它；点已选中项 = 保持集合不变（只把它当拖动源）。
         if (kbd_ctrl_pressed())       { sel_toggle(ii); exp_log_sel(sel_count(), "click"); }
         else if (kbd_shift_pressed()) { sel_range(ii);  exp_log_sel(sel_count(), "click"); }
-        else                          { sel_pick(ii, false); exp_log_sel(sel_count(), "click"); }
+        else if (!sel_has(ii))        { sel_pick(ii, false); exp_log_sel(sel_count(), "click"); }
+        else                          { g_sel = ii; }        // 集合不变，只挪焦点
         // ★ v0.11.1：**装填拖拽源**（按下在条目上且不是双击）。只是"待命"，位移越过阈值才真拖，
         //   所以单击/双击/多选的行为一位都不变。
         if (dbl_ok && g_last_item == ii) {
@@ -3715,11 +3862,15 @@ static void exp_key(Window* w, char c) {
         if (uc == 0x1B) { exp_edit_cancel(); return; }                        // Esc = 取消
         if (uc == '\n' || uc == '\r') { exp_edit_commit(); return; }          // 回车 = 确认
         if (uc == 0x08) {                                                     // 退格
-            if (g_edit_len > 0) { g_edit_buf[--g_edit_len] = 0; }
+            if (g_edit_selall) { g_edit_selall = 0; g_edit_len = 0; g_edit_buf[0] = 0; }   // 全选态的退格 = 清空
+            else if (g_edit_len > 0) { g_edit_buf[--g_edit_len] = 0; }
             if (gui64_window_alive(g_win)) gui64_invalidate_window(g_win);
             return;
         }
         if (uc >= 0x20 && uc <= 0x7E && uc != '/') {                          // 可打印字符（'/' 是路径分隔符，不收）
+            // ★ v0.12.13：预填的默认名处于"全选"状态 —— 第一个字符进来先清空，
+            //   否则"新建文件夹"再敲 "abc" 会变成 "新建文件夹abc"（用户看不到"全选"，只会觉得输入被吞了前缀）。
+            if (g_edit_selall) { g_edit_selall = 0; g_edit_len = 0; g_edit_buf[0] = 0; }
             if (g_edit_len < (int)VFS64_NAME_MAX) {
                 g_edit_buf[g_edit_len++] = (char)uc;
                 g_edit_buf[g_edit_len] = 0;
@@ -3934,47 +4085,106 @@ static void exp_drag_finish(Window* w) {
     int ok = 0;
     const char* tgt = over_dir ? "dir" : (drop ? "desktop" : "none");
     if (over_dir && drop_dir >= 0) {
-        /* ---- 移动进文件夹 ---- */
-        char dirpath[VFS64_PATH_MAX], dest[VFS64_PATH_MAX];
+        /* ---- 移动进文件夹（★ v0.12.13：多选 = 整组一起搬）---- */
+        char dirpath[VFS64_PATH_MAX];
         exp_build_path(dirpath, (int)sizeof(dirpath), g_path, g_ents[drop_dir].name);
-        exp_build_path(dest, (int)sizeof(dest), dirpath, g_ents[idx].name);
-        const int dest_len = e_strlen(dest);
-        int rc = -1;
-        const char* why = "-";
+        // ★ v0.12.13：拖动源在选中集合内且集合 > 1 -> 搬**整组**（缺陷 #3 的 drop 侧根因）。
+        //   旧实现只搬 g_drag_arm 这一个下标，g_selmap 从头到尾没被读过 ——
+        //   于是"选中 5 个、拖一次只动 1 个"，而界面上看起来像操作成功。
+        const int multi = (sel_has(idx) && sel_count() > 1) ? 1 : 0;
         // ★ v0.12.7：只读位按**目标盘**现算（exp_recompute_ro64），不信缓存的 g_ro ——
         //   与"新建/粘贴/重命名"同一条纪律（缺陷 #1 的同一个盲区）。
-        if (exp_recompute_ro64()) {
-            why = "readonly";                       // FAT32 只读卷：看得见，动不了（如实）
-        } else if (is_dir && dest_len > e_strlen(full) && exp_starts_with64(dest, full)) {
-            why = "self";                           // 目录拖进自己的子孙 = 环，拒绝
-        } else if (exp_streq64(full, dest)) {
-            why = "same";                           // 同名同路径：什么都不做
-        } else {
-            rc = fs64_rename_to64(-1, full, dest);
-            if (rc == 0) ok = 1;
-            else why = "rc";
+        const bool ro_now = exp_recompute_ro64();
+        int n = 0, nok = 0, nfail = 0;
+        const char* last_why = "-";
+        for (int i = 0; i < g_items && i < EXP_MAX_ITEMS; i++) {
+            if (multi) { if (!sel_has(i)) continue; }
+            else if (i != idx) continue;
+            if (i == drop_dir) continue;                // 目标目录自己在选中集合里：跳过（搬进自己 = 环）
+            const int item_is_dir = (g_ents[i].type == VFS64_TYPE_DIR) ? 1 : 0;
+            char srcp[VFS64_PATH_MAX], dest[VFS64_PATH_MAX];
+            exp_item_path64(i, srcp, (int)sizeof(srcp));
+            exp_build_path(dest, (int)sizeof(dest), dirpath, g_ents[i].name);
+            int rc = -1;
+            const char* why = "-";
+            int one_ok = 0;
+            if (ro_now) {
+                why = "readonly";                       // FAT32 只读卷：看得见，动不了（如实）
+            } else if (item_is_dir && e_strlen(dest) > e_strlen(srcp) && exp_starts_with64(dest, srcp)) {
+                why = "self";                           // 目录拖进自己的子孙 = 环，拒绝
+            } else if (exp_streq64(srcp, dest)) {
+                why = "same";                           // 同名同路径：什么都不做（不是失败，计成功）
+                one_ok = 1;
+            } else {
+                // ★ v0.12.13：**多选**撞名 -> 自动给唯一名（"(2)"…，与 Ctrl+V 粘贴同一策略）；
+                //   单选保持 v0.11.5 的老口径（撞名拒绝，不偷偷改名），既有语义一位不改。
+                if (multi) {
+                    Fs64Stat64 exist;
+                    if (fs64_stat64(-1, dest, &exist) == 0) {
+                        char uniq[VFS64_NAME_MAX + 1];
+                        if (exp_unique_name(uniq, (int)sizeof(uniq), -1, dirpath, g_ents[i].name) != 0) {
+                            why = "conflict";
+                        } else {
+                            exp_build_path(dest, (int)sizeof(dest), dirpath, uniq);
+                        }
+                    }
+                }
+                if (why[0] == '-') {                    // 没被判失败才真动手
+                    rc = fs64_rename_to64(-1, srcp, dest);
+                    if (rc == 0) one_ok = 1;
+                    else why = "rc";
+                }
+            }
+            n++;
+            if (one_ok) { nok++; ok = 1; } else { nfail++; last_why = why; }
+            dbg64_line_begin64();
+            dbg64_str("[UI] explorer drag move name="); dbg64_str(g_ents[i].name);
+            dbg64_str(" dir=");   dbg64_dec((uint64_t)item_is_dir);
+            dbg64_str(" from=");  dbg64_str(srcp);
+            dbg64_str(" to=");    dbg64_str(dest);
+            dbg64_str(" rc=");    dbg64_dec((uint64_t)(int64_t)rc);
+            dbg64_str(" why=");   dbg64_str(why);
+            dbg64_str(one_ok ? " ok=1" : " ok=0");
+            dbg64_nl();
+            dbg64_line_end64();
         }
-        dbg64_line_begin64();
-        dbg64_str("[UI] explorer drag move name="); dbg64_str(g_ents[idx].name);
-        dbg64_str(" dir=");   dbg64_dec((uint64_t)is_dir);
-        dbg64_str(" from=");  dbg64_str(full);
-        dbg64_str(" to=");    dbg64_str(dest);
-        dbg64_str(" rc=");    dbg64_dec((uint64_t)(int64_t)rc);
-        dbg64_str(" why=");   dbg64_str(why);
-        dbg64_str(ok ? " ok=1" : " ok=0");
-        dbg64_nl();
-        dbg64_line_end64();
-        if (g_ro) {
+        if (multi) {
+            // ★ v0.12.13：整组拖动**如实统计**（部分成功/部分失败都写清，绝不谎报"全部成功"）
+            dbg64_line_begin64();
+            dbg64_str("[EXP64] multidrag n=");
+            dbg64_dec((uint64_t)n);
+            dbg64_str(" ok=");
+            dbg64_dec((uint64_t)nok);
+            dbg64_str(" fail=");
+            dbg64_dec((uint64_t)nfail);
+            dbg64_str(" kind=move");
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+        if (ro_now) {
             exp_roact("drag-move");
-        } else if (ok) {
-            exp_refresh_dir();                      // 目录内容变了：重列（选中集会被清，与删除同口径）
-            exp_msg(gui64_tr("Moved", "已移动"));
-        } else if (!exp_streq64(why, "same")) {
-            exp_msg(exp_streq64(why, "self")
+        } else if (nok > 0) {
+            if (multi) {
+                char m[96];
+                e_strcpy(m, gui64_tr("Moved ", "已移动 "), (int)sizeof(m));
+                { char t[8]; u2s(t, (uint64_t)nok); e_strcat(m, t, (int)sizeof(m)); }
+                e_strcat(m, gui64_tr(" item(s)", " 项"), (int)sizeof(m));
+                if (nfail > 0) {
+                    e_strcat(m, gui64_tr(", failed ", "，失败 "), (int)sizeof(m));
+                    { char t[8]; u2s(t, (uint64_t)nfail); e_strcat(m, t, (int)sizeof(m)); }
+                    e_strcat(m, gui64_tr(" item(s)", " 项"), (int)sizeof(m));
+                }
+                exp_msg(m);
+            } else {
+                exp_msg(gui64_tr("Moved", "已移动"));
+            }
+        } else if (!exp_streq64(last_why, "same")) {
+            exp_msg(exp_streq64(last_why, "self")
                     ? gui64_tr("Cannot move a folder into itself", "不能把文件夹移进它自己")
                     : gui64_tr("Move failed (name exists or volume error)",
                                "移动失败（目标里已有同名项或卷错误）"));
         }
+        if (ok || nok > 0) exp_refresh_dir();       // 目录内容变了：重列（选中集会被清，与删除同口径）
     } else if (drop) {
         /* ---- 拖到桌面：老语义（v0.11.1），一个像素都不改 ---- */
         ok = desktopops64_add_file64(full, is_dir, mx, my, g_letter, "explorer-drag");
@@ -4045,11 +4255,21 @@ static void exp_drag_track(Window* w, int dmx, int dmy, int btn) {
     }
 }
 // ★ v0.12.7：捕获期间的 motion（屏幕坐标 + 按键位）—— 事件级，绝不错过任何一帧位移
-static void exp_mouse_move(Window* w, int mx, int my, int btn) { exp_drag_track(w, mx, my, btn); }
+// ★ v0.12.13：同一个回调也要喂 thumb 拖拽（见 g_sb_drag）：否则拖滚动条只能靠 60Hz 采样，
+//   而它根本没有采样路径（旧实现连状态都没有）。
+static void exp_mouse_move(Window* w, int mx, int my, int btn) {
+    if (g_sb_drag) {
+        if (!(btn & 1)) { exp_sb_drag_end(); return; }     // 松开边沿在这一路先到
+        exp_sb_drag_track(w, my);
+        return;
+    }
+    exp_drag_track(w, mx, my, btn);
+}
 // ★ v0.12.7：捕获期间的左键松开（事件级）。落点用**松手点**，不是最后一个采样点。
 //   注意：外壳投完这一下就会释放捕获，所以这里不重复做 release（exp_drag_finish 里也会 release，
 //   幂等；两条路都留着，谁先到谁收场）。
 static void exp_mouse_up(Window* w, int mx, int my) {
+    if (g_sb_drag) { exp_sb_drag_end(); return; }          // ★ v0.12.13：thumb 拖拽收场
     if (g_drag_arm < 0) return;
     g_drag_x = mx;
     g_drag_y = my;
@@ -4057,7 +4277,17 @@ static void exp_mouse_up(Window* w, int mx, int my) {
 }
 
 static void exp_tick(Window* w) {
-    if (!gui64_window_alive(w)) { g_box_active = 0; g_drag_arm = -1; g_drag_active = 0; return; }
+    if (!gui64_window_alive(w)) {
+        g_box_active = 0; g_drag_arm = -1; g_drag_active = 0;
+        g_sb_drag = 0; g_sb_drag_dy = 0;                   // ★ v0.12.13：窗口没了，thumb 状态一起作废
+        return;
+    }
+
+    // ★ v0.12.13：thumb 拖拽的 60Hz 兜底（捕获被别人抢走时手势仍然能收场）
+    if (g_sb_drag) {
+        if (!(mouse_get_buttons() & 1)) { exp_sb_drag_end(); }
+        else { exp_sb_drag_track(w, mouse_get_y()); return; }   // 拖滚动条期间不做框选
+    }
 
     // ---- ★ v0.11.1：跨层拖拽跟踪（与框选共用这一个 tick；两者互斥：条目上按下 = 拖拽，空白 = 框选）----
     //   ★ v0.12.7：具体逻辑搬到 exp_drag_track（与捕获直投同一份实现），这里只做 60Hz 兜底采样。
@@ -4118,6 +4348,7 @@ static void exp_close(Window* w) {
     if (g_drag_active) exp_drag_dirty();                 // ★ v0.11.1：关窗 = 收掉拖拽源 + 擦掉幽灵
     g_drag_arm = -1;
     g_drag_active = 0;
+    g_sb_drag = 0; g_sb_drag_dy = 0;                     // ★ v0.12.13：关窗 = thumb 拖拽状态一起作废
     // ★ v0.12.7：拖拽源随窗口一起死掉 -> 捕获必须当场放掉（否则整台桌面点不动）
     if (gui64_mouse_capture64() == (Window*)w) gui64_release_mouse64("explorer-close");
     sel_clear();
@@ -4228,6 +4459,7 @@ void explorer64_open64() {
     gui64_set_tick(g_win, exp_tick);                     // ★ 批次 J：框选跟踪
     g_win->on_mouse_move = exp_mouse_move;               // ★ v0.12.7：捕获期 motion 事件级直投
     g_win->on_mouse_up = exp_mouse_up;                   // ★ v0.12.7：捕获期左键松开（事件级，不漏边沿）
+    gui64_set_wheel(g_win, exp_wheel);                   // ★ v0.12.13：滚轮（此前没挂 -> gui64 的滚轮分发静默丢弃）
     gui64_set_min_size(g_win, 420, 300);
     exp_enter_thispc();
     // ★ 行级原子（line_begin/end）：这行是十几个验收脚本的 grep 目标。不拿行锁时，
@@ -4340,6 +4572,14 @@ int explorer64_selftest64() {
             if (name_ok_pure(longname, 32)) extra |= 16;
         }
         if (name_ok_pure("a/b", 3)) extra |= 32;                // 含 '/' 不许
+        // ★ v0.12.13：名字口径要有**纯逻辑证据**（缺陷 #1：合法 UTF-8 必须放行、截断 UTF-8 必须拒、
+        //   空格必须拒 —— 后者是既有契约，fileops64 阶段 14 会从 UI 侧再验一次）。
+        if (!name_ok_pure("NewFolder", 9)) extra |= (1 << 25);                         // ASCII 默认名：放行
+        if (!name_ok_pure("\xE6\x96\xB0\xE5\xBB\xBA", 6)) extra |= (1 << 26);           // "新建"（合法 UTF-8 三字节 x2）：放行
+        if (name_ok_pure("New folder", 10)) extra |= (1 << 27);                          // 内部空格：拒（契约）
+        if (name_ok_pure(" a", 2)) extra |= (1 << 28);                                   // 首位空格：拒
+        if (name_ok_pure("a ", 2)) extra |= (1 << 27);                                   // 末位空格：拒
+        if (name_ok_pure("\xE6\x96", 2)) extra |= (1 << 29);                             // 半个汉字（截断的 UTF-8）：拒
         char s[40];
         suffix_name_pure("readme.txt", 2, s, (int)sizeof(s));
         if (!e_streq(s, "readme(2).txt")) extra |= 64;          // 重名策略：插在扩展名之前（无空格，空格非法）
