@@ -1830,6 +1830,13 @@ int wl64_composite_all64() {
         for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
             Wl64Surface* s = &g_wl64_surfs[i];
             if (!s->used || !s->content || !s->shm_id || !g_wl64_panel_ok64) continue;
+            // ★ v0.12.12 修正（实测回归）：**只合成“真窗口”** —— 装饰窗口，
+            //   或比租用面板更大的 surface。口径与 wl64_blit64 的裁剪策略一致。
+            //   为什么：首版把**所有** shm surface 都贴到整屏，开机遗留的小面板
+            //   （demo/wmclock 之类 160x96）被铺满屏幕，把 explorer 盖住 → deskfolder64
+            //   “双击目录条目”全部失效（实测）。
+            if (!(s->decor & WL64_DECOR_F_WINDOW64) &&
+                s->w <= g_wl64_pw64 && s->h <= g_wl64_ph64) continue;
             if (pick && s->id <= pick->id) continue;
             pick = s;
         }
