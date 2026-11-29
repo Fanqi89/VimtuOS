@@ -81,7 +81,18 @@ static uint32_t e_strlen(const char* s) { uint32_t n = 0; if (!s) return 0; whil
 //   * 可执行文件/解释器的大小上限 = **文件系统**上限（VFS64_MAX_FILE_BYTES = 8 MiB），
 //     不再是 96 KiB；实测 ≥4 MiB 的映像与 ≥2 MiB 的解释器都能装（见 [ELF64] read 打点）。
 //   * .bss 里只剩 1 个 16 KiB 分块缓冲 + 元数据缓冲（比原来的 2×96 KiB 还小）。
-#define ELF64_READ_CHUNK64  16384u                                    // 单次读盘/拷贝分块
+#define ELF64_READ_CHUNK64  16384u
+// ★ v0.12.12 诊断：分段计时（rdtsc 周期）。装载 2.7 MB 实测 17.9 s，必须量出到底花在哪一段：
+//   元数据/布局 / 逐页映射 / 成批读盘+拷贝。只在"这次真读了盘"的装载里打一行 [ELF64] perf。
+static inline uint64_t e64_tsc64() {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+static uint64_t g_e64_cyc_map64 = 0;      // 逐页映射（含清页/页表）
+static uint64_t g_e64_cyc_copy64 = 0;     // 读盘 + 拷贝出用户页
+static uint64_t g_e64_pages64 = 0;        // 本次装载映射的页数
+static uint32_t g_e64_cmds64 = 0;         // 下发的大块读次数                                    // 单次读盘/拷贝分块
 #define ELF64_PAGE_MAX64    4096u                                     // 权限并集表容量（页）
 #define ELF64_LEGACY_BYTES64 (USER64_STACK_VA64 - USER64_CODE_VA64)    // 老装载区 = 4GiB..4GiB+64KiB
 // 按页收紧权限用的并集表的容量（8 MiB 映像 = 2048 页 + 解释器；取 4096 页 = 64 KiB .bss）
@@ -305,13 +316,16 @@ static int e64_read_at64(const char* path, uint64_t off, uint8_t* buf, uint32_t 
     uint32_t done = 0;
     while (done < len) {
         uint32_t n = len - done;
-        if (n > 4096u) n = 4096u;
+        // ★ v0.12.12：单次请求 4 KiB -> 64 KiB。旧口径 2.7 MB = 678 次 vfs64_read_at64 +
+        //   678 次 elf64_yield64（`sti;hlt` 等到下一个 4 ms tick ≈ 2.7 s 纯睡眠）。
+        if (n > 65536u) n = 65536u;
         uint32_t got = 0;
         if (vfs64_read_at64(path, (uint32_t)(off + done), buf + done, n, &got) != 0) return -1;
         if (got != n) return -1;
         done += n;
-        elf64_yield64();
+        // 只在**每次调用**末尾让一次（原来是每 4 KiB 让一次 = 678 次空转睡眠）
     }
+    elf64_yield64();
     return 0;
 }
 
@@ -782,12 +796,17 @@ static int e64_seg_map_union64(const Elf64Image64* img, const char* path,
         g_loaded64.range[g_loaded64.nrange].pages = pages;
         g_loaded64.nrange++;
 
-        for (uint32_t k = 0; k < pages; k++) {
-            uint64_t phys = 0;
-            if (!user64_map_page64(va0 + (uint64_t)k * PAGE_SIZE_64,
-                                   PTE_USER_64 | PTE_WRITE_64, 1, &phys)) {
-                return E64_LOAD;
+        {
+            const uint64_t _tm0 = e64_tsc64();
+            for (uint32_t k = 0; k < pages; k++) {
+                uint64_t phys = 0;
+                if (!user64_map_page64(va0 + (uint64_t)k * PAGE_SIZE_64,
+                                       PTE_USER_64 | PTE_WRITE_64, 1, &phys)) {
+                    return E64_LOAD;
+                }
             }
+            g_e64_pages64 += pages;
+            g_e64_cyc_map64 += e64_tsc64() - _tm0;
         }
         user64_paging_sync64();
         uint8_t* dst = (uint8_t*)(uintptr_t)s->va;        // 已映射可写：ring0 直接按 VA 写
@@ -796,6 +815,8 @@ static int e64_seg_map_union64(const Elf64Image64* img, const char* path,
         while (done < s->filesz) {
             uint64_t left = s->filesz - done;
             uint32_t n = (uint32_t)((left > ELF64_READ_CHUNK64) ? ELF64_READ_CHUNK64 : left);
+            const uint64_t _tc0 = e64_tsc64();
+            g_e64_cmds64++;
             if (blob) {
                 if (s->off + done + n > blob_len) return E64_SEG_FILE;
                 ISO64_STAC64();                                  // ★ v0.12.0：写用户页
@@ -809,6 +830,7 @@ static int e64_seg_map_union64(const Elf64Image64* img, const char* path,
                 ISO64_CLAC64();
             }
             done += n;
+            g_e64_cyc_copy64 += e64_tsc64() - _tc0;
         }
         ISO64_STAC64();                                                  // ★ v0.12.0：清用户页
         for (uint64_t b = s->filesz; b < s->memsz; b++) dst[b] = 0;      // .bss 清零
@@ -1002,6 +1024,7 @@ static int e64_load_interp64(const char* in_path, uint64_t* out_base, uint64_t* 
 static uint64_t g_e64_filelen64 = 0;
 static int elf64_load_image64(const char* path, const uint8_t* blob, uint32_t blob_len,
                               uint64_t* out_entry) {
+    const uint64_t _t_all0 = e64_tsc64();
     if (g_loaded64.used) return E64_BUSY;                 // 一份镜像都没收尾：先 unload
     uint64_t bad_va = 0;
     int prc = E64_OK;
@@ -1086,6 +1109,29 @@ static int elf64_load_image64(const char* path, const uint8_t* blob, uint32_t bl
     const uint64_t rsp = e64_build_stack64(ELF64_INSTALL_PATH64);
     if (rsp & 0xFu) { elf64_unload64(); return E64_STACK; }        // ABI 要求 rsp%16==0
     e64_log_auxv64(rsp);                                           // ★ A3：auxv 证据（grep 用）
+
+    if (g_e64_pages64) {
+        const uint64_t _tt = e64_tsc64() - _t_all0;
+        dbg64_line_begin64();
+        dbg64_str("[ELF64] perf pages=");
+        dbg64_dec(g_e64_pages64);
+        dbg64_str(" readcmds=");
+        dbg64_dec((uint64_t)g_e64_cmds64);
+        dbg64_str(" map_cyc=");
+        dbg64_dec(g_e64_cyc_map64);
+        dbg64_str(" copy_cyc=");
+        dbg64_dec(g_e64_cyc_copy64);
+        dbg64_str(" total_cyc=");
+        dbg64_dec(_tt);
+        dbg64_str(" filelen=");
+        dbg64_dec(g_e64_filelen64);
+        dbg64_nl();
+        dbg64_line_end64();
+        g_e64_cyc_map64 = 0;
+        g_e64_cyc_copy64 = 0;
+        g_e64_pages64 = 0;
+        g_e64_cmds64 = 0;
+    }
 
     g_loaded64.entry = run_entry;
     g_loaded64.user_rsp = rsp;

@@ -340,7 +340,9 @@ int64_t wl64_surface_export64(uint64_t idx, uint64_t out_uptr);  // 23
 int64_t wl64_surface_map64(uint64_t surf, uint64_t out_uptr);    // 24
 int64_t wl64_surface_ack64(uint64_t surf);                       // 25
 int64_t wl64_seat_post64(uint64_t out_ev_uptr);                  // 26
-int     wl64_composer_pid64();                                   // 当前注册的合成器（0 = 没有）
+int     wl64_composer_pid64();
+// ★ v0.12.12：没有合成器时由外壳每帧调一次 —— 把活着的客户 surface 全部重新贴到 framebuffer。
+int     wl64_composite_all64();                                   // 当前注册的合成器（0 = 没有）
 // ★ v0.11.3：Dock × 窗口生命周期 —— 当前"活动窗口"（最高 id 的、有内容且未最小化的 surface；0 = 没有）。
 //   Dock 用它给那条运行项画高亮（活动窗口切换 -> 高亮跟着换，有像素判据）。
 int     wl64_active_surface64();

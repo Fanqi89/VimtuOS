@@ -2911,6 +2911,7 @@ static void cur_line64(int x0, int y0, int x1, int y1, uint32_t c) {
 //   指针永远是它那一帧的最上层；内核这层必须停手，否则两把箭头同时出现。
 //   没有合成器时（内核 GUI 正常桌面）走下面的老路径，一个像素不变。
 extern int wl64_composer_pid64() __attribute__((weak));
+extern int wl64_composite_all64() __attribute__((weak));   // ★ v0.12.12：无合成器时的常驻合成
 static void draw_cursor(void) {
     if (wl64_composer_pid64 && wl64_composer_pid64() != 0) {
         static int skip_logged = 0;
@@ -3266,6 +3267,11 @@ static void desktop_transition64(void) {
                 if (outp > 256) outp = 256;
                 trans_layer_blit64b(fb, W, H, lsnap, lbg, lx, ly, lw, lh, -(24 * outp) / 256, 256, 256 - outp);
             }
+    // ★★ v0.12.12（用户实机报的"加载了但没弹窗"）：没有 Ring3 合成器时，把活着的客户
+    //   surface 在本帧**最后一次**提交之前重新贴一遍 —— 否则这一帧的脏矩形重绘会把
+    //   浏览器/看图器的窗口盖回壁纸（它们的 paint 循环还在刷，屏幕上却没有窗口）。
+    if (wl64_composite_all64 && !(wl64_composer_pid64 && wl64_composer_pid64()))
+        (void)wl64_composite_all64();
             fb_flip();                                  // ★ 整帧一次提交（不撕裂）
             frames++;
             last_p = p;

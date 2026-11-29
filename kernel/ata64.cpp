@@ -442,7 +442,9 @@ static bool ata_pio_read_once(int drive, uint32_t lba, uint32_t count, void* buf
     uint16_t* p = (uint16_t*)buf;
     for (uint32_t s = 0; s < count; s++) {
         // ★ v0.7.9：第一个扇区等命令完成（IRQ），后续扇区只等 DRQ（微秒级自旋）
-        const bool drq_ok = (s == 0) ? ata_wait_drq_irq(drive) : ata_wait_drq_fast(drive);
+        // ★ v0.12.12：**实测结论 = 保留 IRQ 路径**。改成纯轮询（ata_wait_drq）2,000,000 次上限）
+        //   反而更慢（load_ms 17936 -> 20948，copy_cyc 33.2e9 -> 40.3e9）：这条 PIO 路径**每个扇区都需要 IRQ 握手**，纯轮询拿不到 DRQ 只会空转。
+        const bool drq_ok = (s == 0) ? ata_wait_drq_irq(drive) : ata_wait_drq(drive);
         if (!drq_ok) {
             ata64_dbg_err = inb((uint16_t)(io + 1));
             return false;
@@ -528,7 +530,9 @@ static bool ata_pio_write_once(int drive, uint32_t lba, uint32_t count, const vo
     const uint16_t* p = (const uint16_t*)buf;
     for (uint32_t s = 0; s < count; s++) {
         // ★ v0.7.9：同读路径（第一个扇区 IRQ，其后有界自旋）
-        const bool drq_ok = (s == 0) ? ata_wait_drq_irq(drive) : ata_wait_drq_fast(drive);
+        // ★ v0.12.12：**实测结论 = 保留 IRQ 路径**。改成纯轮询（ata_wait_drq）2,000,000 次上限）
+        //   反而更慢（load_ms 17936 -> 20948，copy_cyc 33.2e9 -> 40.3e9）：这条 PIO 路径**每个扇区都需要 IRQ 握手**，纯轮询拿不到 DRQ 只会空转。
+        const bool drq_ok = (s == 0) ? ata_wait_drq_irq(drive) : ata_wait_drq(drive);
         if (!drq_ok) return false;
         for (int i = 0; i < 256; i++) outw(io, *p++);
         ata_delay(drive);

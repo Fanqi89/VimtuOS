@@ -1225,6 +1225,14 @@ static bool blk_read(uint32_t blk, uint8_t* buf) {
     if (blk >= g_blocks) { log_bad_block(blk); return false; }
     return dev_read(g_start + blk, 1, buf);
 }
+// ★★ v0.12.12（装载提速）：**成批读盘**。旧实现每个 512B 数据块发一条 dev_read
+//   （= 一条 ATA/AHCI 命令 + 等中断/DRQ），/bin/browser 2,774,704 B 要发 **5,419** 条命令，
+//   实测 load_ms=30444（≈30 s，5.6 ms/命令）—— 完全是命令延迟在主导，不是带宽。
+//   这里把**物理连续**的数据块并成一条命令（一次最多 VFS_READ_BATCH_SECT64 个扇区），
+//   命令数降到 ~1/32。与 ino_cache_fill 的 32 扇区窗口读同一个思路（那条注释里已有同款实测）。
+#define VFS_READ_BATCH_SECT64 32u
+static uint8_t g_rdbuf[VFS_READ_BATCH_SECT64 * 512u];
+
 static bool blk_write(uint32_t blk, const uint8_t* buf) {
     if (blk >= g_blocks) { log_bad_block(blk); return false; }
     return dev_write(g_start + blk, 1, buf);
@@ -3034,12 +3042,25 @@ static int read_at_inode(const uint8_t* ino, uint32_t off, void* buf, uint32_t l
             log_bad_block(blk);
             return -1;
         }
-        if (!blk_read(blk, g_sec)) return -1;
-        const uint32_t blk_off = i * VFS64_BLOCK_BYTES;
-        const uint32_t c0 = (off > blk_off) ? (off - blk_off) : 0u;
-        const uint32_t c1 = ((off + want) < (blk_off + VFS64_BLOCK_BYTES))
-                            ? (off + want - blk_off) : VFS64_BLOCK_BYTES;
-        for (uint32_t k = c0; k < c1; k++) out[done++] = g_sec[k];
+        // ★ v0.12.12：往后扫**物理连续**的块，凑一批一次读（<= VFS_READ_BATCH_SECT64 扇区）
+        uint32_t nblk = 1;
+        uint32_t blk2 = 0;
+        while (i + nblk < last && nblk < VFS_READ_BATCH_SECT64 &&
+               rmap_get(&r, ino, i + nblk, &blk2) && blk2 == blk + nblk) {
+            nblk++;
+        }
+        if (!dev_read(g_start + blk, nblk, g_rdbuf)) return -1;
+        for (uint32_t j = 0; j < nblk; j++) {
+            const uint32_t bi = i + j;
+            if (bi >= last) break;
+            const uint32_t blk_off = bi * VFS64_BLOCK_BYTES;
+            const uint32_t c0 = (off > blk_off) ? (off - blk_off) : 0u;
+            const uint32_t c1 = ((off + want) < (blk_off + VFS64_BLOCK_BYTES))
+                                ? (off + want - blk_off) : VFS64_BLOCK_BYTES;
+            const uint8_t* src = g_rdbuf + (uint64_t)j * VFS64_BLOCK_BYTES;
+            for (uint32_t k = c0; k < c1; k++) out[done++] = src[k];
+        }
+        i += nblk - 1;                       // for 的 i++ 再补 1
     }
     if (got) *got = done;
     return 0;

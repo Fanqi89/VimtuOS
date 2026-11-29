@@ -1811,6 +1811,36 @@ int wl64_composer_pid64() { return g_wl64_wm_pid64; }
 //   这里给事件层一个纯几何答案：这一点下面是哪个**客户**窗口（0 = 没有客户窗口，即内核
 //   窗口 / 桌面 / Dock / 菜单 -> 键盘该回内核）。合成器自己的 surface 不算（它是整屏窗口层，
 //   算进来焦点永远回不到内核）。装饰窗口按**装饰框**命中（点标题带也算点到这个窗口）。
+// ★★ v0.12.12（"加载了但没弹窗"的根因）：**无 Ring3 合成器时的常驻外壳合成**。
+//   现场：/bin/wm 是启动期驱动 —— wl64_wm64() 有界等 90 s（short 20 s）后 SIGKILL 并
+//   `[WL64] composer release`。之后客户端 commit 只触发**一次** wl64_flush64；外壳（gui64）
+//   下一帧重绘自己的脏矩形（壁纸/窗口/光标）就把那块盖回去了。串口上就是
+//   "[BROWSER] paint frame=180 在刷，屏幕上一个窗口都没有"。
+//   这里给外壳一个"把活着的客户 surface 全部重贴"的入口：不看 pending，按 id 递增叠放，
+//   并且带上合成器那套装饰（wl64_paint_chrome64），所以看起来就是真正的窗口。
+int wl64_composite_all64() {
+    if (g_wl64_wm_pid64 != 0) return 0;                 // 有合成器：内核一个像素都不许画
+    uint32_t* dst = fb_surface64(nullptr, nullptr);
+    const int dw = fb_width(), dh = fb_height();
+    if (!dst || dw <= 0 || dh <= 0) return 0;
+    wl64_paint_chrome64(dst, dw, dh);
+    int n = 0;
+    for (;;) {
+        Wl64Surface* pick = nullptr;
+        for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
+            Wl64Surface* s = &g_wl64_surfs[i];
+            if (!s->used || !s->content || !s->shm_id || !g_wl64_panel_ok64) continue;
+            if (pick && s->id <= pick->id) continue;
+            pick = s;
+        }
+        if (!pick) break;
+        (void)wl64_blit64(pick, dst, dw, dh);
+        n++;
+        if (n > (int)WL64_MAX_SURFACES64) break;        // 保险：绝不死循环
+    }
+    return n;
+}
+
 int wl64_pointer_focus64(int x, int y) {
     Wl64Surface* best = nullptr;
     for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
