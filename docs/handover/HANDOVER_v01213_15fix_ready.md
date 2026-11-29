@@ -7,7 +7,11 @@
   根因，**仍需真机 `[FB64]` 两行**才能定论 → 本单明确标 **UNVERIFIED**。
 - 关联单：`HANDOVER_v01212_ready.md`（窗口被壁纸盖住 + 装载提速 + .exe 现状）
 - 关联需求原文：`C:\Users\fanqi\Desktop\问题修复.txt`（15 条，本轮逐条对账见 §7）
-- **已发版**：tag `v0.12.13` · Release 见 `docs/发布流程.md` 最新段（附件 ISO/IMG + 旧版附件未动核对）
+- **已发版（本单封存时）**：tag **`v0.12.13`** = `d3f52037fa331f0d6080f85c4bf77fea74e2fdf6`（指向 `b2897405`）
+  · Release **`462317918`**
+  · ISO 98,174,976 B `sha256:88df7d207b53c33d38442c589d5ab8038015a7257df9e73aca7687d01c925e84`
+  · IMG 47,400,960 B `sha256:485482f514eafce1ae51cb67bb58a97cb96989121ba2681ade900bdc2c91d743`
+  · **v0.12.12 旧附件 id/size/digest/updated_at 逐条未动（脚本 PASS）** · 远端 main == HEAD（tree readback 14823 entries bad=0）
 
 ---
 
