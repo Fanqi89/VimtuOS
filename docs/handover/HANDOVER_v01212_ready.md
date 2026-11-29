@@ -5,6 +5,9 @@
 - 本单性质：**收尾封存单**。含两处已交付修复（窗口被壁纸盖住、成批读盘）、一处未达成目标
   （装载 2 s）、一处已知残留（实机个别 .exe）
 - 关联单：`HANDOVER_v01211_term_elf.md`（单例装载器 `busy` 根因）、`HANDOVER_v01212_speed_window.md`（本轮过程记录）
+- **已发版**：tag `v0.12.12` = `219836d4…`（指向 `0a39d99f`）· Release **`462207558`**
+  · ISO 98,246,656 B `sha256:16d5529a…` · IMG 47,472,640 B `sha256:c30c1b94…`
+  · **v0.12.10 旧附件 id/size/digest/updated_at 逐条未动（脚本 PASS）** · 远端 main == HEAD
 
 ---
 
@@ -136,8 +139,10 @@ S2 屏幕差分 bbox=1075x662 area=711650 diffpx=537504 ← 一大块内容真�
 | 浏览器/看图器不再 `reject reason=busy` | **PASS** | `[APP64] elf spawn path=/bin/viewer pid=26 via=proc64_start_elf64` |
 | 终端深蓝欢迎 / 亮绿提示符 | **PASS**（v0.12.11） | blue_px=1480 / green_px=761 |
 | .exe 自动化 | **PASS 38/38** | `tests/peload64_test.py` |
-| `fileops64_test` | 见提交说明（本轮重跑） | `r_fileops_v1212.log` |
-| `deskfolder64_test` | 见提交说明（本轮重跑） | `r_deskfolder_v1212.log` |
+| `fileops64_test` | **PASS 117/117** | 首跑 116/117，唯一红是 `[RAND64] selftest FAIL`（启动期熵抖动假红）：`rand64_test` 单独跑 **PASS**，重跑 fileops **117/117** |
+| `deskfolder64_test` | **PASS 76/76** | 首跑出现 4 条红（双击目录条目失效），根因与修法见 §6；修正后 76/76 |
+| `rand64_test` | **PASS** | 独立门禁 |
+| `peload64_test`（.exe） | **PASS 38/38** | 本轮重跑 |
 | 装载 ≤ 2 s | **未达成** | IDE 17,936 ms / AHCI 3,792 ms |
 
 ## 4. 下一轮开工顺序
@@ -155,3 +160,28 @@ S2 屏幕差分 bbox=1075x662 area=711650 diffpx=537504 ← 一大块内容真�
 - **`/bin/wm` 会在 ~90 s 后被系统自杀**：任何"窗口不见了"的现象先 grep
   `[WL64] composer release` / `[WL64] wm TIMEOUT`。
 - `PowerShell` 内联 `py -3 -c` 带引号必挂（本轮又中一次），一律写 `.py` 文件再跑。
+
+---
+
+## 6. 【必读】v0.12.12 自己踩的一个回归：常驻合成把 explorer 盖住了
+
+第一版 `wl64_composite_all64()` 把**所有**带 shm 的 surface 都贴到整屏。结果是：
+开机残留的**小面板 surface**（demo / `wmclock` / `wmpanel` 这类 160×96）被铺满整屏，
+把资源管理器窗口盖住 → `deskfolder64_test` 首跑出现 4 条红：
+
+```
+FAIL: 在 /home 双击目录条目 home
+FAIL: 在 /home/vimtu 双击目录条目 vimtu
+FAIL: 桌面上创建的文件 move_me.txt
+FAIL: 阶段 3 前置：桌面文件可见
+```
+
+**修法**：常驻合成只认"真窗口" —— 与 `wl64_blit64` 的裁剪策略同一把尺子：
+```cpp
+if (!(s->decor & WL64_DECOR_F_WINDOW64) &&
+    s->w <= g_wl64_pw64 && s->h <= g_wl64_ph64) continue;   // 小面板一律不贴整屏
+```
+修正后 `deskfolder64` **76/76 PASS**、`fileops64` **117/117 PASS**。
+
+**教训**：内核侧"保命合成"必须和 `wl64_blit64` 用同一套"什么算窗口"的判据；
+任何"把 surface 全屏化"的改动都要先跑 `deskfolder64`（它会真的点在内容区上）。
