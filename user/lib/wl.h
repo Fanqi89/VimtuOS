@@ -67,6 +67,22 @@
 #define V64_WL_TITLE_BMP_W   320      /* 标题覆盖率位图上限宽（px） */
 #define V64_WL_TITLE_BMP_H   24       /* 标题覆盖率位图高（px） */
 #define V64_WL_APP_ICON_PX   16       /* 标题栏/Dock 图标边长（px） */
+/* ★ v0.12.14：34 = text_raster(req) —— ring3 借内核字形（浏览器中文就靠它）
+ *   为什么要这个号：浏览器的字形来源是构建期预烘的 ASCII 4-bit 字模（wm_ttf.h），
+ *   非 ASCII 只能画短横 -> 中文页面整页都是横线。内核本来就是唯一字形来源（四面查询链 +
+ *   字形缓存 + stem/gamma），借给 ring3 即可画真汉字，而且拿到的是 8-bit 覆盖率。
+ *   几何与内核 font_raster_text64 逐式相同：左上角 = em 框顶端、只写覆盖率、不写屏幕。
+ *   返回：实际宽度（0..out_w）；-2 指针/几何越界，-5 参数非法 */
+#define V64_NR_TEXT_RASTER   34
+#define V64_TEXT_IN_MAX      192      /* 单次光栅化的 UTF-8 上限（字节） */
+struct v64_text_req {
+    unsigned long long out_ptr;  /* 覆盖率缓冲（8-bit/px，stride*out_h 字节） */
+    long stride;                 /* 每行字节（>= out_w） */
+    long out_w, out_h;           /* 几何（1..512 / 1..48） */
+    long in_len;                 /* in[] 里的 UTF-8 字节数（0..191） */
+    long flags;                  /* 保留，必须 0 */
+    char in[V64_TEXT_IN_MAX];
+};
 
 /* 错误码（与 kernel/wl64.h 的 WL64_* 逐值一致） */
 #define V64_WL_EPERM    (-1)   /* 没有进程上下文 / surface 不属于本进程 */
@@ -111,5 +127,9 @@ int wl_surface_title(int surf, char* out, unsigned cap);                 /* ★ 
 int wl_surface_title_alpha(int surf, unsigned char* out, unsigned cap);   /* 31；返回 (w<<16)|h */
 int wl_surface_set_app(int surf, const char* name);                       /* 32；0 = 成功 */
 int wl_surface_app_icon(int surf, unsigned char* out, unsigned cap);      /* 33；返回 kind 或 -1 */
+
+
+/* ★ v0.12.14：34 —— 把一段 UTF-8 光栅化成 8-bit 覆盖率（与内核同一份字形，汉字自动有） */
+int wl_text_raster(struct v64_text_req* req);
 
 #endif /* VIMTU64_WL_H */

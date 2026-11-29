@@ -37,6 +37,10 @@ struct vimtu_glyph {
     int by;
     int adv;
     const unsigned char *alpha;
+    /* ★ v0.12.14：alpha 的比特深度。4 = 构建期预烘的 4bit 字模（nibble，2px/字节），
+     *   8 = 内核 34 号给的 8-bit 覆盖率（1px/字节）。两种都是覆盖率，不是颜色，
+     *   所以 mix 的数学相同，只是取字节的方式不同（见 vimtu_canvas.c 的 draw_glyph）。 */
+    int depth;
 };
 
 /* 取字形；ASCII 之外返回 false（调用方画"缺字块"，不假装有字形） */
@@ -47,6 +51,13 @@ int vimtu_font_scale(const struct plot_font_style *fstyle);
 
 /* 单个字符的 advance（像素）—— layout->width 与 plot->text 必须都用它 */
 int vimtu_font_advance(const struct plot_font_style *fstyle);
+
+/* ★ v0.12.14：**按码点**的推进宽度。
+ *   为什么要分两种：ASCII 是等宽字模（9px），而汉字在 16px em 下真实宽度约 16px；
+ *   若仍按 9px 推进，中文会**互相重叠**。取整为等宽的 2 倍（18px），
+ *   与内核字体层的“汉字推进 = 等宽 ASCII 的 2 倍”同一口径。
+ *   layout 的 width/position/split 与 plot 的 text 必须都用它（否则量出来和画出来不一致）。 */
+int vimtu_font_advance_cp(const struct plot_font_style *fstyle, uint32_t ucs4);
 
 /* 行高（像素）：只给前端自己排版用（页面里的行高由 NetSurf 的 CSS layout 决定） */
 int vimtu_font_line_height(const struct plot_font_style *fstyle);

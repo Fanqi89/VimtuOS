@@ -33,9 +33,13 @@ static nserror vimtu_layout_width(const struct plot_font_style *fstyle, const ch
         return NSERROR_OK;
     }
 
-    adv = vimtu_font_advance(fstyle);
+    /* ★ v0.12.14：推进宽度**按码点**算（ASCII 9px / 汉字 18px，都乘整数倍率），
+     *   与 vimtu_canvas_text 的 pen 推进用**同一个函数**——否则量出来和画出来不一致，
+     *   中文行尾会重叠（v0.12.6 已经踩过这个坑）。 */
     while (off < length) {
-        size_t nxt = vimtu_font_utf8_next(string, length, off, NULL);
+        uint32_t ucs4 = 0;
+        size_t nxt = vimtu_font_utf8_next(string, length, off, &ucs4);
+        adv = vimtu_font_advance_cp(fstyle, ucs4);
         if (nxt <= off) {
             break;
         }
@@ -62,9 +66,13 @@ static nserror vimtu_layout_position(const struct plot_font_style *fstyle, const
         return NSERROR_OK;
     }
 
-    adv = vimtu_font_advance(fstyle);
+    /* ★ v0.12.14：推进宽度**按码点**算（ASCII 9px / 汉字 18px，都乘整数倍率），
+     *   与 vimtu_canvas_text 的 pen 推进用**同一个函数**——否则量出来和画出来不一致，
+     *   中文行尾会重叠（v0.12.6 已经踩过这个坑）。 */
     while (off < length) {
-        size_t nxt = vimtu_font_utf8_next(string, length, off, NULL);
+        uint32_t ucs4 = 0;
+        size_t nxt = vimtu_font_utf8_next(string, length, off, &ucs4);
+        adv = vimtu_font_advance_cp(fstyle, ucs4);
         if (nxt <= off) {
             break;
         }
@@ -100,9 +108,13 @@ static nserror vimtu_layout_split(const struct plot_font_style *fstyle, const ch
         return NSERROR_OK;
     }
 
-    adv = vimtu_font_advance(fstyle);
+    /* ★ v0.12.14：推进宽度**按码点**算（ASCII 9px / 汉字 18px，都乘整数倍率），
+     *   与 vimtu_canvas_text 的 pen 推进用**同一个函数**——否则量出来和画出来不一致，
+     *   中文行尾会重叠（v0.12.6 已经踩过这个坑）。 */
     while (off < length) {
-        size_t nxt = vimtu_font_utf8_next(string, length, off, NULL);
+        uint32_t ucs4 = 0;
+        size_t nxt = vimtu_font_utf8_next(string, length, off, &ucs4);
+        adv = vimtu_font_advance_cp(fstyle, ucs4);
         if (nxt <= off) {
             break;
         }

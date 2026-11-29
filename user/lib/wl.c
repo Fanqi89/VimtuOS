@@ -67,3 +67,8 @@ int wl_surface_app_icon(int surf, unsigned char* out, unsigned cap) {
     return (int)__v64_int80(V64_NR_WL_SURFACE_APP_ICON, (long)surf,
                             (long)(unsigned long)out, (long)cap, 0);
 }
+
+/* ★ v0.12.14：把 req 整个交给内核（内核自己逐字节取并验证，这里只传指针）。 */
+int wl_text_raster(struct v64_text_req* req) {
+    return (int)__v64_int80(V64_NR_TEXT_RASTER, (long)(unsigned long)req, 0, 0, 0);
+}

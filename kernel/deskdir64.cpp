@@ -344,7 +344,15 @@ int deskdir64_move_in64(int src_vol, const char* src_path, const char* why, char
             via = "copy+unlink";
             int cw = 0;
             if (explorer64_copy_file64(src_vol, src_path, vol_sys, dst, &cw) == 0) {
-                if (fs64_unlink64(src_vol, src_path) == 0) ok = 1; else w = "unlink-src-failed";
+                if (fs64_unlink64(src_vol, src_path) == 0) {
+                    ok = 1;
+                } else {
+                    // ★ v0.12.14（用户实测“拖拽变成复制”）：副本已经写好、源却删不掉 ——
+                    //   原来就这样把两份都留下（硬件上就是“拖拽变成复制”）。现在把刚复制的
+                    //   副本**撤回**，宁可整个动作失败并如实报错，也不会给用户留一份重复文件。
+                    (void)fs64_unlink64(vol_sys, dst);
+                    w = "unlink-src-failed";
+                }
             } else {
                 w = "copy-failed";
             }

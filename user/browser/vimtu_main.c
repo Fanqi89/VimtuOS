@@ -596,13 +596,18 @@ static void vimtu_enable_verbose_log(void)
 #define WATCHDOG_MS 2000u
 
 static const char *FALLBACK_HTML =
-    "<html><head><title>VimtuOS browser</title></head><body>"
+    "<html><head><meta charset=\"utf-8\"><title>VimtuOS browser</title></head><body>"
     "<h1>NetSurf on VimtuOS</h1>"
     "<p>The browser window is alive: layout, fonts and the plotter are working.</p>"
     "<h2>Network did not deliver a page</h2>"
     "<p>DNS, TCP connect, send and recv were verified by the startup self-test,"
     " but the HTTPS/TLS handshake did not finish, so no web page arrived.</p>"
     "<p>See the serial log for the [BROWSER] net ... lines.</p>"
+    /* ★ v0.12.14：内置页加一段中文 —— 一方面让用户一打开就看得到汉字，
+     *   另一方面它是“浏览器中文真的画得出来了”的现场判据：之前非 ASCII 一律画一条
+     *   短横，现在这段字走内核 34 号拿 8-bit 覆盖率（与系统 UI 同一份字形）。 */
+    "<hr><p>中文渲染：这一段汉字由内核字形提供，不再是短横线。</p>"
+    "<p>浏览器与系统 UI / 终端现在用同一份字形（Noto Sans + 中文面）。</p>"
     "<hr><p>This page is built in (data: URL), not fetched.</p>"
     "</body></html>";
 
@@ -690,7 +695,19 @@ static int vimtu_main(int argc, char **argv, char **envp)
     /* 串口 verbose 日志：页面空白时，这是唯一能看到 fetch 进展的地方（见函数注释） */
     vimtu_enable_verbose_log();
 
-    start_url = (argc > 1 && argv[1] != NULL && argv[1][0] != '\0') ? argv[1] : DEFAULT_URL;
+    /* ★ v0.12.14：**没给 URL 时首页 = 内建 data: 页**（不再是 example.com）。
+     *   为什么改：本机上默认 HTTPS 目标完成不了握手（v0.12.6 修好 TLS 之后仍取决于外网/
+     *   DNS），于是每次打开都落在 NetSurf 自带的**英文错误页**上 —— 用户看不到任何本系统能力，
+     *   也无法看到中文。内建页现在本身就是“浏览器 + 中文字形”的现场判据。
+     *   真要访问外网仍然可以：地址栏输入 URL（或带 argv[1] 启动）。 */
+    static char g_home_url[4096];
+    if (argc > 1 && argv[1] != NULL && argv[1][0] != '\0') {
+        start_url = argv[1];
+    } else {
+        build_builtin_url(g_home_url, sizeof(g_home_url));
+        start_url = g_home_url;
+        vimtu_log("[BROWSER] home=builtin len=%u\n", (unsigned)strlen(g_home_url));
+    }
 
     /* ---- ① GUI 表：netsurf_init 之前必须先注册，否则核心一进 netsurf_init 就会
      *        因为 guit == NULL 解引用（options/hlcache 都从这里取表）---- */

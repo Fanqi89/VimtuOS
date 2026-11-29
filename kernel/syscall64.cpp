@@ -231,6 +231,7 @@ static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
 #include "iso64.h"         // ★ v0.12.0：SMAP（用户访存开窗 iso64_stac64/clac64）
 #include "rand64.h"        // ★ v0.12.3：密码学级 CSPRNG（getrandom 318 的真正落点）
 #include "fb.h"             // 屏幕输出（fb_draw_text / fb_flip_region）
+#include "font.h"            // ★ v0.12.14：34 text_raster64（font_select / font_raster_text64）
 #include "proc64.h"         // 批次 C：进程/地址空间（fork/execve/wait4/kill/每进程 brk&mmap/FS 基址）
 // ★ 系统音效：音频 ABI（49 audio_play）**只转发**给 hda64 驱动（不新增驱动能力）。
 //   ★ hda64.cpp 只链进**系统内核**（安装介质内核的 SRCS 里没有它）—— 所以这里必须用**弱引用**
@@ -3643,6 +3644,79 @@ static int lx64_vmtu_snaps64(char* t, uint32_t cap) {
     return n;
 }
 
+// ==================== ★ v0.12.14：34 = text_raster64(req) —— 把内核字形借给 ring3 ====================
+// 为什么要这个调用（用户实测缺陷）：/bin/browser 的字形来源是**构建期预烘**的 ASCII 4-bit 字模
+//   （user/wm/wm_ttf.h），非 ASCII 一律画一条短横 —— 于是**中文网页整页都是横线**。
+//   内核已经有唯一的一份字形来源（rasterize_glyph + 四面查询链 + 字形缓存 + stem/gamma），
+//   把它借给 ring3，浏览器才可能画出真汉字，而且拿到的是 **8-bit 覆盖率**（不是 4-bit）。
+// 请求结构（固定布局，定义同步在 user/lib/wl.h 的 v64_text_req）：
+//     u64 out_ptr;  i64 stride, out_w, out_h, in_len, flags;  char in[192];
+//   * out_ptr/stride/out_h : 覆盖率缓冲（stride 字节/行，共 out_h 行，8-bit/px）；
+//   * out_w                : 每行最多写多少字节（= 允许的最大文字宽度，像素）；
+//   * in_len / in[]        : UTF-8 串（<=191 字节，内核负责补 NUL，不信任调用方的结尾）。
+// 返回：实际栅格化宽度（像素，0..out_w）；负值 = 错误（-2 EFAULT 指针/几何非法，-5 EINVAL 参数非法）。
+// 语义与 font_raster_text64 **逐式相同**：左上角 = em 框顶端、只写覆盖率、不写屏幕、不动裁剪框、
+//   不改变任何渲染状态（除了 font_select(2) 这一条：与内核 UI 正文同一条字体查询链）。
+// 权限：本调用只读字形、只写调用方自己的缓冲，不涉及任何进程/卷状态 —— 不设额外闸门。
+#define SC64_TEXT_IN_MAX64   192
+#define SC64_TEXT_W_MAX64    512
+#define SC64_TEXT_H_MAX64    48
+static uint8_t  g_sc64_cov64[SC64_TEXT_H_MAX64 * SC64_TEXT_W_MAX64];
+static uint32_t g_sc64_text_calls64 = 0;
+static uint32_t g_sc64_text_fail64  = 0;
+
+struct Sc64TextReq64 {
+    uint64_t out_ptr;
+    int64_t  stride, out_w, out_h, in_len, flags;
+    char     in[SC64_TEXT_IN_MAX64];
+};
+
+static long sc64_text_raster64(uint64_t req_uptr) {
+    Sc64TextReq64 rq;
+    uint8_t* dst = (uint8_t*)&rq;
+    for (uint64_t i = 0; i < (uint64_t)sizeof(rq); i++) {
+        if (!user64_range_ok64(req_uptr + i, 1)) { g_sc64_text_fail64++; return -2; }
+        dst[i] = *(const uint8_t*)(uintptr_t)(req_uptr + i);
+    }
+    const int bad = (rq.in_len < 0 || rq.in_len >= SC64_TEXT_IN_MAX64 ||
+                     rq.out_w < 1 || rq.out_w > SC64_TEXT_W_MAX64 ||
+                     rq.out_h < 1 || rq.out_h > SC64_TEXT_H_MAX64 ||
+                     rq.stride < rq.out_w || rq.stride > SC64_TEXT_W_MAX64);
+    if (bad) { g_sc64_text_fail64++; return -5; }
+    const uint64_t span = (uint64_t)rq.stride * (uint64_t)rq.out_h;
+    if (!user64_range_ok64(rq.out_ptr, span)) { g_sc64_text_fail64++; return -2; }
+    rq.in[(int)rq.in_len] = 0;                       // 不信任调用方的结尾（in_len <= 191）
+    // 与内核 UI 正文同一条字体查询链（face 2 = 等宽面；汉字经查询链落到 CJK 面，不会豆腐块）
+    font_select(2);
+    const int w = font_raster_text64(rq.in, g_sc64_cov64, (int)rq.out_w, (int)rq.out_w, (int)rq.out_h);
+    const int ww = (w > 0) ? w : 0;
+    // 落墨像素数（只有真字形才会有几百个非零覆盖率；"缺字占位/没画"必然是 0）
+    uint32_t ink = 0;
+    for (int i = 0; i < (int)rq.out_w * (int)rq.out_h; i++) if (g_sc64_cov64[i]) ink++;
+    // 逐行按调用方的 stride 拷出去（只写 [0, out_w) 这一段；缓冲其余部分保持调用方原值）
+    for (int y = 0; y < (int)rq.out_h; y++) {
+        const uint8_t* src = g_sc64_cov64 + (uint64_t)y * (uint64_t)rq.out_w;
+        const uint64_t rowoff = rq.out_ptr + (uint64_t)y * (uint64_t)rq.stride;
+        for (int x = 0; x < (int)rq.out_w; x++)
+            *(uint8_t*)(uintptr_t)(rowoff + (uint64_t)x) = src[x];
+    }
+    g_sc64_text_calls64++;
+    // 打点：只打前 3 次（这是"浏览器终于拿到内核字形"的硬证据行，别删）。
+    if (g_sc64_text_calls64 <= 3u) {
+        dbg64_line_begin64();
+        dbg64_str("[TEXT64] raster n=");  dbg64_dec((uint64_t)g_sc64_text_calls64);
+        dbg64_str(" bytes=");             dbg64_dec((uint64_t)rq.in_len);
+        dbg64_str(" w=");                 dbg64_dec((uint64_t)ww);
+        dbg64_str(" ink=");               dbg64_dec((uint64_t)ink);
+        dbg64_str(" cp=0x");              dbg64_hex64((uint64_t)font_utf8_decode(rq.in, nullptr));
+        dbg64_str(" geom=");              dbg64_dec((uint64_t)rq.out_w);
+        dbg64_str("x");                   dbg64_dec((uint64_t)rq.out_h);
+        dbg64_str("\n");
+        dbg64_line_end64();
+    }
+    return (long)ww;
+}
+
 static int64_t syscall64_linux64(pt_regs64* r) {
     const uint64_t nr = r->rax;
     const uint64_t a1 = r->rdi, a2 = r->rsi, a3 = r->rdx;
@@ -4087,6 +4161,11 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     case 33:                                                    // wl_surface_app_icon(surf, out, cap)
         ret = wl64_surface_app_icon64 ? wl64_surface_app_icon64(a1, a2, a3) : -1;
         if (!wl64_surface_app_icon64) syscall64_deny64(nr, a1);
+        break;
+    // ★ v0.12.14：34 = text_raster64(req) —— ring3 借内核字形（浏览器中文 + 8-bit 覆盖率）。
+    //   语义/结构/错误码见本文件上方 sc64_text_raster64 的注释块与 kernel/syscall64.h。
+    case 34:                                                    // text_raster64(req_uptr)
+        ret = sc64_text_raster64(a1);
         break;
     // ★ 本批：用户态设备映射（48 pci_map_bar）。语义/权限/错误码：kernel/syscall64.h 的那一段。
     //   第 4 个参数（out_len）在 r10 —— 与 fb_flip(10) 同款（自有 ABI 只有 rdi/rsi/rdx + r10）。

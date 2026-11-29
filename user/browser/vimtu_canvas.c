@@ -266,24 +266,32 @@ static void draw_glyph(struct vimtu_canvas *c, int pen_x, int baseline,
 {
     int top = baseline - VIMTU_FONT_BASELINE * scale + g->by * scale;
     int left = pen_x + g->bx * scale;
-    int rowb = (g->w + 1) / 2;
+    /* ★ v0.12.14：depth 4 = 构建期预烘的 4bit 字模（2px/字节）；
+     *   depth 8 = 内核 34 号给的 8-bit 覆盖率（1px/字节）。两者都是覆盖率，
+     *   所以只有取字节的方式不同，混合数学完全一致。 */
+    int rowb = (g->depth == 8) ? g->w : ((g->w + 1) / 2);
     int dgy;
     int dgx;
-
     for (dgy = 0; dgy < g->h * scale; dgy++) {
         int gy = dgy / scale;
         const unsigned char *srow = g->alpha + (size_t)gy * (size_t)rowb;
 
         for (dgx = 0; dgx < g->w * scale; dgx++) {
             int gx = dgx / scale;
-            unsigned char byte = srow[gx >> 1];
-            unsigned a = (gx & 1) ? (unsigned)(byte & 0x0Fu) : (unsigned)(byte >> 4);
+            unsigned a;
 
+            if (g->depth == 8) {
+                a = (unsigned)srow[gx];              /* 8-bit：一字节一像素 */
+            } else {
+                unsigned char byte = srow[gx >> 1];
+                a = (gx & 1) ? (unsigned)(byte & 0x0Fu) : (unsigned)(byte >> 4);
+                a = a * 17u;                          /* 4bit -> 8bit（xF -> 255） */
+            }
             if (a == 0) {
                 continue;
             }
             /* 4bit -> 8bit：a * 17（0xF -> 255），否则抗锯齿会显得过淡 */
-            blend_px(c, left + dgx, top + dgy, fg, a * 17u);
+            blend_px(c, left + dgx, top + dgy, fg, a);
         }
     }
 }
@@ -319,12 +327,12 @@ void vimtu_canvas_text(struct vimtu_canvas *c, const struct plot_font_style *fst
             /* ★ v0.12.6：推进量必须与 layout->width 完全一致（同一个函数），否则
              *   "量出来 800px、画出来 700px"，行内后缀与后续片段就会错位/重叠。
              *   原来这里用字模自带的 g.adv（8），而 layout 用 VIMTU_FONT_ADV —— 两个真源。 */
-            pen += vimtu_font_advance(fstyle);
+            pen += vimtu_font_advance_cp(fstyle, ucs4);
         } else {
             /* 缺字（非 ASCII）：画一个下划线状的替代块。为什么不画"豆腐块"：
              * 中文页面满屏豆腐块会盖住版面判断，只留下一条短横更诚实。 */
             vimtu_canvas_fill(c, pen + scale, baseline - 2 * scale, 6 * scale, scale, fg);
-            pen += vimtu_font_advance(fstyle);
+            pen += vimtu_font_advance_cp(fstyle, ucs4);
         }
         off = nxt;
     }

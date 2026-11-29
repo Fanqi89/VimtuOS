@@ -341,6 +341,27 @@ static const uint64_t NETRAW64_TX_MIN64   = 14;    // 以太网头
 static const uint64_t NETRAW64_MTU64      = 1514;  // 不含 FCS 的最大帧
 static const uint64_t NETRAW64_RX_MIN64   = 14;
 static const uint64_t NETRAW64_RX_MAX64   = 2048;  // e1000 单个 RX 缓冲
+// ==================== ★ v0.12.14：自有 ABI 34 = text_raster64(req) ====================
+// 为什么要这个号（用户实测缺陷）：/bin/browser 的字形来源是构建期预烘的 ASCII 4-bit 字模
+//   （user/wm/wm_ttf.h），非 ASCII 一律画短横 -> **中文网页整页都是横线**。
+//   内核已经是唯一字形来源（四面查询链 + 字形缓存 + stem/gamma），借给 ring3 即可画真汉字，
+//   而且给的是 8-bit 覆盖率（不是 4-bit）。
+// 请求结构（rdi = req 用户指针；固定布局，user 侧定义见 user/lib/wl.h 的 v64_text_req）：
+//     u64 out_ptr;  i64 stride, out_w, out_h, in_len, flags;  char in[192];
+//   * out_ptr/stride/out_h：覆盖率缓冲（stride 字节/行 × out_h 行，8-bit/px）；
+//   * out_w              ：每行最多写多少字节（= 允许的最大文字宽度，像素；1..512）；
+//   * in_len / in[]      ：UTF-8（<=191 B；内核负责补 NUL，不信任调用方结尾）。
+// 返回：实际栅格化宽度（0..out_w）；负值 = 错误：
+//     TEXT64_EFAULT64(-2) 指针/几何越界；TEXT64_EINVAL64(-5) 参数非法（in_len/out_w/out_h/stride）。
+// 语义：与 font_raster_text64 逐式相同（左上角 = em 框顶端、只写覆盖率、不写屏幕、不动裁剪框）；
+//   唯一副作用是 font_select(2)（与内核 UI 正文同一条查询链，汉字自动落到 CJK 面）。
+// 取证行（前 3 次）：[TEXT64] raster n=… bytes=… w=… geom=WxH
+static const uint64_t SYSCALL64_TEXT_RASTER_NR64 = 34;
+static const int64_t  TEXT64_EFAULT64 = -2;
+static const int64_t  TEXT64_EINVAL64 = -5;
+static const uint32_t TEXT64_IN_MAX64 = 192;
+static const uint32_t TEXT64_W_MAX64  = 512;
+static const uint32_t TEXT64_H_MAX64  = 48;
 // ==================== ★ 本批：Linux 号段 72 / 137 / 138（fcntl + statfs）====================
 // 这三个号是 **Linux x86_64 ABI**（syscall 指令路径），不是自有 int 0x80 号段。
 //   * 72 fcntl(fd, cmd, arg)：F_GETFL(3)/F_SETFL(4)（只认 O_NONBLOCK/O_APPEND）、F_GETFD(1)/F_SETFD(2)

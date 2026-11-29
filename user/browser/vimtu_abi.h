@@ -40,6 +40,23 @@ static inline long v64_sys(long nr, long a1, long a2, long a3, long a4)
 #define V64_NR_WL_SURFACE_TITLE    29
 #define V64_NR_WL_SURFACE_CTL      30
 #define V64_NR_WL_SURFACE_SET_APP  32
+/* ★ v0.12.14：34 = text_raster —— 借内核字形（逐码点 8-bit 覆盖率）。
+ *   为什么要它：本前端只有构建期预烘的 ASCII 4-bit 字模，非 ASCII 只能画短横 ->
+ *   中文页面整页是横线。内核本来就是唯一字形来源（四面查询链 + 字形缓存）。
+ *   布局与 kernel/syscall64.h 的 SYSCALL64_TEXT_RASTER_NR64 段**逐字段一致**：
+ *     u64 out_ptr; i64 stride, out_w, out_h, in_len, flags; char in[192];
+ *   返回：实际宽度（0..超过 out_w 就截断）；-2 指针/几何越界，-5 参数非法。 */
+#define V64_NR_TEXT_RASTER         34
+#define V64_TEXT_IN_MAX            192
+struct V64TextReq {
+    unsigned long long out_ptr;
+    long stride;
+    long out_w;
+    long out_h;
+    long in_len;
+    long flags;
+    char in[V64_TEXT_IN_MAX];
+};
 #define V64_NR_EXIT                60   /* 与 Linux 一致的 exit 号（用户侧只用来收尾） */
 
 #define V64_WL_DECOR_WINDOW        0x1u

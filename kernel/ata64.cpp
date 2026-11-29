@@ -100,6 +100,29 @@ static bool ata_wait_ready(int drive) {
 }
 
 // 等 DRQ（数据就绪）
+
+// ==================== ★ v0.12.14：PIO 数据搬运用 rep insw/outsw ====================
+// 现场（用户报“IDE 模式下装载要 18 秒”）：[ELF64] perf 里 copy_cyc 占 total 的 99.5%，
+//   而每个扇区是 `for (i<256) *p++ = inw(io);` —— **256 次独立的端口读**。
+//   QEMU TCG 下每次端口访存都要出一次 JIT 调度（2.7 MB = 5,419 扇区 × 256 = 1.39M 次），
+//   真机上也是一次一次的 I/O 延迟。标准做法是 **rep insw / rep outsw**：
+//   一条指令搬完整个扇区（）。语义一模一样（都是 16-bit 读 PIO 数据口），
+//   只是把 256 次调度变成 1 次。字节序不变（x86 小端，与原来 `*p++ = inw()` 逐字相同）。
+//   注意：**不能**把多个扇区合并一次 rep：PIO 每一个扇区都要一次 DRQ 握手，设备缓存只有 1 扇区。
+static inline void ata_pio_read64(uint16_t io, void* buf, uint32_t words) {
+    uint16_t* p = (uint16_t*)buf;
+    __asm__ volatile("cld; rep insw"
+                     : "+D"(p), "+c"(words)
+                     : "d"(io)
+                     : "memory");
+}
+static inline void ata_pio_write64(uint16_t io, const void* buf, uint32_t words) {
+    const uint16_t* p = (const uint16_t*)buf;
+    __asm__ volatile("cld; rep outsw"
+                     : "+S"(p), "+c"(words)
+                     : "d"(io)
+                     : "memory");
+}
 static bool ata_wait_drq(int drive) {
     const uint16_t io = base_port(drive);
     ata64_dbg_polls = 0;
@@ -449,7 +472,9 @@ static bool ata_pio_read_once(int drive, uint32_t lba, uint32_t count, void* buf
             ata64_dbg_err = inb((uint16_t)(io + 1));
             return false;
         }
-        for (int i = 0; i < 256; i++) *p++ = inw(io);
+        /* ★ v0.12.14：一条 rep insw 搬完一个扇区（原来 256 次 inw） */
+        ata_pio_read64(io, p, 256);
+        p += 256;
     }
 
     // 读命令收尾：等完成中断（BSY=0 且 DRQ=0）再返回 —— 不把"完成 IRQ"留给下一条命令。
@@ -534,7 +559,9 @@ static bool ata_pio_write_once(int drive, uint32_t lba, uint32_t count, const vo
         //   反而更慢（load_ms 17936 -> 20948，copy_cyc 33.2e9 -> 40.3e9）：这条 PIO 路径**每个扇区都需要 IRQ 握手**，纯轮询拿不到 DRQ 只会空转。
         const bool drq_ok = (s == 0) ? ata_wait_drq_irq(drive) : ata_wait_drq(drive);
         if (!drq_ok) return false;
-        for (int i = 0; i < 256; i++) outw(io, *p++);
+        /* ★ v0.12.14：一条 rep outsw 写完一个扇区 */
+        ata_pio_write64(io, p, 256);
+        p += 256;
         ata_delay(drive);
         // 最后一个扇区之后由下面统一等 flush
     }

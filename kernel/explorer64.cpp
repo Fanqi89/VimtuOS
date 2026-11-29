@@ -4186,8 +4186,38 @@ static void exp_drag_finish(Window* w) {
         }
         if (ok || nok > 0) exp_refresh_dir();       // 目录内容变了：重列（选中集会被清，与删除同口径）
     } else if (drop) {
-        /* ---- 拖到桌面：老语义（v0.11.1），一个像素都不改 ---- */
-        ok = desktopops64_add_file64(full, is_dir, mx, my, g_letter, "explorer-drag");
+        /* ---- 拖到桌面 --------------------------------------------------------------
+         * ★ v0.12.14（用户实测“拖拽变成复制”）：这一支有三个真缺陷：
+         *   ① **源卷用错**：desktopops64_add_file64 内部拿 fs64_current_vol64() 当“源卷”，
+         *      而 deskdir64_move_in64 只有 src_vol == 系统卷时才走 rename，否则走
+         *      **copy + unlink**。一旦 unlink 失败（FAT/D: 盘）就在桌面上留下**副本**，
+         *      源文件还在 —— 用户看到的就是“拖拽变成了复制”。
+         *      修法：先 exp_ensure_volume() 把当前卷切回**条目真的所在的那个盘**（它还会
+         *      把只读位 g_ro 重算一遍）。
+         *   ② **多选只搬一个**：与目录分支同构，整组循环。
+         *   ③ **搬完不刷新**：窗口里那一行还在，看起来像“没搬走 / 又多了一份”。 */
+        (void)exp_ensure_volume();
+        const int multi_d = (sel_has(idx) && sel_count() > 1) ? 1 : 0;
+        int dmoved = 0, dfail = 0;
+        for (int i = 0; i < g_items && i < EXP_MAX_ITEMS; i++) {
+            if (multi_d) { if (!sel_has(i)) continue; }
+            else if (i != idx) continue;
+            char sp[VFS64_PATH_MAX];
+            exp_item_path64(i, sp, (int)sizeof(sp));
+            const int idir = (g_ents[i].type == VFS64_TYPE_DIR) ? 1 : 0;
+            // 落点错开一点点，避免多个桌面图标完全重叠在同一个像素
+            if (desktopops64_add_file64(sp, idir, mx + i * 18, my + i * 18, g_letter, "explorer-drag")) dmoved++;
+            else dfail++;
+        }
+        ok = (dmoved > 0) ? 1 : 0;
+        if (dmoved + dfail > 0) exp_refresh_dir();   // 目录内容变了：重列（与目录分支同一口径）
+        if (dmoved > 0 && dfail > 0) {
+            exp_msg(gui64_tr("Moved some items to the desktop (see the log for failures)",
+                             "部分项已移到桌面（失败项见串口日志）"));
+        } else if (dmoved == 0 && dfail > 0) {
+            exp_msg(gui64_tr("Cannot move to the desktop (read-only or volume error)",
+                             "无法移到桌面（只读卷或卷错误）"));
+        }
     }
     dbg64_line_begin64();
     dbg64_str("[UI] explorer drag drop path=");

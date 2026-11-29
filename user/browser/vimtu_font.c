@@ -14,12 +14,118 @@
 #include "utils/errors.h"
 #include "netsurf/plot_style.h"
 #include "vimtu_font.h"
+#include "vimtu_abi.h"
+#include <stdarg.h>
+#include <stdio.h>   /* vsnprintf（仅用于 cjk 日志） */    /* ★ v0.12.14：34 text_raster（借内核字形给汉字） */
 
 /* 字模数据（static const，只在本 TU 里用）。相对路径而不是改 -I：构建脚本的 INCS 不该为
  * 一个数据文件再加一条 include 路径（判据是硬要求，加路径属于改判据的邻域，能不加就不加）。 */
 #include "../wm/wm_ttf.h"
 
-/* 字模覆盖 ASCII 32..126；其余字符返回 false，由调用方画缺字块 */
+/* ==================== ★ v0.12.14：非 ASCII（中文等）字形来自内核 ====================
+ * 现场（用户实测）：浏览器只有构建期预烘的 ASCII 4-bit 字模，非 ASCII 一律画一条短横 ->
+ *   中文页面整页都是横线（看不到一个汉字）。
+ * 修法：逐个码点向内核要一张 8-bit 覆盖率位图（内核 34 号，与它自己画 UI
+ *   用的是**同一份字形缓存**），在 ring3 做一份小缓存（一屏页面里汉字重复率很高）。
+ * 为什么不每次都调：一页 2000 个汉字 = 2000 次系统调用，滚动时会卡。
+ * 尺寸：64 槽 × (24×24 = 576 B) ≈ 37 KB BSS；命中后只做像素混合。
+ * 注：缓存键只有码点（不带内核 em 尺寸）—— 浏览器不改全局字号；若以后有人让它改，
+ *   记得连带清缓存（否则中文会保留旧字号的位图）。 */
+#define VIMTU_CJK_SLOTS 64
+#define VIMTU_CJK_W     24
+#define VIMTU_CJK_H     24
+struct vimtu_cjk_slot {
+    uint32_t cp;
+    int      w;                                  /* 实际宽（像素，0 = 上次失败） */
+    unsigned char cov[VIMTU_CJK_W * VIMTU_CJK_H];
+};
+static struct vimtu_cjk_slot g_cjk[VIMTU_CJK_SLOTS];
+static int g_cjk_next;
+static struct V64TextReq g_req;
+static int g_cjk_logs;
+
+/* 最小日志：直接走 1 号系统调用写串口（与 vimtu_main.c 的 vimtu_log 同一个出口），
+ * 为什么不引用 vimtu_main.c 的：那个是 static，且这里不想为一行日志加一个头文件依赖。 */
+static void vimtu_font_log(const char *fmt, ...)
+{
+    char buf[128];
+    int n = 0;
+    va_list ap;
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        (void)v64_sys(1, 1, (long)(unsigned long)buf, (long)n, 0);
+    }
+}                /* 系统调用请求（静态：不走堆） */
+
+static struct vimtu_cjk_slot *cjk_slot_find(uint32_t cp)
+{
+    int i;
+    for (i = 0; i < VIMTU_CJK_SLOTS; i++) {
+        if (g_cjk[i].cp == cp && g_cjk[i].w != 0) {
+            return &g_cjk[i];
+        }
+    }
+    return NULL;
+}
+
+/* 码点 -> UTF-8（1..4 字节）；内核要的是字节串而不是码点 */
+static int cjk_utf8(uint32_t cp, char *out)
+{
+    if (cp < 0x80u) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800u) {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp < 0x10000u) {
+        out[0] = (char)(0xE0u | (cp >> 12));
+        out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (cp >> 18));
+    out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+/* 取（必要时光栅化）一个非 ASCII 字形。返回 NULL = 内核也没有这个字形（画缺字块）。 */
+static struct vimtu_cjk_slot *cjk_slot_get(uint32_t cp)
+{
+    struct vimtu_cjk_slot *s = cjk_slot_find(cp);
+    int n, w;
+    if (s != NULL) {
+        return s;
+    }
+    s = &g_cjk[g_cjk_next];
+    g_cjk_next = (g_cjk_next + 1) % VIMTU_CJK_SLOTS;
+    s->cp = cp;
+    s->w = 0;
+    n = cjk_utf8(cp, g_req.in);
+    g_req.in_len = (long)n;
+    g_req.flags = 0;
+    g_req.out_ptr = (unsigned long long)(unsigned long)s->cov;
+    g_req.stride = VIMTU_CJK_W;
+    g_req.out_w = VIMTU_CJK_W;
+    g_req.out_h = VIMTU_CJK_H;
+    w = (int)v64_sys(V64_NR_TEXT_RASTER, (long)(unsigned long)&g_req, 0, 0, 0);
+    /* ★ v0.12.14：前 8 次真实请求都打一行——“浏览器要了哪个码点、内核回了多宽”
+     *   是中文渲染的第一手证据；宽度 <0 就是调用本身被拒（不假装有字形）。 */
+    if (g_cjk_logs < 8) {
+        g_cjk_logs++;
+        vimtu_font_log("[BROWSER] cjk cp=0x%X len=%d w=%d\n", (unsigned)cp, n, w);
+    }
+    if (w <= 0) {
+        return NULL;                             /* 内核也没有：画缺字块，不假装有字形 */
+    }
+    s->w = w;
+    return s;
+}
+
+/* 字模覆盖 ASCII 32..126；其余字符走内核（上面的缓存） */
 bool vimtu_font_glyph(uint32_t ucs4, struct vimtu_glyph *out)
 {
     const struct WmTfGlyph *g;
@@ -28,7 +134,20 @@ bool vimtu_font_glyph(uint32_t ucs4, struct vimtu_glyph *out)
         return false;
     }
     if (ucs4 < (uint32_t)WM_TF_FIRST || ucs4 > (uint32_t)WM_TF_LAST) {
-        return false;
+        /* ★ v0.12.14：非 ASCII -> 向内核要字形（汉字终于画得出来）。
+         *   宽度/adv 由 vimtu_font_advance_cp 统一给，这里不另算一份。 */
+        struct vimtu_cjk_slot *cs = cjk_slot_get(ucs4);
+        if (cs == NULL) {
+            return false;
+        }
+        out->w = cs->w;
+        out->h = VIMTU_CJK_H;
+        out->bx = 0;
+        out->by = 0;
+        out->adv = VIMTU_FONT_ADV * 2;
+        out->alpha = cs->cov;
+        out->depth = 8;
+        return true;
     }
 
     g = &g_wm_tf[ucs4 - (uint32_t)WM_TF_FIRST];
@@ -40,6 +159,7 @@ bool vimtu_font_glyph(uint32_t ucs4, struct vimtu_glyph *out)
     out->adv = (g->adv != 0) ? (int)g->adv : VIMTU_FONT_ADV;
     /* w/h == 0（空格）时 off 是"下一个字形的起点"，解引用它也不算错，但没必要 */
     out->alpha = (g->w != 0 && g->h != 0) ? &g_wm_tf_alpha[(int)g->off] : NULL;
+    out->depth = 4;
 
     return true;
 }
@@ -78,6 +198,15 @@ int vimtu_font_advance(const struct plot_font_style *fstyle)
     return VIMTU_FONT_ADV * vimtu_font_scale(fstyle);
 }
 
+/* ★ v0.12.14：按码点的推进宽度（ASCII 9px / 汉字等宽 2 倍 = 18px，都乘整数倍率）。
+ *   layout 的 width/position/split 与 plot 的 text 都必须用它——否则“量出来 800px、画出来 700px”，
+ *   行尾就会错位/重叠（这个坑在 v0.12.6 已经踩过一次）。 */
+int vimtu_font_advance_cp(const struct plot_font_style *fstyle, uint32_t ucs4)
+{
+    const int scale = vimtu_font_scale(fstyle);
+    const int cell = (ucs4 < 0x80u) ? VIMTU_FONT_ADV : (VIMTU_FONT_ADV * 2);
+    return cell * scale;
+}
 int vimtu_font_line_height(const struct plot_font_style *fstyle)
 {
     return VIMTU_FONT_EM * vimtu_font_scale(fstyle);
