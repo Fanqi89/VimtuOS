@@ -189,9 +189,13 @@
 | `version64_test` | **PASS 8/8** | 版本串 0.12.14 与 `build64.sh` 同源 |
 | IDE 装载 < 2 s | **未达成** | 17,936 → 16,212 ms（−9.6%）；结构性方案见 §3.3 |
 
-## 6. 发版信息
-> 见本单提交后的 Release：tag `v0.12.14`、Release id、ISO/IMG 大小与 sha256、
-> 以及"v0.12.13 旧附件 id/size/digest/updated_at 逐条未动"的核对结果。
+## 6. 发版信息（本单封存时）
+
+- tag **`v0.12.14`** = `09aee91937d5c5fcb7f38247602af2a5e91b0594`（指向 `937b813c`）
+- Release **`462749567`**
+- ISO 98,179,072 B `sha256:5d1aeab728c24bda852af2a42a00a04b75b94b7c52a14b3d924c9cd452c85643`
+- IMG 47,405,056 B `sha256:294bd17da4fc31896a359b770786f8abe69f66ed18554eeeec6424f9138efffc`
+- **v0.12.13 旧附件 id/size/digest/updated_at 逐条未动（发布脚本 PASS）** · 远端 main == HEAD
 
 ## 7. 下一轮开工顺序
 1. **真机 `[FB64]` 两行**（`HANDOVER_v01213` §7.3 遗留）——拿到就能把"亮屏无画面"从 UNVERIFIED 变定论。
