@@ -202,6 +202,32 @@ static uint32_t map_key(uint32_t code)
     }
 }
 
+/* ---- 竖直滚动条：鼠标位置 -> 滚动位置 -------------------------------
+ * 几何的唯一真源在 vimtu_table.c（sb_thumb_h64 / sb_draw64 /
+ * vimtu_sb_scroll_from_mouse64），这里只调它的反向换算，
+ * 保证"看到 thumb 在哪，拖到哪就滚到哪"。 */
+static void sb_drag_to(int mouse_y)
+{
+    int ew = 0;
+    int eh = VIMTU_PAGE_H;
+    struct rect r;
+
+    if (g_app.bw == NULL) {
+        return;
+    }
+    if (browser_window_get_extents(g_app.bw, true, &ew, &eh) != NSERROR_OK) {
+        return;
+    }
+    r.x0 = 0;
+    r.y0 = vimtu_sb_scroll_from_mouse64(eh, mouse_y);
+    r.x1 = 0;
+    r.y1 = r.y0;
+    if (guit != NULL && guit->window != NULL && guit->window->set_scroll != NULL) {
+        (void)guit->window->set_scroll(g_app.win, &r);
+    }
+    g_app.need_paint = true;
+}
+
 static void handle_seat_event(const struct Wl64SeatEvent *se)
 {
     int x;
@@ -218,6 +244,13 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
         if (y < VIMTU_CONTENT_Y) {
             return;                   /* 标题栏归合成器，事件本来也不该投进来 */
         }
+        if (y >= VIMTU_PAGE_Y && x >= VIMTU_PAGE_W - VIMTU_SB_W) {
+            /* 滚动条按下：立刻跳到该位置（像 Windows/macOS 的"跳到此处"） */
+            g_app.sb_drag = true;
+            sb_drag_to(y);
+            vimtu_log("[BROWSER] scrollbar press x=%d y=%d\n", x, y);
+            break;
+        }
         if (y >= VIMTU_PAGE_Y) {
             if (g_app.bw != NULL) {
                 handle_page_pointer(x, y, BROWSER_MOUSE_PRESS_1, true);
@@ -229,6 +262,11 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
         break;
 
     case EV_MOUSE_UP:
+        if (g_app.sb_drag) {
+            g_app.sb_drag = false;
+            vimtu_log("[BROWSER] scrollbar release\n");
+            break;
+        }
         if (y >= VIMTU_PAGE_Y && g_app.bw != NULL) {
             handle_page_pointer(x, y, BROWSER_MOUSE_CLICK_1, true);
             g_app.need_paint = true;
@@ -236,6 +274,10 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
         break;
 
     case EV_MOUSE_MOVE:
+        if (g_app.sb_drag) {
+            sb_drag_to(y);
+            break;
+        }
         if (y >= VIMTU_PAGE_Y) {
             if (g_app.bw != NULL) {
                 handle_page_pointer(x, y, BROWSER_MOUSE_HOVER, false);
@@ -275,6 +317,9 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
         if (scrolly > maxy) {
             scrolly = maxy;
         }
+        /* ★ v0.12.15：滚轮必须有证据（"顺滑"这件事只能靠这条 + 帧数判） */
+        vimtu_log("[BROWSER] wheel dy=%d scrolly=%d/%d\n",
+                  (int)se->ev.dy, scrolly, maxy);
         {
             struct rect r;
             r.x0 = scrollx;
@@ -357,6 +402,10 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
                     g_app.url[n + 1] = '\0';
                     vimtu_log("[BROWSER] address key '%c' len=%u url=%s\n",
                               (char)code, (unsigned)(n + 1), g_app.url);
+                } else {
+                    /* ★ v0.12.15：缓冲区满了必须留证据。原来静默丢弃，现场表现是
+                     *   "地址栏敲不进字"，而串口上一条日志都没有 —— 无法判案。 */
+                    vimtu_log("[BROWSER] address key drop full len=%u\n", (unsigned)n);
                 }
                 g_app.need_paint = true;
                 break;
@@ -400,7 +449,7 @@ static unsigned count_boxes(const struct box *b)
 
 /* ===================================================================== 主流程 */
 
-static const char *DEFAULT_URL = "https://example.com/";
+static const char *DEFAULT_URL = "https://www.bing.com/";
 
 /* ---------------------------------------------------------------- 诊断用的小工具 */
 
@@ -700,13 +749,16 @@ static int vimtu_main(int argc, char **argv, char **envp)
      *   DNS），于是每次打开都落在 NetSurf 自带的**英文错误页**上 —— 用户看不到任何本系统能力，
      *   也无法看到中文。内建页现在本身就是“浏览器 + 中文字形”的现场判据。
      *   真要访问外网仍然可以：地址栏输入 URL（或带 argv[1] 启动）。 */
-    static char g_home_url[4096];
     if (argc > 1 && argv[1] != NULL && argv[1][0] != '\0') {
         start_url = argv[1];
     } else {
-        build_builtin_url(g_home_url, sizeof(g_home_url));
-        start_url = g_home_url;
-        vimtu_log("[BROWSER] home=builtin len=%u\n", (unsigned)strlen(g_home_url));
+        /* ★ v0.12.15：首页 = **真实中文站点**（用户点名 bing.com）。
+         *   为什么现在敢这么改：v0.12.14 已经把"没有字形"和"编码错"两层都修掉了，
+         *   真实页面的中文能画出来（判据是 [TEXT64] raster … cp=0x4E2D ink>0）。
+         *   离线兜底没有丢：watchdog（WATCHDOG_MS 内既没内容又不在加载）仍会切到内建
+         *   data: 页，串口那一行 [BROWSER] watchdog: … 就是它真的兜过的证据。 */
+        start_url = DEFAULT_URL;
+        vimtu_log("[BROWSER] home=default url=%s\n", start_url);
     }
 
     /* ---- ① GUI 表：netsurf_init 之前必须先注册，否则核心一进 netsurf_init 就会
@@ -730,6 +782,12 @@ static int vimtu_main(int argc, char **argv, char **envp)
         return 1;
     }
     nsoption_set_bool(core_select_menu, true);      /* 没有原生下拉菜单，用核心内建的 */
+    /* ★ v0.12.15：取页并发压到 4 / 单主机 2。
+     *   现场：真实页面的图片（ts1.tc.mm.bing.net）拿得到 200，但正文永远收不完
+     *   —— 本系统是自研 socket 栈 + 轮询式网卡（没有收包中断），十几路 TLS 同时挂着时
+     *   每路每轮只前进一步，谁都走不到头。串行化后"能不能显示图"变成可判的事。 */
+    nsoption_set_int(max_fetchers, 4);
+    nsoption_set_int(max_fetchers_per_host, 2);
 
     /* ---- ③ 位图格式：先声明，再让任何图像解码器开工 ---- */
     bitmap_fmt.layout = BITMAP_LAYOUT_B8G8R8A8;
@@ -741,6 +799,16 @@ static int vimtu_main(int argc, char **argv, char **envp)
     if (err != NSERROR_OK) {
         vimtu_log("[BROWSER] fatal netsurf_init err=%d\n", (int)err);
         return 1;
+    }
+    /* ★ v0.12.15：注册 stb_image 编的 PNG/JPEG/GIF 处理器。
+     *   时机：必须在 netsurf_init() 之后（content_factory 那时才存在），
+     *        又必须在第一次导航之前（取图时才查这张表）。
+     *   判据：[BROWSER] image handlers … rc=0 与每张图的 [IMG64]/NSLOG 行。 */
+    {
+        extern nserror nsstb_init(void);
+        nserror irc = nsstb_init();
+
+        vimtu_log("[BROWSER] image handlers png/jpeg/gif rc=%d\n", (int)irc);
     }
     vimtu_log("[BROWSER] init ok\n");
 

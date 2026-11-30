@@ -469,8 +469,21 @@ static nserror vimtu_window_set_url(struct gui_window *gw, struct nsurl *url)
     if (s == NULL) {
         return NSERROR_OK;
     }
+    /* ★ v0.12.15：**地址栏正在编辑时，页面 URL 不许改写它**。
+     *   现场（v0.12.14 实机）：首页 data: 页解析完成时 NetSurf 回调 set_url，把 511 字节
+     *   的 data: URL 塞满地址栏缓冲；之后每个按键都因 n+1 >= sizeof(url) 被丢弃，
+     *   用户看到的是"地址栏只吃进 2 个字符，回车却回到内建页"。 */
+    if (g_app.url_editing) {
+        refresh_chrome_state();
+        g_app.need_paint = true;
+        return NSERROR_OK;
+    }
     strncpy(g_app.url, s, sizeof(g_app.url) - 1);
     g_app.url[sizeof(g_app.url) - 1] = '\0';
+    if (strlen(s) >= sizeof(g_app.url) - 1) {
+        /* 超长 URL（data: 页）只留前面一段：地址栏是"人看的东西"，不是真源 */
+        vimtu_log("[BROWSER] address url truncated len=%u\n", (unsigned)strlen(s));
+    }
 
     refresh_chrome_state();
     g_app.need_paint = true;
@@ -738,6 +751,78 @@ nserror vimtu_table_register(void)
     return netsurf_register(&table);
 }
 
+/* ============================================================ 竖直滚动条 */
+/* 几何的唯一真源。绘制（sb_draw64）与鼠标（vimtu_sb_scroll_from_mouse64）
+ * 都从这里取 thumb 高度，避免"画的地方"和"拖的地方"两把尺子。 */
+static int sb_thumb_h64(int extent_h)
+{
+    int th;
+
+    if (extent_h <= VIMTU_PAGE_H) {
+        return VIMTU_PAGE_H;
+    }
+    th = (int)(((int64_t)VIMTU_PAGE_H * (int64_t)VIMTU_PAGE_H) / (int64_t)extent_h);
+    if (th < 24) {
+        th = 24;                          /* 再长的页面也留得住一个能抓的 thumb */
+    }
+    if (th > VIMTU_PAGE_H) {
+        th = VIMTU_PAGE_H;
+    }
+    return th;
+}
+
+int vimtu_sb_scroll_from_mouse64(int extent_h, int mouse_y)
+{
+    int th = sb_thumb_h64(extent_h);
+    int track = VIMTU_PAGE_H - th;
+    int maxy = extent_h - VIMTU_PAGE_H;
+    int pos = mouse_y - VIMTU_PAGE_Y - th / 2;
+
+    if (pos < 0) {
+        pos = 0;
+    }
+    if (pos > track) {
+        pos = track;
+    }
+    if (track <= 0 || maxy <= 0) {
+        return 0;
+    }
+    return (int)(((int64_t)pos * (int64_t)maxy) / (int64_t)track);
+}
+
+/* extent_h <= 页面高度时不画（不假装有滚动条）；thumb 位置按滚动比例落 */
+static void sb_draw64(struct vimtu_canvas *c, int extent_h, int scroll_y)
+{
+    int x0 = VIMTU_PAGE_W - VIMTU_SB_W;
+    int y0 = VIMTU_PAGE_Y;
+    int th;
+    int track;
+    int maxy;
+    int ty;
+
+    if (c == NULL || extent_h <= VIMTU_PAGE_H) {
+        return;
+    }
+    th = sb_thumb_h64(extent_h);
+    track = VIMTU_PAGE_H - th;
+    maxy = extent_h - VIMTU_PAGE_H;
+    ty = y0;
+    if (track > 0 && maxy > 0) {
+        if (scroll_y < 0) {
+            scroll_y = 0;
+        }
+        if (scroll_y > maxy) {
+            scroll_y = maxy;
+        }
+        ty = y0 + (int)(((int64_t)track * (int64_t)scroll_y) / (int64_t)maxy);
+    }
+
+    vimtu_canvas_clip(c, x0, y0, VIMTU_PAGE_W, y0 + VIMTU_PAGE_H);
+    vimtu_canvas_fill(c, x0, y0, VIMTU_SB_W, VIMTU_PAGE_H, 0xF2F2F2u);   /* 轨道 */
+    vimtu_canvas_fill(c, x0 + 2, ty, VIMTU_SB_W - 4, th, 0x9A9A9Au);     /* thumb */
+    vimtu_canvas_clip(c, 0, y0, VIMTU_PAGE_W, y0 + VIMTU_PAGE_H);
+}
+
 /* =============================================================== 绘制一帧 */
 
 void vimtu_window_paint(void)
@@ -758,6 +843,17 @@ void vimtu_window_paint(void)
     /* ---- ① 页面区：先刷白底，再把文档画进去 ---- */
     vimtu_canvas_clip(c, 0, VIMTU_PAGE_Y, VIMTU_PAGE_W, VIMTU_PAGE_Y + VIMTU_PAGE_H);
     vimtu_canvas_fill(c, 0, VIMTU_PAGE_Y, VIMTU_PAGE_W, VIMTU_PAGE_H, 0xFFFFFFu);
+    {
+        /* ★ v0.12.15 诊断：刷白之后墨量必须为 0。
+         *   若这里非 0，说明"页面区没被整块刷白"，那 [BROWSER] paint ink= 就不能当内容判据。 */
+        static unsigned dbg_fill;
+        if (dbg_fill < 3u) {
+            unsigned ink0 = vimtu_canvas_count_ink(c, 0, VIMTU_PAGE_Y,
+                                                   VIMTU_PAGE_W, VIMTU_PAGE_H, 0xFFFFFFu);
+            dbg_fill++;
+            vimtu_log("[BROWSER] pagefill ink=%u\n", ink0);
+        }
+    }
 
     clip.x0 = 0;
     clip.y0 = VIMTU_PAGE_Y;
@@ -782,6 +878,23 @@ void vimtu_window_paint(void)
         int cy = VIMTU_PAGE_Y + gw->caret_y - gw->scrolly;
         vimtu_canvas_clip(c, 0, VIMTU_PAGE_Y, VIMTU_PAGE_W, VIMTU_PAGE_Y + VIMTU_PAGE_H);
         vimtu_canvas_fill(c, cx, cy, 1, gw->caret_h, 0x000000u);
+    }
+
+    /* ---- ②c 竖直滚动条（内容比页面高才出现）---- */
+    if (g_app.bw != NULL) {
+        int ew = 0;
+        int eh = VIMTU_PAGE_H;
+        if (browser_window_get_extents(g_app.bw, true, &ew, &eh) == NSERROR_OK) {
+            sb_draw64(c, eh, gw->scrolly);
+            {
+                static unsigned dbg_ext;
+                if (dbg_ext < 3u) {
+                    dbg_ext++;
+                    vimtu_log("[BROWSER] extents w=%d h=%d scroll=%d,%d\n",
+                              ew, eh, gw->scrollx, gw->scrolly);
+                }
+            }
+        }
     }
 
     /* ---- ③ Chrome 最后画（永远压在页面之上，不会被页面内容盖住）---- */

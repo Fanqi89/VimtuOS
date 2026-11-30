@@ -110,6 +110,7 @@ struct fetch_vimtu_context {
     bool hdr_sent;           /* 头已解析并发给上层 */
     bool finish_sent;
     size_t chunk_left;       /* chunked 解码的剩余字节 */
+    unsigned body_logs;      /* v0.12.15 诊断：正文进度打点计数 */
     bool chunk_end_pending;
 
     /* TLS */
@@ -617,6 +618,8 @@ static void step(struct fetch_vimtu_context *c)
 
     if (now_ms() > c->deadline_ms) {
         fetch_msg msg;
+        vimtu_say("[VIMTU] TIMEOUT host=%s body=%zu state=%d\n",
+                  c->host ? c->host : "?", c->body_got, (int)c->state);
         msg.type = FETCH_TIMEDOUT;
         send_cb(&msg, c);
         c->state = VIMTU_FAILED;
@@ -806,6 +809,12 @@ static void step(struct fetch_vimtu_context *c)
 
         /* 正文路径 */
         if (got > 0) {
+            /* 头 3 块与每 16 块打一条：能看出"在哪一档停下" */
+            if (c->body_logs < 3u || (c->body_logs % 16u) == 0u) {
+                vimtu_say("[VIMTU] body host=%s got=%zu last=%d\n",
+                          c->host ? c->host : "?", c->body_got + (size_t)got, got);
+            }
+            c->body_logs++;
             fetch_msg msg;
             msg.type = FETCH_DATA;
             /* ★ 不做 chunked 解码：NetSurf 的 llcache 只关心字节流，
@@ -944,6 +953,10 @@ static bool fetch_vimtu_start(void *ctx)
 {
     struct fetch_vimtu_context *c = ctx;
 
+    /* ★ v0.12.15：每一条 fetch 的"起手式"必须留痕。
+     *   现场：图片（ts1.tc.mm.bing.net）拿得到 200，但串口上再没有任何后续，
+     *   分不清"没取到""收不完""解码被拒"——所以 start / body / timeout 三段都要打。 */
+    vimtu_say("[VIMTU] start url=%s\n", nsurl_access(c->url) ? nsurl_access(c->url) : "(null)");
     if (!parse_url(c)) {
         send_error(c, "不支持的 URL（本 fetcher 只做 http/https）");
         return true;

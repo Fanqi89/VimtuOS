@@ -113,7 +113,10 @@ core_cfg() {
     handlers)   RECURSE=1; SRC_DIRS="content/handlers/css content/handlers/html content/handlers/image content/handlers/text"
                 # javascript/ 要 duktape，不编（fetch_javascript_register 有 stub）
                 # 图像解码器按可用库裁剪（handover §4-④：SVG/BMP/GIF/ICO 要；PNG/JPEG/WEBP/RSVG/Video 不要）
-                EXCLUDE="content/handlers/image/jpeg.c content/handlers/image/jpegxl.c content/handlers/image/png.c content/handlers/image/rsvg.c content/handlers/image/rsvg246.c content/handlers/image/video.c content/handlers/image/webp.c" ;;
+                EXCLUDE="content/handlers/image/jpeg.c content/handlers/image/jpegxl.c content/handlers/image/png.c content/handlers/image/rsvg.c content/handlers/image/rsvg246.c content/handlers/image/video.c content/handlers/image/webp.c"
+                # ★ v0.12.15：PNG/JPEG/GIF 用**我们自己的** stb_image handler 顶上（不引 libpng/libjpeg）。
+                #   不接这个东西，真实页面（bing）会掉进"无图 + 半透明遮罩"模式，整页只剩深底。
+                EXTRA="$ROOT/user/browser/stbimg.c" ;;
     desktop)    RECURSE=0; SRC_DIRS="desktop"
                 # PDF 输出要 libharu（NETSURF_USE_HARU_PDF=0）；haru 字体同理
                 EXCLUDE="desktop/save_pdf.c desktop/font_haru.c" ;;

@@ -43,6 +43,7 @@ struct vimtu_app {
     bool url_editing;                    /* 地址栏编辑态（v0.12.6：已接真键盘输入） */
     bool url_fresh;                      /* 刚点进地址栏：第一个字符把旧 URL 清掉（像 Edge 的"全选"） */
     bool quit;
+    bool sb_drag;                        /* 正在拖竖直滚动条（v0.12.15） */
 };
 
 extern struct vimtu_app g_app;
@@ -64,4 +65,7 @@ void vimtu_window_reload(void);
 void vimtu_shell_draw(struct vimtu_app *app);          /* 画 44px 的 Edge 风格工具条 */
 bool vimtu_shell_click(struct vimtu_app *app, int x, int y);  /* true = 被 Chrome 吃掉 */
 void vimtu_shell_motion(struct vimtu_app *app, int x, int y);
+
+/* ---- vimtu_table.c（滚动条几何的唯一真源）---- */
+int vimtu_sb_scroll_from_mouse64(int extent_h, int mouse_y);
 #endif /* VIMTU_APP_H */

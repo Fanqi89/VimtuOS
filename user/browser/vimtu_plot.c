@@ -29,6 +29,14 @@
 
 #include "vimtu_bitmap.h"
 #include "vimtu_canvas.h"
+#include "vimtu_app.h"      /* vimtu_log：本批的 plot 诊断打点 */
+
+/* ★ v0.12.15 诊断（判据用，量很小）：真实页面（bing）出 2048 个 box 却看不见字，
+ *   只看截图分不清"根本没调 plot.text"与"调了但画到裁剪区外/颜色等于背景"。
+ *   这三条各打头 8 笔，就能一眼分开。 */
+static unsigned g_plot_text_n;
+static unsigned g_plot_bitmap_n;
+static unsigned g_plot_rect_n;
 
 /* ctx->priv 放画布指针（我们自己创建 redraw_context 时总是这么填）；
  * 核心内部另起的 redraw_context（缩略图渲染）priv 是空的，退回到活动画布。 */
@@ -176,6 +184,12 @@ static nserror vimtu_plot_rectangle(const struct redraw_context *ctx, const plot
         return NSERROR_OK;
     }
 
+    g_plot_rect_n++;
+    if (g_plot_rect_n <= 8u) {
+        vimtu_log("[PLOT] rect n=%u %d,%d..%d,%d fill=%d c=%06X\n", g_plot_rect_n,
+                  r->x0, r->y0, r->x1, r->y1, (int)pstyle->fill_type,
+                  (unsigned)(pstyle->fill_colour & 0xFFFFFFu));
+    }
     if (pstyle->fill_type != PLOT_OP_TYPE_NONE) {
         vimtu_canvas_fill(c, r->x0, r->y0, w, h, pstyle->fill_colour);
     }
@@ -286,6 +300,12 @@ static nserror vimtu_plot_bitmap(const struct redraw_context *ctx, struct bitmap
     int stride_px;
 
     (void)bg;
+    g_plot_bitmap_n++;
+    if (g_plot_bitmap_n <= 8u) {
+        vimtu_log("[PLOT] bitmap n=%u x=%d y=%d w=%d h=%d flags=%u null=%d\n",
+                  g_plot_bitmap_n, x, y, width, height, (unsigned)flags,
+                  bitmap == NULL ? 1 : 0);
+    }
     if (c == NULL || bitmap == NULL || width <= 0 || height <= 0) {
         return NSERROR_OK;
     }
@@ -346,6 +366,13 @@ static nserror vimtu_plot_text(const struct redraw_context *ctx, const plot_font
 
     if (c == NULL || text == NULL || length == 0) {
         return NSERROR_OK;
+    }
+    g_plot_text_n++;
+    if (g_plot_text_n <= 8u) {
+        vimtu_log("[PLOT] text n=%u x=%d y=%d len=%u fg=%06X size=%d\n",
+                  g_plot_text_n, x, y, (unsigned)length,
+                  (unsigned)(fstyle != NULL ? (fstyle->foreground & 0xFFFFFFu) : 0u),
+                  (int)(fstyle != NULL ? fstyle->size : 0));
     }
     /* y 是基线（NetSurf 的契约），坐标已经是画布坐标 */
     vimtu_canvas_text(c, fstyle, x, y, text, length);

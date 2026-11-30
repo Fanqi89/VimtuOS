@@ -32,6 +32,7 @@ struct plot_font_style;
 #define VIMTU_PAGE_Y     (VIMTU_CONTENT_Y + VIMTU_CHROME_H)
 #define VIMTU_PAGE_W     VIMTU_CANVAS_W
 #define VIMTU_PAGE_H     (VIMTU_CANVAS_H - VIMTU_PAGE_Y)
+#define VIMTU_SB_W       10              /* 页面区右侧竖直滚动条的宽度 */
 
 struct vimtu_canvas {
     int surf;                             /* wl_surface id（<0 = 没有） */
