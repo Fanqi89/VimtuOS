@@ -9,6 +9,7 @@
 > 目的：让一个**零上下文**的会话，只读一份文件就能接着干，且不重做已完成的事、不踩已踩过的坑。
 
 ## 1. 交接单列表（最新在最上）
+- **2026-11-30 · v0.12.17 封存单** —— [docs/handover/HANDOVER_v01217_browser_ok.md](docs/handover/HANDOVER_v01217_browser_ok.md)：含 TCP 窗口缩放/延迟 ACK 实测、带图网页 8/8 验收证据、**下一阶段任务（原生 vpm 包管理器 + 统一应用商店，随后 clone/futex）** 与踩坑清单。
 - **2026-11-30 · v0.12.17 图片渲染全绿** —— [docs/handover/HANDOVER_v01217_web_ok.md](docs/handover/HANDOVER_v01217_web_ok.md)：图片不显示从来不是渲染链的错，是 HTML 正文被 TCP 窗口贴边卡断；窗口修好后 `[PLOT] bitmap` 0→8、三张 PNG 各 5000+ 像素命中、**首次 8/8 全绿**（零键盘）；bing 正文 200,539 B 完整收齐。
 - **2026-11-30 · v0.12.16 真实互联网收包硬化** —— [docs/handover/HANDOVER_v01216_net_rx.md](docs/handover/HANDOVER_v01216_net_rx.md)：用户前提「TCP 突发只入队第一段」经实测否掉；真修到的是 e1000 坏帧打断整轮 poll、「匹配不到 socket 的段」静默丢弃、看门狗挂错层、fetcher 的 `host:port` 被整串喂给 getaddrinfo（挡住一切非默认端口 URL）；打包器补 `t_ind`（12 MiB 打进卷，15/15 判据）。**浏览器「看图」仍未正式验收**。
 
