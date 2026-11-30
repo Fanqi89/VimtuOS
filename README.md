@@ -9,7 +9,7 @@
 
 | 项目 | 当前值（可复核） |
 |---|---|
-| 系统内核映像 | **3,649,744 B**（`build64/kernel64_os.bin`），硬闸门 **15 MiB = 15,728,640 B**（`kernel/memlayout64.h:69`） |
+| 系统内核映像 | **3,653,840 B**（`build64/kernel64_os.bin`），硬闸门 **15 MiB = 15,728,640 B**（`kernel/memlayout64.h:69`） |
 | 能力清单 | **110 项，完成 110 / 部分 0 / 未做 0**（`py -3 tests/status_report.py`） |
 | 验收脚本 | `tests/` 下 **163** 个 Python 脚本，其中 **154** 个是 `*_test.py` 验收脚本、**106** 个走统一的 `RESULT: PASS/FAIL` 门禁 |
 | 引导 | BIOS 两阶段（512 B MBR Stage-1 → 32 KB Stage-2 窗口）+ UEFI 两段式（PE32+ 桩 → 平铺长模式引导器），**两条都实测** |
@@ -97,7 +97,7 @@ VimtuOS 的目标不是"教学玩具"，而是一个**能当日常系统用**的
 | `ML64_KERNEL_SECTORS` | `30,720` 扇区 = **15,728,640 B（15 MiB）** | `kernel/memlayout64.h:69`（唯一真源） |
 | `ML64_KERNEL_LBA` | `65`（= 1 + Stage-2 的 64 扇区） | `memlayout64.h:65` |
 | `ML64_RAW_SECTORS` | `1,799`（原始区：演示 blob + 中文面字体 + 图标包） | `memlayout64.h:81` |
-| 当前实际占用 | **3,649,744 B**（占容量 23.2%） | `build64/kernel64_os.bin` |
+| 当前实际占用 | **3,653,840 B**（占容量 23.2%） | `build64/kernel64_os.bin` |
 
 - 这个数字派生到三条独立闸门：`build64.sh` 的构建期断言、`tools/kernel_size_report.py` 的上限、
   `tests/a42a64_test.py` 的判据 —— **只有一份定义**，改一处三方一起动。
@@ -451,7 +451,7 @@ bash build64.sh          # 10~15 分钟；0 error 才算过
 | `vimtu64-64.iso` | 三合一安装盘（BIOS 光盘 + UEFI 光盘 + hybrid U 盘）≈ 93.5 MB |
 | `vimtu64-64.img` | 安装介质裸盘镜像 ≈ 42.7 MB |
 | `vimtu64-64-disk.img` | **日常数据盘**（只在不存在时从 sysdisk 初始化一次，重建**不覆盖**） |
-| `build64/kernel64_os.bin` | 系统内核（当前 3,649,744 B） |
+| `build64/kernel64_os.bin` | 系统内核（当前 3,653,840 B） |
 | `build64/kernel64.bin` | 安装程序内核（带 `-DVIMTU_INSTALLER_MEDIA`） |
 
 > 三块盘别混：`vimtu64-64.img` 是**安装介质**（单盘启动会进安装向导）、`build64/sysdisk.img` 是**构建产物**
