@@ -24,6 +24,7 @@
  */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>          // ★ v0.12.17：O_RDONLY（读 /etc/browser.home）
 #include <netdb.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -114,6 +115,50 @@ void vimtu_log(const char *fmt, ...)
 extern int __libc_start_main(int (*main_fn)(int, char **, char **), int argc, char **argv,
                              void (*init_dummy)(void), void (*fini_dummy)(void),
                              void (*ldso_dummy)(void));
+
+/* ★ v0.12.17：读 /etc/browser.home（一行 URL）。返回 true = 读到了非空内容。
+ *   容错：去掉行尾 
+ 与首尾空格；超长截断；文件不存在就返回 false（回到内建默认）。 */
+static bool vimtu_read_home_file(char *buf, int cap)
+{
+    int fd;
+    int n;
+    int i;
+
+    if (buf == NULL || cap < 8) {
+        return false;
+    }
+    fd = open("/etc/browser.home", O_RDONLY, 0);
+    if (fd < 0) {
+        return false;
+    }
+    n = (int)read(fd, buf, (size_t)(cap - 1));
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    buf[n] = '\0';
+    for (i = 0; i < n; i++) {
+        if (buf[i] == '\r' || buf[i] == '\n') {
+            buf[i] = '\0';
+            break;
+        }
+    }
+    i = 0;
+    while (buf[i] == ' ' || buf[i] == '\t') {
+        i++;
+    }
+    if (i > 0) {
+        int k = 0;
+        while (buf[i + k] != '\0') {
+            buf[k] = buf[i + k];
+            k++;
+        }
+        buf[k] = '\0';
+    }
+    return buf[0] != '\0';
+}
+
 
 static int vimtu_main(int argc, char **argv, char **envp);
 
@@ -749,8 +794,17 @@ static int vimtu_main(int argc, char **argv, char **envp)
      *   DNS），于是每次打开都落在 NetSurf 自带的**英文错误页**上 —— 用户看不到任何本系统能力，
      *   也无法看到中文。内建页现在本身就是“浏览器 + 中文字形”的现场判据。
      *   真要访问外网仍然可以：地址栏输入 URL（或带 argv[1] 启动）。 */
+    /* ★ v0.12.17：**零键盘的首页入口**。
+     *   为什么：验收发现 QEMU sendkey 在 1 fps 的 GUI 下不可靠（实测同一条 21 字符的 URL
+     *   出现过 0/21、7/21、14/21、21/21 四种结果）——拿键盘当验收入口，时间全烧在夹具上。
+     *   所以：无参数时先读 /etc/browser.home（一行 URL），读不到再用内建默认。
+     *   夹具只需把这个文件写进系统卷（tools/inject_home.py），一个键都不需要。 */
+    static char home_buf[512];
     if (argc > 1 && argv[1] != NULL && argv[1][0] != '\0') {
         start_url = argv[1];
+    } else if (vimtu_read_home_file(home_buf, (int)sizeof(home_buf))) {
+        start_url = home_buf;
+        vimtu_log("[BROWSER] home=file url=%s\n", start_url);
     } else {
         /* ★ v0.12.15：首页 = **真实中文站点**（用户点名 bing.com）。
          *   为什么现在敢这么改：v0.12.14 已经把"没有字形"和"编码错"两层都修掉了，

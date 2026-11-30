@@ -216,6 +216,16 @@ class Volume:
                     #   24,576 扇区的卷被拷出短切片压成 21,330 扇区）。
                     if b < self.total:
                         self.used.add(b)
+        # ★ v0.12.17（真 Bug）：load() 原来只重建 used，**没恢复 next_ino** ——
+        #   任何"先 load 再 write_file" 的工具都会从 inode 1 重新分配，把已有文件/目录直接顶掉（实测：
+        #   注入 /etc/browser.home 时把 /etc 目录的 inode 覆盖了，读回时"找不到 /etc"）。
+        nxt = 1
+        for i in range(self.inodes):
+            o = self.inode_start * SECTOR + i * VFS_INODE_BYTES
+            if self.buf[o] != 0 and i + 1 > nxt:
+                nxt = i + 1
+        self.next_ino = nxt
+        self._free_hint = self.data_start
 
     def _used_data_blocks(self):
         return sorted(b for b in self.used if self.data_start <= b < self.total)
