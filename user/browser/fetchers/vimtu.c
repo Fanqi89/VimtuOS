@@ -88,7 +88,8 @@ struct fetch_vimtu_context {
     /* 目标 */
     bool https;
     int port;
-    char *host;          /* 头里 Host: 用（含端口则带端口） */
+    char *host;          /* ★ v0.12.16：**裸主机名**（getaddrinfo / SNI / 日志都用它） */
+    char *hosthdr;       /* ★ v0.12.16：`Host:` 头用（非默认端口带 :port）—— 不能和 host 混用 */
     char *reqpath;       /* 请求行里的路径（含 query） */
 
     int fd;
@@ -332,14 +333,22 @@ static bool parse_url(struct fetch_vimtu_context *c)
     c->reqpath = strdup(path);
     if (c->reqpath == NULL) return false;
 
-    /* Host 头：默认端口不带，非默认端口要带 */
-    c->host = malloc(host_len + 16);
+    /* ★ v0.12.16（真 Bug，实测挡住 http://10.0.2.2:8765/）：
+     *   旧代码把 ":port" 拼进 c->host，而 c->host 同时喂给 getaddrinfo() 与
+     *   mbedtls_ssl_set_hostname()（SNI）—— 于是
+     *     ① getaddrinfo("10.0.2.2:8765") 必失败 -> [VIMTU] err DNS 解析失败；
+     *     ② HTTPS 打在非 443 端口时 SNI 也带端口，对端不认。
+     *   现在：c->host = 裸主机名；端口只出现在 Host: 头（c->hosthdr）。 */
+    c->host = malloc(host_len + 1);
     if (c->host == NULL) return false;
     memcpy(c->host, host_start, host_len);
     c->host[host_len] = '\0';
+    c->hosthdr = malloc(host_len + 16);
+    if (c->hosthdr == NULL) return false;
+    memcpy(c->hosthdr, host_start, host_len);
+    c->hosthdr[host_len] = '\0';
     if (!((c->https && c->port == 443) || (!c->https && c->port == 80))) {
-        size_t l = strlen(c->host);
-        snprintf(c->host + l, 16, ":%d", c->port);
+        snprintf(c->hosthdr + host_len, 16, ":%d", c->port);
     }
     return true;
 }
@@ -392,7 +401,7 @@ static bool do_connect(struct fetch_vimtu_context *c)
 
 static bool build_request(struct fetch_vimtu_context *c)
 {
-    size_t cap = strlen(c->host) + strlen(c->reqpath) + 512;
+    size_t cap = (c->hosthdr ? strlen(c->hosthdr) : strlen(c->host)) + strlen(c->reqpath) + 512;
     c->req = malloc(cap);
     if (c->req == NULL) return false;
 
@@ -407,7 +416,7 @@ static bool build_request(struct fetch_vimtu_context *c)
         "Accept-Encoding: identity\r\n"
         "Connection: close\r\n"
         "\r\n",
-        c->reqpath, c->host);
+        c->reqpath, c->hosthdr ? c->hosthdr : c->host);
     c->req_off = 0;
     return true;
 }
@@ -886,6 +895,7 @@ static void vimtu_ctx_free(struct fetch_vimtu_context *c)
         c->tls_inited = false;
     }
     free(c->host);
+    free(c->hosthdr);
     free(c->reqpath);
     free(c->req);
     free(c->hdr);

@@ -64,4 +64,11 @@ uint64_t sock64_rx_dup64(void);      // 收到「已收过」的重复段（只�
 uint64_t sock64_rx_ooo64(void);      // 收到乱序段（洞前面缺数据 -> 丢弃 + dup ACK）
 uint64_t sock64_rx_badsum64(void);   // TCP 校验和不对（丢弃）
 uint64_t sock64_rx_winzero64(void);  // 收到数据时缓冲已满（丢弃 + 窗口 0，等对端重传）
+// ★ v0.12.16：**收包丢段检测**。这五项原来是纯黑盒 —— "真实网页图片只收到 4096 字节就死等"
+//   查不下去，就是因为段到底走到哪一步完全没有判据。
+uint64_t sock64_rx_segs64(void);     // 收到的 TCP 段总数（含重复/乱序/坏段）
+uint64_t sock64_rx_accept64(void);   // 按序号成功入队的数据段数
+uint64_t sock64_rx_nosock64(void);   // 段匹配不到任何 socket（端口/对端地址对不上）
+uint64_t sock64_rx_short64(void);    // 段短于 20 字节 TCP 头
+uint64_t sock64_rx_badoff64(void);   // data offset 非法（<20 或 >len）
 #endif

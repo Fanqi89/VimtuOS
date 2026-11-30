@@ -404,7 +404,11 @@ void net64_poll64() {
     if (!g_up) return;
     for (int i = 0; i < NET64_POLL_MAX_FRAMES; i++) {
         const int n = e1000_recv64(g_rx_frame, NET64_FRAME_MAX);
-        if (n <= 0) break;
+        // ★ v0.12.16（真缺陷）：旧代码 `if (n <= 0) break;` 把驱动报的**坏帧(-2)**也当成"环空了"，
+        //   描述符已经被取走、后面就绪的描述符却全部留在环里 —— 上层看到的就是"只收到第一段"。
+        //   现在只有 n == 0（环真的空）才退出；坏帧计数后继续取下一帧。
+        if (n == 0) break;
+        if (n < 0) { g_dropped++; continue; }
         g_rx_frames++;
         n64_handle_frame(g_rx_frame, n);
     }

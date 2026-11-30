@@ -33,6 +33,11 @@
 // ★ v0.9.39：raw ICMP 的 recv 需要在"被 SIGALRM 打断"时返回 -EINTR（Linux 语义）。
 //   用弱声明而不是 include proc64.h：安装介质内核不链 proc64 的这部分时不能让链接失败。
 int proc64_sig_pending64(int sig) __attribute__((weak));
+// ★ v0.12.16：驱动级丢帧计数（安装介质内核不一定链 e1000，弱声明即可，缺了就当 0）
+uint64_t e1000_rx_drop64(void) __attribute__((weak));
+uint64_t e1000_rx_noeop64(void) __attribute__((weak));
+uint64_t e1000_rx_trunc64(void) __attribute__((weak));
+uint64_t e1000_tx_full64(void) __attribute__((weak));
 extern volatile uint64_t g_ticks64;
 #ifndef PIT_HZ_64
 #define PIT_HZ_64 250u
@@ -77,11 +82,18 @@ struct Sock64 {
     uint8_t  tx_buf[SOCK64_MSS];
     int32_t  rxlen;
     uint32_t rx[SOCK64_RXBUF / 4];  // 字节缓冲（按 4 字节对齐，避免结构内偏移错位）
+    // ---- ★ v0.12.16 诊断字段（只追加在缓冲之后，前面任何偏移都不动）----
+    uint32_t d_segs;                // 本 socket 累计入队的数据段数
+    uint32_t d_dup, d_ooo, d_win0;  // 本 socket 的重复 / 乱序 / 满窗丢弃数
+    int32_t  d_hi;                  // rxlen 高水位（"收到多少就不动了"一眼可见）
+    uint32_t d_stall_at;            // 上次打 stall 行的 tick（节流用）
+    uint32_t d_last_rx;             // 最近一次"真的收到数据"的 tick（判 idle 多久）
 };
 
 static Sock64 g_socks[SOCK64_MAX];
 static uint64_t g_tx_seg = 0, g_rx_seg = 0;
 static uint64_t g_retx = 0, g_rx_dup = 0, g_rx_ooo = 0, g_rx_badsum = 0, g_rx_winzero = 0;
+static uint64_t g_rx_tcp = 0, g_rx_accept = 0, g_rx_nosock = 0, g_rx_short = 0, g_rx_badoff = 0;
 
 static void s64_sleep_ms(uint32_t ms) {
     if (task_sleep_ms64) task_sleep_ms64(ms);
@@ -268,6 +280,58 @@ int sock64_is_socket64(int h) {
 int sock64_ready64(int h) {
     Sock64* s = s64_of(h);
     if (!s) return -1;
+    // ★ v0.12.16b：**卡住自证必须挂在 poll 路径上**。
+    //   实测（v0.12.16 第一版）：浏览器 fetcher 是 `poll(fd,4ms)` + `recv`，卡住那一刻根本没有
+    //   recv 在等 —— 把看门狗放在 sock64_recv64 里，串口上一行 stall 都没有（stall=0），
+    //   而真正想要的"卡在哪一层"的计数一个也拿不到。放到这里，只要应用在 poll 就一定会自证。
+    if (s->type == SOCK64_T_TCP && s->state == S_ESTAB && s->rxlen == 0) {
+        const uint32_t now = (uint32_t)g_ticks64;
+        if (s->d_last_rx == 0) s->d_last_rx = now ? now : 1u;
+        const uint32_t idle = (uint32_t)(now - s->d_last_rx);
+        if (idle >= (PIT_HZ_64 * 2u) && (uint32_t)(now - s->d_stall_at) >= (PIT_HZ_64 * 3u)) {
+            s->d_stall_at = now;
+            const uint64_t idle_ms = (uint64_t)idle * 1000u / PIT_HZ_64;
+            dbg64_line_begin64();
+            dbg64_str("[SOCK64] pollstall h=");
+            dbg64_dec((uint64_t)h);
+            dbg64_str(" idle_ms=");
+            dbg64_dec(idle_ms);
+            dbg64_str(" st=");
+            dbg64_dec((uint64_t)s->state);
+            dbg64_str(" rxlen=");
+            dbg64_dec((uint64_t)s->rxlen);
+            dbg64_str(" segs=");
+            dbg64_dec((uint64_t)s->d_segs);
+            dbg64_str(" hi=");
+            dbg64_dec((uint64_t)s->d_hi);
+            dbg64_str(" dup=");
+            dbg64_dec(g_rx_dup);
+            dbg64_str(" ooo=");
+            dbg64_dec(g_rx_ooo);
+            dbg64_str(" win0=");
+            dbg64_dec(g_rx_winzero);
+            dbg64_str(" nosock=");
+            dbg64_dec(g_rx_nosock);
+            dbg64_str(" badsum=");
+            dbg64_dec(g_rx_badsum);
+            dbg64_str(" retx=");
+            dbg64_dec(g_retx);
+            dbg64_str(" netrx=");
+            dbg64_dec(net64_rx_frames64());
+            dbg64_str(" netdrop=");
+            dbg64_dec(net64_dropped64());
+            dbg64_str(" rxdrop=");
+            dbg64_dec(e1000_rx_drop64 ? e1000_rx_drop64() : 0u);
+            dbg64_str(" noeop=");
+            dbg64_dec(e1000_rx_noeop64 ? e1000_rx_noeop64() : 0u);
+            dbg64_str(" trunc=");
+            dbg64_dec(e1000_rx_trunc64 ? e1000_rx_trunc64() : 0u);
+            dbg64_str(" txfull=");
+            dbg64_dec(e1000_tx_full64 ? e1000_tx_full64() : 0u);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+    }
     int r = 0;
     if (s->rxlen > 0 || (s->rxflags & (RXF_EOF | RXF_RST))) r |= 1;      // IN
     if (s->type != SOCK64_T_TCP) r |= 2;                                  // UDP/ICMP 随时可发
@@ -300,6 +364,26 @@ int sock64_close64(int h) {
     if (s->type == SOCK64_T_TCP && s->state == S_ESTAB) {
         (void)s64_tcp_send(s, (uint8_t)(TCP_FIN | TCP_ACK), nullptr, 0);
         s->state = S_FIN_SENT;
+    }
+    // ★ v0.12.16：关 socket 时把这条连接的一生打成一行 —— 收了多少段、堆到多高、丢在哪里
+    if (s->type == SOCK64_T_TCP) {
+        dbg64_line_begin64();
+        dbg64_str("[SOCK64] close h=");
+        dbg64_dec((uint64_t)h);
+        dbg64_str(" segs=");
+        dbg64_dec((uint64_t)s->d_segs);
+        dbg64_str(" rxlen=");
+        dbg64_dec((uint64_t)s->rxlen);
+        dbg64_str(" hi=");
+        dbg64_dec((uint64_t)s->d_hi);
+        dbg64_str(" dup=");
+        dbg64_dec((uint64_t)s->d_dup);
+        dbg64_str(" ooo=");
+        dbg64_dec((uint64_t)s->d_ooo);
+        dbg64_str(" win0=");
+        dbg64_dec((uint64_t)s->d_win0);
+        dbg64_nl();
+        dbg64_line_end64();
     }
     s->used = 0;
     return 0;
@@ -414,6 +498,58 @@ int sock64_recv64(int h, void* buf, int max, uint32_t timeout_ms) {
             //   会让"对面还在发、我们只是这一拍没数据"被误判成文件结束。
             if ((s->rxflags & (RXF_EOF | RXF_RST)) && s->rxlen == 0) return 0;
             s64_tcp_tick(s);
+            // ★ v0.12.16：**卡住自证**。"收到 N 字节就再也不动"必须能一眼分清卡在哪一层：
+            //   netrx 不涨            → 数据根本没到网卡（对端不发 / 链路）
+            //   rxdrop/noeop 在涨     → 到了驱动层但帧是坏的（被截断/跨描述符）
+            //   nosock 在涨           → 段到了、socket 匹配不上（端口/对端地址对不上）
+            //   ooo 在涨              → 有洞，对端在重传（我们丢了中间段）
+            //   win0 在涨             → 我们窗口开太小 / 应用不读
+            //   retx 在涨            → 我们发的段对端没收到
+            {
+                const uint64_t el_ms = (g_ticks64 - t0) * 1000u / PIT_HZ_64;
+                if (el_ms >= 1200u && (uint32_t)(g_ticks64 - s->d_stall_at) >= (PIT_HZ_64 * 2u)) {
+                    s->d_stall_at = (uint32_t)g_ticks64;
+                    dbg64_line_begin64();
+                    dbg64_str("[SOCK64] stall h=");
+                    dbg64_dec((uint64_t)h);
+                    dbg64_str(" ms=");
+                    dbg64_dec(el_ms);
+                    dbg64_str(" st=");
+                    dbg64_dec((uint64_t)s->state);
+                    dbg64_str(" rxlen=");
+                    dbg64_dec((uint64_t)s->rxlen);
+                    dbg64_str(" segs=");
+                    dbg64_dec((uint64_t)s->d_segs);
+                    dbg64_str(" hi=");
+                    dbg64_dec((uint64_t)s->d_hi);
+                    dbg64_str(" dup=");
+                    dbg64_dec(g_rx_dup);
+                    dbg64_str(" ooo=");
+                    dbg64_dec(g_rx_ooo);
+                    dbg64_str(" win0=");
+                    dbg64_dec(g_rx_winzero);
+                    dbg64_str(" nosock=");
+                    dbg64_dec(g_rx_nosock);
+                    dbg64_str(" badsum=");
+                    dbg64_dec(g_rx_badsum);
+                    dbg64_str(" retx=");
+                    dbg64_dec(g_retx);
+                    dbg64_str(" netrx=");
+                    dbg64_dec(net64_rx_frames64());
+                    dbg64_str(" netdrop=");
+                    dbg64_dec(net64_dropped64());
+                    dbg64_str(" rxdrop=");
+                    dbg64_dec(e1000_rx_drop64 ? e1000_rx_drop64() : 0u);
+                    dbg64_str(" noeop=");
+                    dbg64_dec(e1000_rx_noeop64 ? e1000_rx_noeop64() : 0u);
+                    dbg64_str(" trunc=");
+                    dbg64_dec(e1000_rx_trunc64 ? e1000_rx_trunc64() : 0u);
+                    dbg64_str(" txfull=");
+                    dbg64_dec(e1000_tx_full64 ? e1000_tx_full64() : 0u);
+                    dbg64_nl();
+                    dbg64_line_end64();
+                }
+            }
         }
         if ((g_ticks64 - t0) >= lim) {
             // ★ v0.12.2：超时语义 = -EAGAIN（TCP/UDP）；ICMP 保持 0（busybox ping 的节拍依赖它）
@@ -465,13 +601,14 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* p, int len) {
         return;
     }
     if (proto != 6) return;                                   // 其它协议不管
-    if (len < 20) return;
+    g_rx_tcp++;
+    if (len < 20) { g_rx_short++; return; }
     const uint16_t lport = s64_rd16(p + 2);                     // ★ v0.12.2：去掉多余的一次字节交换
     const uint16_t rport = s64_rd16(p + 0);
     const uint32_t seq = s64_rd32(p + 4);
     const uint8_t flags = p[13];
     const int doff = (int)(p[12] >> 4) * 4;
-    if (doff < 20 || doff > len) return;
+    if (doff < 20 || doff > len) { g_rx_badoff++; return; }
     const int dlen = len - doff;
 
     // ★ v0.12.2：TCP 校验和必须为 0（伪首部 + 段整体再取反和）。原来根本不验。
@@ -531,18 +668,86 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* p, int len) {
                 if (dlen <= room) {
                     for (int k = 0; k < dlen; k++) ((uint8_t*)s->rx)[s->rxlen++] = p[doff + k];
                     s->rcv_nxt += (uint32_t)dlen;
+                    g_rx_accept++;
+                    s->d_segs++;
+                    s->d_last_rx = (uint32_t)g_ticks64;
+                    if (s->rxlen > s->d_hi) s->d_hi = s->rxlen;
+                    // ★ v0.12.16：前 8 段逐段打点（+ 每 256 段一条）。
+                    //   "到底收进第几段、rxlen 走到多少、窗口还剩多少" 是分辨
+                    //   "没到网卡 / 到了没匹配 socket / 匹配了序号不对" 的唯一硬判据。
+                    if (s->d_segs <= 8u || (s->d_segs % 256u) == 0u) {
+                        dbg64_line_begin64();
+                        dbg64_str("[SOCK64] rx seg h=");
+                        dbg64_dec((uint64_t)(SOCK64_FD_BASE + i));
+                        dbg64_str(" seq=0x");
+                        dbg64_hex64(seq);
+                        dbg64_str(" len=");
+                        dbg64_dec((uint64_t)dlen);
+                        dbg64_str(" rxlen=");
+                        dbg64_dec((uint64_t)s->rxlen);
+                        dbg64_str(" win=");
+                        dbg64_dec((uint64_t)s64_win(s));
+                        dbg64_str(" n=");
+                        dbg64_dec((uint64_t)s->d_segs);
+                        dbg64_nl();
+                        dbg64_line_end64();
+                    }
                 } else {
                     // 缓冲满：**不推进 rcv_nxt、不入缓冲**，回 0 窗口让对端停下来等我们取走
                     g_rx_winzero++;
+                    s->d_win0++;
                 }
                 (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
             } else if (rel < 0) {
                 // 重复段（已经收过）：只回 ACK，不再入缓冲 —— 这就是"下载文件不再被重复数据污染"
                 g_rx_dup++;
+                s->d_dup++;
+                // ★ v0.12.16c：**对端在重传 = 我们的 ACK 没被它承认**。这一行把双方序号一次摊开：
+                //   对端这条段的 seq/ack/win（它对我们的看法） + 我们自己的 rcv/snd/una/iss。
+                //   没有它，"dup=29 但一个字节都进不来"根本没法判断是我们 ACK 算错、序号算错，
+                //   还是根本没发出去。
+                if (s->d_dup <= 3u) {
+                    dbg64_line_begin64();
+                    dbg64_str("[SOCK64] rx dup seg seq=0x");
+                    dbg64_hex64(seq);
+                    dbg64_str(" ack=0x");
+                    dbg64_hex64((flags & TCP_ACK) ? s64_rd32(p + 8) : 0u);
+                    dbg64_str(" fl=0x");
+                    dbg64_hex64((uint64_t)flags);
+                    dbg64_str(" win=");
+                    dbg64_dec((uint64_t)s64_rd16(p + 14));
+                    dbg64_str(" len=");
+                    dbg64_dec((uint64_t)dlen);
+                    dbg64_str(" our_rcv=0x");
+                    dbg64_hex64(s->rcv_nxt);
+                    dbg64_str(" our_snd=0x");
+                    dbg64_hex64(s->snd_nxt);
+                    dbg64_str(" our_una=0x");
+                    dbg64_hex64(s->snd_una);
+                    dbg64_str(" iss=0x");
+                    dbg64_hex64(s->iss);
+                    dbg64_nl();
+                    dbg64_line_end64();
+                }
                 (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
             } else {
                 // 乱序（中间有洞）：丢弃 + 立刻回 dup ACK，对端看到重复 ACK 会快速重传
                 g_rx_ooo++;
+                s->d_ooo++;
+                // 节流：乱序可能连续上千次（对端不重传就一直乱序），串口一行 ~5 ms，不能每段一行
+                if (s->d_ooo <= 8u || (s->d_ooo % 256u) == 0u) {
+                    dbg64_line_begin64();
+                    dbg64_str("[SOCK64] rx ooo seq=0x");
+                    dbg64_hex64(seq);
+                    dbg64_str(" want=0x");
+                    dbg64_hex64(s->rcv_nxt);
+                    dbg64_str(" len=");
+                    dbg64_dec((uint64_t)dlen);
+                    dbg64_str(" n=");
+                    dbg64_dec((uint64_t)s->d_ooo);
+                    dbg64_nl();
+                    dbg64_line_end64();
+                }
                 (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
             }
         }
@@ -567,6 +772,26 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* p, int len) {
         }
         return;
     }
+    // ★ v0.12.16：**匹配不到 socket** 的 TCP 段（丢段检测）。原来这里一个计数都没有 ——
+    //   "图片只收到 4096 字节就死等" 最可能的死法就在这里，而我们完全看不见。
+    g_rx_nosock++;
+    if (g_rx_nosock <= 8u || (g_rx_nosock % 256u) == 0u) {
+        dbg64_line_begin64();
+        dbg64_str("[SOCK64] rx nosock lport=");
+        dbg64_dec((uint64_t)lport);
+        dbg64_str(" rport=");
+        dbg64_dec((uint64_t)rport);
+        dbg64_str(" src=0x");
+        dbg64_hex64(src_ip);
+        dbg64_str(" seq=0x");
+        dbg64_hex64(seq);
+        dbg64_str(" len=");
+        dbg64_dec((uint64_t)len);
+        dbg64_str(" n=");
+        dbg64_dec(g_rx_nosock);
+        dbg64_nl();
+        dbg64_line_end64();
+    }
 }
 
 uint64_t sock64_tx_segments64() { return g_tx_seg; }
@@ -576,6 +801,11 @@ uint64_t sock64_rx_dup64() { return g_rx_dup; }
 uint64_t sock64_rx_ooo64() { return g_rx_ooo; }
 uint64_t sock64_rx_badsum64() { return g_rx_badsum; }
 uint64_t sock64_rx_winzero64() { return g_rx_winzero; }
+uint64_t sock64_rx_segs64()     { return g_rx_tcp; }
+uint64_t sock64_rx_accept64()   { return g_rx_accept; }
+uint64_t sock64_rx_nosock64()   { return g_rx_nosock; }
+uint64_t sock64_rx_short64()    { return g_rx_short; }
+uint64_t sock64_rx_badoff64()   { return g_rx_badoff; }
 
 // ---------------- 纯逻辑自检（不发包，可在 fake 路径跑）----------------
 // 校验：handle 编解码、状态机初值、TCP 校验和算法（已知向量）、窗口计算、就绪位
@@ -596,6 +826,12 @@ int sock64_selftest64() {
         if (s64_win(s) != 0u) ok = false;
         s->rxlen = 0;
         if ((sock64_ready64(h) & 2) == 0) ok = false;          // CREATED 的 TCP 可写（connect 用）
+        // ★ v0.12.16b：看门狗不许改变就绪语义（空 ESTAB 连接不能因为它变成"可读"）
+        s->state = S_ESTAB;
+        s->d_last_rx = (uint32_t)g_ticks64 - (uint32_t)(PIT_HZ_64 * 5u);
+        s->d_stall_at = (uint32_t)g_ticks64;      // 自检里别真把 pollstall 行打出来（节流住）
+        if (sock64_ready64(h) & 1) ok = false;
+        s->state = S_CREATED;
     }
     if (sock64_ready64(h + 99) != -1) ok = false;              // 越界 handle 必须 -1
     // ★ v0.12.2 判据：**端口必须按大端写在线上**（用户报的 DNS 失败就是这里错的）。

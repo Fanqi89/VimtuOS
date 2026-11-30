@@ -144,6 +144,11 @@ static int g_tx_cur = 0;                     // 下一个要填的 TX 描述符�
 static uint64_t g_tx_count = 0;
 static uint64_t g_rx_count = 0;
 static int g_link = 0;
+// ★ v0.12.16：收包丢帧分类计数（"只收到第一段就死等"的盲区就在这里）
+static uint64_t g_rx_drop = 0;     // 坏帧（缺 EOP / 跨描述符拼不出来）
+static uint64_t g_rx_noeop = 0;    // 其中：描述符缺 EOP
+static uint64_t g_rx_trunc = 0;    // 其中：帧长 > 调用方缓冲（被截断，上层会判 total>len）
+static uint64_t g_tx_full = 0;     // TX 描述符等不到 DD
 
 // ==================== 小工具 ====================
 static const char E1000_HEXL[] = "0123456789abcdef";   // 统一小写（验收 grep 用字符类）
@@ -468,7 +473,7 @@ int e1000_send64(const void* frame, int len) {
     // 等这个描述符空出来（DD=1 表示硬件已处理完）；有界自旋，绝不永久卡住
     uint32_t spins = 0;
     while ((d->status & E1000_DESC_DD) == 0) {
-        if (++spins > 2000000u) return -1;
+        if (++spins > 2000000u) { g_tx_full++; return -1; }
         e1000_idle64();
     }
     memset_64(g_tx_buf, 0, (uint64_t)len);
@@ -486,23 +491,40 @@ int e1000_send64(const void* frame, int len) {
     return 0;
 }
 
+// ★ v0.12.16（真缺陷）：旧实现只取**一个**描述符，且"描述符没有 EOP"时**直接把这一帧丢掉并返回 0**。
+//   net64_poll64 又把 0 当成"环空了"立刻 break —— 于是只要环里出现过一次"取走但拼不出"的情况，
+//   同一次突发里**后面的描述符全部留在环里没人取**，上层只看到第一段数据。
+//   现在：一直取到 EOP（有界 = 整环），按顺序拼成整帧；拼不出来才算一次坏帧，返回值 -2 与"空环"区分开。
 int e1000_recv64(void* buf, int max) {
     if (!g_ok) return -1;
-    E1000RxDesc* d = &g_rx_ring[g_rx_cur];
-    if ((d->status & E1000_DESC_DD) == 0) return 0;    // 非阻塞：没有新帧
+    if ((g_rx_ring[g_rx_cur].status & E1000_DESC_DD) == 0) return 0;   // 非阻塞：没有新帧
     int got = 0;
-    if (d->status & E1000_DESC_EOP) {                  // 只处理单描述符整帧（2048 足够）
+    bool bad = false;
+    for (int n = 0; n < E1000_RX_DESC_N; n++) {
+        E1000RxDesc* d = &g_rx_ring[g_rx_cur];
+        if ((d->status & E1000_DESC_DD) == 0) { bad = true; break; }   // 硬件还没写完整帧
         int len = (int)d->length;
         if (len < 0) len = 0;
         if (len > E1000_RX_BUF_SZ) len = E1000_RX_BUF_SZ;
         if (buf && max > 0 && len > 0) {
-            got = (len < max) ? len : max;
-            memcpy_64(buf, (const void*)(uintptr_t)d->addr, (uint64_t)got);
+            const int room = max - got;
+            if (room > 0) {
+                const int cp = (len < room) ? len : room;
+                if (cp < len) g_rx_trunc++;
+                memcpy_64((uint8_t*)buf + got, (const void*)(uintptr_t)d->addr, (uint64_t)cp);
+                got += cp;
+            } else {
+                g_rx_trunc++;
+            }
         }
+        const bool eop = (d->status & E1000_DESC_EOP) != 0;
+        d->status = 0;                                                 // 归还描述符
+        ewr(E1000_REG_RDT, (uint32_t)g_rx_cur);
+        g_rx_cur = (g_rx_cur + 1) % E1000_RX_DESC_N;
+        if (eop) break;
+        if (n == E1000_RX_DESC_N - 1) { g_rx_noeop++; bad = true; }
     }
-    d->status = 0;                                     // 归还描述符
-    ewr(E1000_REG_RDT, (uint32_t)g_rx_cur);
-    g_rx_cur = (g_rx_cur + 1) % E1000_RX_DESC_N;
+    if (bad) { g_rx_drop++; return -2; }                               // 坏帧：已归还描述符，计数
     if (got > 0) g_rx_count++;
     return got;
 }
@@ -510,6 +532,10 @@ int e1000_recv64(void* buf, int max) {
 const uint8_t* e1000_mac64() { return g_ok ? g_mac : nullptr; }
 uint64_t e1000_tx64()        { return g_tx_count; }
 uint64_t e1000_rx64()        { return g_rx_count; }
+uint64_t e1000_rx_drop64()   { return g_rx_drop; }
+uint64_t e1000_rx_noeop64()  { return g_rx_noeop; }
+uint64_t e1000_rx_trunc64()  { return g_rx_trunc; }
+uint64_t e1000_tx_full64()   { return g_tx_full; }
 int e1000_link64()           { return (g_ok && g_link) ? 1 : 0; }
 
 // ==================== 自检 ====================

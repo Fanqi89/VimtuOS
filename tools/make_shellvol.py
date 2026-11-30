@@ -13,6 +13,9 @@
     块 1..1+bmn-1 = 空闲块位图（1 = 已用）；块 bp..bp+ibn-1 = inode 表（v4 = 128 B/个，4 个/块）
     块 dp.. = 数据区
     v4 inode：type(0/1/2) namelen rsvd(0) size d0 d1 d2 d3 ind parent mtime nlink kind rsvd2
+v6 inode：在 v4 基础上，偏移 71 = dind（二级间接）、偏移 89 = t_ind（三级间接，v0.12.16 新增）。
+  单文件上限因此 = 4 + 128 + 128*128 + 128*128*128 块（每块 512 B）-> 本工具按 1,048,576 块
+  （512 MiB，与 kernel/vfs64.h 的 VFS64_MAX_FILE_BLOCKS 同口径）收口。
               name[31] dind uid gid mode rsvd[81..124) crc32([0,124))
     目录 = "parent 字段等于它的那批 inode"（目录没有数据块）
 
@@ -97,7 +100,12 @@ VFS_MAX_INODES = 2048                                   # ★ v0.6.0：512 -> 20
 VFS_DIRECT_BLOCKS = 4
 VFS_INDIRECT_PTRS = 128
 VFS_DIND_CHILDREN = 128                                  # 二级间接块里的一级间接块个数（v4；见 kernel/vfs64.h）
-VFS_MAX_FILE_BLOCKS = 16384                              # ★ 本造卷器**只建到二级间接**（8 MiB）；
+VFS_TIND_CHILDREN = 128                                  # ★ v0.12.16：三级间接块里的二级块个数
+VFS_L3_FIRST_BLOCK = (VFS_DIRECT_BLOCKS + VFS_INDIRECT_PTRS +
+                      VFS_DIND_CHILDREN * VFS_INDIRECT_PTRS)   # 16516：三级区第一个 fs 块（与内核同口径）
+VFS_MAX_FILE_BLOCKS = 1048576                            # ★ v0.12.16：16384 -> 1048576 块（512 MiB），
+                                                         #   与 kernel/vfs64.h 的 VFS64_MAX_FILE_BLOCKS 同口径；
+                                                         #   本级链 = direct -> ind -> dind -> t_ind（v6）
                                                          #   v6 卷的内核上限是 512 MiB，但宿主侧还没实现 t_ind 构造，
                                                          #   所以这里保持 8 MiB 并如实拦住（不让它造出坏链）。
 VFS_MAX_FILE_BLOCKS_L1 = VFS_DIRECT_BLOCKS + VFS_INDIRECT_PTRS   # 132：再往上需要二级间接块
@@ -163,14 +171,29 @@ class Volume:
         # ★ v0.10.9：数据区用尽时**自动扩容**（不再有固定体积上限）。
         #   这条路径被卷链上所有工具共享（它们都继承本类），所以"加一张 6.8 MB 壁纸
         #   就把整条构建链打断"再也不会发生 —— 卷按内容长大，末了统一收口。
+        # ★ v0.12.16（真性能缺陷）：原来每次都从 data_start 全扫，写一个 N 块的文件是
+        #   O(N^2) 次集合查询 —— 12 MiB（24576 块）实测要**数分钟**，等于把"大文件进镜像"
+        #   这条路堵死。本工具**只分配、不释放**，块号单调递增，所以记住上次位置往下扫即可；
+        #   游标失效（被重排/load 过）时退回整区扫描，语义完全不变。
+        hint = getattr(self, "_free_hint", 0)
+        if hint < self.data_start:
+            hint = self.data_start
+        for blk in range(hint, self.total):
+            if blk not in self.used:
+                self.used.add(blk)
+                self._free_hint = blk + 1
+                return blk
         for blk in range(self.data_start, self.total):
             if blk not in self.used:
                 self.used.add(blk)
+                self._free_hint = blk + 1
                 return blk
         self._grow()
+        self._free_hint = self.data_start
         for blk in range(self.data_start, self.total):
             if blk not in self.used:
                 self.used.add(blk)
+                self._free_hint = blk + 1
                 return blk
         raise ValueError("卷空间不足（扩容后仍无空闲块，total=%d）" % self.total)
 
@@ -232,7 +255,7 @@ class Volume:
                 v = struct.unpack_from("<I", new, p)[0]
                 if v:
                     struct.pack_into("<I", new, p, nmap[v])
-            for p in (o + 24, o + 71):
+            for p in (o + 24, o + 71, o + 89):
                 v = struct.unpack_from("<I", new, p)[0]
                 if v:
                     struct.pack_into("<I", new, p, nmap[v])
@@ -253,6 +276,19 @@ class Volume:
                     ch = struct.unpack_from("<I", self.buf, dind * SECTOR + 4 * c)[0]
                     if ch:
                         cont.add(ch)
+            # ★ v0.12.16：三级间接块（t_ind -> t2 -> t3）三层容器都要重写块号
+            tind = struct.unpack_from("<I", self.buf, o + 89)[0]
+            if tind:
+                cont.add(tind)
+                for a in range(VFS_TIND_CHILDREN):
+                    t2 = struct.unpack_from("<I", self.buf, tind * SECTOR + 4 * a)[0]
+                    if not t2:
+                        continue
+                    cont.add(t2)
+                    for b in range(VFS_DIND_CHILDREN):
+                        t3 = struct.unpack_from("<I", self.buf, t2 * SECTOR + 4 * b)[0]
+                        if t3:
+                            cont.add(t3)
         for b in cont:
             dst = nmap[b] * SECTOR
             for k in range(VFS_INDIRECT_PTRS):
@@ -266,6 +302,7 @@ class Volume:
         self.data_start = ds2
         self.data_blocks = new_total - ds2
         self.used = set(range(ds2)) | set(nmap.values())
+        self._free_hint = ds2                      # ★ v0.12.16：重排后块号全变，游标必须作废
         return new_total
 
     def _reserve(self, nblocks):
@@ -338,6 +375,10 @@ class Volume:
         rec[38] = kind
         rec[40:40 + len(nb)] = nb
         struct.pack_into("<I", rec, 71, blocks.get("dind", 0))
+        # ★ v0.12.16：偏移 89 的三级间接块指针（v6 独有；v5 及更老的卷这一带必须全 0，
+        #   所以对老卷保持不写 -> get 到 0 -> 字节一字不动）
+        if VFS_VERSION >= 6:
+            struct.pack_into("<I", rec, 89, blocks.get("tind", 0))
         struct.pack_into("<H", rec, 75, uid)
         struct.pack_into("<H", rec, 77, gid)
         struct.pack_into("<H", rec, 79, mode)
@@ -381,8 +422,7 @@ class Volume:
             ref["ind"] = ind
             rest = rest[take:]
         if rest:
-            if len(rest) > VFS_DIND_CHILDREN * VFS_INDIRECT_PTRS:
-                raise ValueError("二级间接块装不下（%d 个）" % len(rest))
+            take2 = min(len(rest), VFS_DIND_CHILDREN * VFS_INDIRECT_PTRS)
             dind = self._alloc_blk()
             for c in range(VFS_DIND_CHILDREN):
                 seg = rest[c * VFS_INDIRECT_PTRS:(c + 1) * VFS_INDIRECT_PTRS]
@@ -394,6 +434,36 @@ class Volume:
                     self._wr32(child, 4 * i, seg[i] if i < len(seg) else 0)
                 self._wr32(dind, 4 * c, child)
             ref["dind"] = dind
+            rest = rest[take2:]
+        # ★ v0.12.16：**补上三级间接块（t_ind，inode 偏移 89）** —— 这是 v6 卷单文件 512 MiB 的由来。
+        #   之前这条离线写入路径只建到 dind（132 + 16384 = 16516 块 = 64.5 MiB 理论值，实际被
+        #   VFS_MAX_FILE_BLOCKS=16384 卡在 8 MiB），所以 >8 MiB 的文件根本打不进系统卷。
+        #   块序与 kernel/vfs64.cpp 的 map_get 一致：
+        #     direct[0..3] -> ind[0..127] -> dind[a][b] -> t_ind[a'][b'][c] -> 数据块
+        #   索引口径（内核 2974-2981 行）：d = i - 16516; a = d/16384; b = (d/128)%128; e = d%128
+        if rest:
+            if len(rest) > VFS_TIND_CHILDREN * VFS_DIND_CHILDREN * VFS_INDIRECT_PTRS:
+                raise ValueError("三级间接块装不下（%d 块 > %d 块）"
+                                 % (len(rest), VFS_TIND_CHILDREN * VFS_DIND_CHILDREN * VFS_INDIRECT_PTRS))
+            tind = self._alloc_blk()
+            for a in range(VFS_TIND_CHILDREN):
+                base_a = a * VFS_DIND_CHILDREN * VFS_INDIRECT_PTRS
+                if base_a >= len(rest):
+                    self._wr32(tind, 4 * a, 0)
+                    continue
+                t2 = self._alloc_blk()
+                for b in range(VFS_DIND_CHILDREN):
+                    base_b = base_a + b * VFS_INDIRECT_PTRS
+                    if base_b >= len(rest):
+                        self._wr32(t2, 4 * b, 0)
+                        continue
+                    seg = rest[base_b:base_b + VFS_INDIRECT_PTRS]
+                    t3 = self._alloc_blk()
+                    for k in range(VFS_INDIRECT_PTRS):
+                        self._wr32(t3, 4 * k, seg[k] if k < len(seg) else 0)
+                    self._wr32(t2, 4 * b, t3)
+                self._wr32(tind, 4 * a, t2)
+            ref["tind"] = tind
         if kind is None:
             kind = KIND_ELF if data[:4] == b"\x7fELF" else KIND_TEXT
         ino = self.next_ino
@@ -490,6 +560,19 @@ def verify(vol_bytes, expect_files):
                     continue
                 for k in range(VFS_INDIRECT_PTRS):
                     blocks.append(struct.unpack_from("<I", vol_bytes, child * SECTOR + 4 * k)[0])
+        # ★ v0.12.16：三级间接（偏移 89）—— 没有这一段，>64.5 MiB 的文件回读校验必然对不上
+        tind = struct.unpack_from("<I", rec, 89)[0]
+        if tind:
+            for a in range(VFS_TIND_CHILDREN):
+                t2 = struct.unpack_from("<I", vol_bytes, tind * SECTOR + 4 * a)[0]
+                if not t2:
+                    continue
+                for b in range(VFS_DIND_CHILDREN):
+                    t3 = struct.unpack_from("<I", vol_bytes, t2 * SECTOR + 4 * b)[0]
+                    if not t3:
+                        continue
+                    for k in range(VFS_INDIRECT_PTRS):
+                        blocks.append(struct.unpack_from("<I", vol_bytes, t3 * SECTOR + 4 * k)[0])
         data = bytearray()
         for b in blocks:
             if len(data) >= size:
@@ -680,6 +763,19 @@ def _vol_file_map(vol_bytes):
                     continue
                 for k in range(VFS_INDIRECT_PTRS):
                     blocks.append(struct.unpack_from("<I", vol_bytes, child * SECTOR + 4 * k)[0])
+        # ★ v0.12.16：三级间接（偏移 89）—— 没有这一段，>64.5 MiB 的文件回读校验必然对不上
+        tind = struct.unpack_from("<I", r, 89)[0]
+        if tind:
+            for a in range(VFS_TIND_CHILDREN):
+                t2 = struct.unpack_from("<I", vol_bytes, tind * SECTOR + 4 * a)[0]
+                if not t2:
+                    continue
+                for b in range(VFS_DIND_CHILDREN):
+                    t3 = struct.unpack_from("<I", vol_bytes, t2 * SECTOR + 4 * b)[0]
+                    if not t3:
+                        continue
+                    for k in range(VFS_INDIRECT_PTRS):
+                        blocks.append(struct.unpack_from("<I", vol_bytes, t3 * SECTOR + 4 * k)[0])
         data = bytearray()
         for b in blocks:
             if len(data) >= size:
