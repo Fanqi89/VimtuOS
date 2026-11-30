@@ -65,7 +65,9 @@
 #define MBEDTLS_ERR_NET_SEND_FAILED   -0x004E
 #endif
 
-#define VIMTU_RX_CHUNK     4096
+// ★ v0.12.16f：4 KiB -> 32 KiB。原来应用每次只读 4096，窗口就只能在 0~4096 之间来回摆，
+//   这正是"窗口贴边"的应用侧成因：内核缓冲再大，窗口也打不开。读块放大后窗口一次能开 32 KiB。
+#define VIMTU_RX_CHUNK     32768
 #define VIMTU_HDR_MAX      (64 * 1024)
 #define VIMTU_STALL_MS     90000
 #define VIMTU_CA_PATH      "/etc/ssl/certs/ca.pem"

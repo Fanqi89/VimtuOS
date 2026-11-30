@@ -90,6 +90,11 @@ struct Sock64 {
     int32_t  d_hi;                  // rxlen 高水位（"收到多少就不动了"一眼可见）
     uint32_t d_stall_at;            // 上次打 stall 行的 tick（节流用）
     uint32_t d_last_rx;             // 最近一次"真的收到数据"的 tick（判 idle 多久）
+    // ---- ★ v0.12.16f：窗口缩放 + 延迟合并 ACK ----
+    uint8_t  peer_wscale;           // 对端 SYN-ACK 里协商的窗口缩放（0 = 不缩放）
+    uint8_t  ws_ok;                 // ★ 双方真的协商成了窗口缩放（RFC1323：对端没回 WS 就不能缩）
+    uint8_t  ack_pending;           // 有 ACK 欠着没发
+    uint32_t ack_tick;              // 这笔 ACK 最早可以发的 tick
 };
 
 static Sock64 g_socks[SOCK64_MAX];
@@ -145,8 +150,11 @@ static Sock64* s64_of(int h) {
 static uint16_t s64_win(const Sock64* s) {
     const int32_t free_bytes = (int32_t)SOCK64_RXBUF - s->rxlen;
     if (free_bytes <= 0) return 0;
-    if (free_bytes > 65535) return 65535;
-    return (uint16_t)free_bytes;
+    // ★ v0.12.16f：线上只报 16 位。**只有真的协商了 WS 才能右移**——
+    //   否则对端会把 2048 当成真实窗口（少报 128 倍）。没协商时与旧版完全一致。
+    int32_t w = s->ws_ok ? (free_bytes >> SOCK64_RCV_WSCALE) : free_bytes;
+    if (w > 65535) w = 65535;
+    return (uint16_t)w;
 }
 
 // ★ v0.12.2：组一个 UDP 数据报（8 字节头 + payload）。**单独成函数是为了能被自检断言** ——
@@ -168,10 +176,10 @@ static int s64_build_udp(const Sock64* s, const uint8_t* payload, int len,
 // 组一个 TCP 段（**指定序号**）并通过 net64 发出去。payload 可为空。
 // syn=true 时带 4 字节 MSS 选项（data offset = 6）。
 static int s64_emit_at(Sock64* s, uint32_t seq, uint8_t flags, const uint8_t* payload, int len) {
-    uint8_t seg[24 + SOCK64_MSS];
+    uint8_t seg[28 + SOCK64_MSS];
     if (len > SOCK64_MSS) len = SOCK64_MSS;
     const bool with_mss = (flags & TCP_SYN) != 0;
-    const int hdr = with_mss ? 24 : 20;
+    const int hdr = with_mss ? 28 : 20;      // ★ v0.12.16f：MSS(4) + NOP(1) + WS(3)
     const int total = hdr + len;
     for (int i = 0; i < hdr; i++) seg[i] = 0;
     // ★ v0.12.2（字节序真 Bug）：端口与窗口在线上必须是**大端**，而本层的 lport/rport
@@ -191,6 +199,9 @@ static int s64_emit_at(Sock64* s, uint32_t seq, uint8_t flags, const uint8_t* pa
         seg[20] = 2; seg[21] = 4;
         seg[22] = (uint8_t)(SOCK64_MSS >> 8);
         seg[23] = (uint8_t)(SOCK64_MSS & 0xFF);
+        // ★ v0.12.16f：Window Scale。没有它，256 KiB 缓冲只能报 65535，窗口照样贴边。
+        seg[24] = 1;                                  // NOP（对齐）
+        seg[25] = 3; seg[26] = 3; seg[27] = SOCK64_RCV_WSCALE;
     }
     for (int i = 0; i < len; i++) seg[hdr + i] = payload[i];
 
@@ -225,8 +236,32 @@ static int s64_tcp_send(Sock64* s, uint8_t flags, const uint8_t* payload, int le
     return 0;
 }
 
+// ★ v0.12.16f：**延迟合并 ACK**。
+//   旧行为：每收到一段就发一个 ACK（64 KiB 下载 = 45 个 ACK）。窗口贴边时其中任何一个丢了，
+//   对端只能等 persist timer（1~2 s）—— 实测那就是 3 s 级停顿的来源，尾部丢一下还会让
+//   content_len 凑不满（正文被截断）。
+//   新行为：非紧急情况只置"欠一个 ACK"，由 tick / recv / poll 路径在 ≥1 tick（4 ms）后合并发出；
+//   紧急情况（FIN / 重复段 / 乱序 / 窗口只剩 1/4）立刻发 —— 这几类等不起。
+static void s64_ack_now(Sock64* s) {
+    if (s->type != SOCK64_T_TCP || s->state != S_ESTAB) return;
+    s->ack_pending = 0;
+    s->ack_tick = (uint32_t)g_ticks64;
+    (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
+}
+
+static void s64_ack_maybe(Sock64* s, bool urgent) {
+    if (s->type != SOCK64_T_TCP || s->state != S_ESTAB) return;
+    if (!s->ack_pending) {
+        s->ack_pending = 1;
+        s->ack_tick = (uint32_t)g_ticks64;
+    }
+    if (urgent || (uint32_t)(g_ticks64 - s->ack_tick) >= 1u) s64_ack_now(s);
+}
+
 // 在途段超时就重发（单段在途 + 指数退避；收到 ACK 才清）
 static void s64_tcp_tick(Sock64* s) {
+    // ★ v0.12.16f：把欠着的 ACK 冲出去（窗口更新必须及时到达对端）
+    if (s->ack_pending && (uint32_t)(g_ticks64 - s->ack_tick) >= 1u) s64_ack_now(s);
     if (!s->tx_has) return;
     const uint64_t el_ms = (g_ticks64 - s->tx_tick) * 1000u / PIT_HZ_64;
     if (el_ms < s->tx_rto_ms) return;
@@ -286,6 +321,8 @@ int sock64_ready64(int h) {
     //   实测（v0.12.16 第一版）：浏览器 fetcher 是 `poll(fd,4ms)` + `recv`，卡住那一刻根本没有
     //   recv 在等 —— 把看门狗放在 sock64_recv64 里，串口上一行 stall 都没有（stall=0），
     //   而真正想要的"卡在哪一层"的计数一个也拿不到。放到这里，只要应用在 poll 就一定会自证。
+    // ★ v0.12.16f：应用只在 poll 上等的时候，也要把欠着的 ACK 冲出去（否则窗口更新送不到对端）
+    if (s->ack_pending && (uint32_t)(g_ticks64 - s->ack_tick) >= 1u) s64_ack_now(s);
     if (s->type == SOCK64_T_TCP && s->state == S_ESTAB && s->rxlen == 0) {
         const uint32_t now = (uint32_t)g_ticks64;
         if (s->d_last_rx == 0) s->d_last_rx = now ? now : 1u;
@@ -637,6 +674,23 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* p, int len) {
         if (flags & TCP_RST) { s->rxflags |= RXF_RST; s->state = S_CLOSED; return; }
 
         if ((flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && s->state == S_SYN_SENT) {
+            // ★ v0.12.16f：解析 SYN-ACK 的选项，只要 Window Scale（kind=3）。
+            //   对端不给就按 0（不缩放）—— 那时行为与旧版完全一致。
+            s->peer_wscale = 0;
+            for (int o = 20; o < doff; ) {
+                const uint8_t kind = p[o];
+                if (kind == 0) break;                       // EOL
+                if (kind == 1) { o += 1; continue; }        // NOP
+                if (o + 1 >= doff) break;
+                const uint8_t olen = p[o + 1];
+                if (olen < 2 || o + olen > doff) break;
+                if (kind == 3 && olen == 3) {
+                    s->peer_wscale = p[o + 2];
+                    if (s->peer_wscale > 14) s->peer_wscale = 14;
+                    s->ws_ok = 1;                    // ★ 对端回了 WS -> 我们的窗口才能缩放上报
+                }
+                o += olen;
+            }
             s->rcv_nxt = seq + 1;
             s->snd_una = s->iss + 1;
             s->snd_nxt = s->iss + 1;
@@ -703,7 +757,8 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* p, int len) {
                     g_rx_winzero++;
                     s->d_win0++;
                 }
-                (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
+                // ★ v0.12.16f：合并 ACK；窗口只剩 1/4 时立刻发（这一拍对端正等着窗口更新）
+                s64_ack_maybe(s, ((int32_t)SOCK64_RXBUF - s->rxlen) < (int32_t)(SOCK64_RXBUF / 4));
             } else if (rel < 0) {
                 // 重复段（已经收过）：只回 ACK，不再入缓冲 —— 这就是"下载文件不再被重复数据污染"
                 g_rx_dup++;
@@ -735,7 +790,7 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* p, int len) {
                     dbg64_nl();
                     dbg64_line_end64();
                 }
-                (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
+                s64_ack_maybe(s, true);              // ★ v0.12.16f：重复段等不起 -> 立刻回
             } else {
                 // 乱序（中间有洞）：丢弃 + 立刻回 dup ACK，对端看到重复 ACK 会快速重传
                 g_rx_ooo++;
@@ -754,13 +809,13 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* p, int len) {
                     dbg64_nl();
                     dbg64_line_end64();
                 }
-                (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
+                s64_ack_maybe(s, true);              // ★ v0.12.16f：乱序等不起 -> 立刻回
             }
         }
         if (flags & TCP_FIN) {
             if ((int32_t)(seq + (uint32_t)dlen - s->rcv_nxt) == 0) s->rcv_nxt += 1;
             s->rxflags |= RXF_EOF;
-            (void)s64_tcp_send(s, TCP_ACK, nullptr, 0);
+            s64_ack_now(s);                          // FIN 必须立刻确认
             s->state = S_CLOSED;
             dbg64_line_begin64();
             dbg64_str("[SOCK64] fin rx=");
@@ -827,7 +882,13 @@ int sock64_selftest64() {
     if (s64_fold(s64_sum16(probe, 2, 0)) != 0xFFFEu) ok = false;
     // ★ v0.12.2：窗口口径（空 = 65535 上限，收满 = 0）
     if (s) {
-        if (s64_win(s) != 65535u) ok = false;
+        // ★ v0.12.16f：窗口是"字节数右移 RCV_WSCALE"，上限仍是线上 16 位能表达的 65535。
+        {
+            const uint16_t w_empty = s64_win(s);
+            const int32_t expect = (int32_t)(SOCK64_RXBUF);   // 自检时 ws_ok=0 -> 未缩放口径
+            if ((int32_t)w_empty != (expect > 65535 ? 65535 : expect)) ok = false;
+            if (w_empty == 0) ok = false;                        // 空缓冲必须报非 0 窗口
+        }
         s->rxlen = SOCK64_RXBUF;
         if (s64_win(s) != 0u) ok = false;
         s->rxlen = 0;

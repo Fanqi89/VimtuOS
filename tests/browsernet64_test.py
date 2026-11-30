@@ -160,25 +160,23 @@ def addr_state(vm):
 
 
 def type_verified(mon, vm, text, since):
-    """逐字符闭环，且**必须等缓冲真的变化**才判断下一步。
-    实测教训：键发出去到 [BROWSER] address key 打点之间有 0.3~0.6 s 延迟，
-    早一步重试就会把同一个字符打成两份（现场：'000000....::77555555/'）。"""
+    """收敛式输入：每轮读**真实缓冲**，与目标取最长公共前缀 —— 多了就退格，少了就补下一个字符。
+    不用"每字符固定 4 次重试"：那样中间掉一个键之后后面全会错位（实测 14/21 就是这样来的）。"""
     (void_since) = since
-    for i in range(len(text)):
-        for _try in range(4):
-            ln, u = addr_state(vm)
-            if u == text[:i + 1]:
-                break
-            if u is not None and len(u) > i:          # 多了：退一格再判
-                mon.key("backspace", wait=0.35)
-                time.sleep(0.6)
-                continue
-            mon.key(KEYNAME.get(text[i], text[i]), wait=0.4)
-            for _w in range(12):                       # 等缓冲变化，最多 ~3.6 s
-                ln2, u2 = addr_state(vm)
-                if u2 != u:
-                    break
-                time.sleep(0.3)
+    for _guard in range(8 * len(text) + 24):
+        ln, u = addr_state(vm)
+        u = u or ""
+        if u == text:
+            break
+        k = 0
+        while k < len(u) and k < len(text) and u[k] == text[k]:
+            k += 1
+        if len(u) > k:                       # 缓冲比目标长/错了：退一格
+            mon.key("backspace", wait=0.3)
+            time.sleep(0.5)
+            continue
+        mon.key(KEYNAME.get(text[k], text[k]), wait=0.35)
+        time.sleep(0.5)
     ln, u = addr_state(vm)
     return u or ""
 

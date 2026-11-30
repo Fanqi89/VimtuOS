@@ -25,7 +25,13 @@
 // 依赖：kernel/net64.h 的 send_ipv4（含 ARP），上行帧由 net64 的收包路径回调 sock64_rx64。
 
 #define SOCK64_MAX        8
-#define SOCK64_RXBUF      65536        // ★ v0.12.2：4 KiB -> 64 KiB（下载吞吐 = 窗口/带宽时延积）
+// ★ v0.12.16f：64 KiB -> 256 KiB。原来窗口长期贴边（rxlen 顶到 65,174/65,215），
+//   窗口被压到几百字节后每个 ACK 都要同时推进 snd_una 与通告新窗口，丢一个就等
+//   对端 persist timer（1~2 s）—— 实测就是那 3 s 级停顿与正文截断。
+#define SOCK64_RXBUF      262144       // 256 KiB（8 个 socket = 2 MiB .bss）
+// 线上窗口字段只有 16 位：不协商窗口缩放，256 KiB 缓冲也报不出去（仍卡在 65535 贴边）。
+// 所以 SYN 里带 Window Scale，右移 7 位上报 -> 最大可通告 65535<<7 ≈ 8 MiB。
+#define SOCK64_RCV_WSCALE 7
 #define SOCK64_MSS        1460         // 以太网 MTU 1500 - 20(IP) - 20(TCP)
 #define SOCK64_RTO_MS     500          // 初始 RTO（slirp/局域网量级；连续超时指数退避到 4 s）
 
