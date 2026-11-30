@@ -38,6 +38,8 @@ uint64_t e1000_rx_drop64(void) __attribute__((weak));
 uint64_t e1000_rx_noeop64(void) __attribute__((weak));
 uint64_t e1000_rx_trunc64(void) __attribute__((weak));
 uint64_t e1000_tx_full64(void) __attribute__((weak));
+uint64_t e1000_rx_pend_max64(void) __attribute__((weak));
+int      e1000_rx_desc_n64(void) __attribute__((weak));
 extern volatile uint64_t g_ticks64;
 #ifndef PIT_HZ_64
 #define PIT_HZ_64 250u
@@ -328,6 +330,10 @@ int sock64_ready64(int h) {
             dbg64_dec(e1000_rx_trunc64 ? e1000_rx_trunc64() : 0u);
             dbg64_str(" txfull=");
             dbg64_dec(e1000_tx_full64 ? e1000_tx_full64() : 0u);
+            dbg64_str(" rxpend=");
+            dbg64_dec(e1000_rx_pend_max64 ? e1000_rx_pend_max64() : 0u);
+            dbg64_str("/");
+            dbg64_dec(e1000_rx_desc_n64 ? (uint64_t)e1000_rx_desc_n64() : 0u);
             dbg64_nl();
             dbg64_line_end64();
         }
