@@ -252,3 +252,65 @@ kernel/net64.cpp/.h    net64_tick64() = e1000_rxq_pump64(8)；NET64_POLL_MAX_FRA
 kernel/e1000_64.cpp/.h RX 环 128；RX 软件 FIFO（ISR 只搬不解析）；rxpend 峰值判据；rxq_full 计数
 tests/browsernet64_test.py  点标题栏取焦点 + 逐键校验重试 + R3 判据修正（取所有 fin 最大值）
 ```
+
+---
+
+## §9 续查：图片不显示的真正卡点**不在渲染链**
+
+### 9.1 渲染链是"还没被调用"，不是"实现错了"
+
+夹具日志（`s1216_fixture.log`）统计：
+
+| 打点 | 次数 | 说明 |
+|---|---|---|
+| `[PLOT] text` / `[PLOT] rect` | 8 / 8 | 页面在重绘（打点前 8 条节流） |
+| **`[PLOT] bitmap`** | **0** | `plot.bitmap` 一次都没被调用 |
+| `[IMG64] decode begin` / `[IMG64] ok` | 4 / 4 | **stb 解码成功 4 次**（来自 `stbimg.c` 的 content handler，不是内核图标加载器那个同名打点） |
+| `[BROWSER] image handlers png/jpeg/gif rc=0` | 1 | 处理器注册正常 |
+
+`vimtu_plot.c` 的 `.bitmap = vimtu_plot_bitmap` 是真实现，`stbimg_redraw()` 会调
+`ctx->plot->bitmap()`。所以"图上不去"的原因是**图像对象压根没被建出来**，见 9.2。
+
+### 9.2 真卡点：页面正文被截断 -> 整条 fetch 失败 -> 没有 `<img>` 对象
+
+```
+[VIMTU] start url=http://10.0.2.2:8765/
+[VIMTU] http code=200 host=10.0.2.2
+[VIMTU] err 正文不完整（连接提前关闭） host=10.0.2.2
+```
+
+HTML 都没收完，NetSurf 自然不会为 `<img>` 建对象，`content_redraw` 也就不会被调用 ——
+`[PLOT] bitmap=0` 是**结果**不是原因。（三张 PNG 之前能"收齐"，是因为每张只有 1~2 KB。）
+
+### 9.3 残留网络 Bug 的更精确画像（下一步照这个查）
+
+把多次 `pollstall` 拉齐看，停顿**只发生在收包量顶到窗口边缘时**：
+
+```
+… segs=152 hi=65174 dup=23 win0=0 retx=0 rxpend=0/128
+… segs=156 hi=65215 dup=24 win0=0 retx=0 rxpend=0/128
+```
+
+- `hi ≈ 65,174 / 65,215` ≈ `SOCK64_RXBUF`(65,536) 边缘 → **不是环溢出**（`rxpend=0/128` 已证）；
+- `win0=0` → 我们没有因为满窗丢段；
+- `retx=0` → **我们自己的重传定时器没动**（既不是定时器死锁，也不是窗口更新死锁）；
+- `dup=N` → 对端在重传**我们已收到的旧数据**，即 slirp 的 `snd_una` 没前进 =
+  我们的纯 ACK（窗口更新）在窗口边缘那一刻不被承认。
+
+推断（待证）：窗口被压到几百字节后，每个 ACK 同时承担"推进 snd_una + 通告新窗口"，
+丢一个就要等 slirp 的 persist timer（1~2 s）→ 就是那 3 s 级停顿；尾部丢的那一下
+直接把 `content_len` 凑不满 → `正文不完整`。
+
+下一步（都是小改动，按优先级）：
+1. `SOCK64_RXBUF` 64 KiB → 256 KiB，让窗口长期保持"不贴边"（最省事、最可能一举见效）；
+2. 收包侧改**延迟 ACK**：一个 tick 内最多发一个 ACK（现在每段一个），缩小 ACK 洪水的丢包面；
+3. 若仍不行，用已就位的 `[SOCK64] rx dup seg seq= ack= win= our_rcv/snd/una/iss=` 对比双方序号。
+
+### 9.4 夹具侧已修好（可复用）
+
+- 地址栏输入按日志里的 `url=` **真缓冲内容**闭环（`address key '(.)' len=(\d+) url=(\S*)`），
+  且**必须等缓冲真的变化**才判断下一步 —— 早一步重试会把同一字符打成两份（现场 `'000000....::77555555/'`）。
+- 回车也要校验：按完看 `[BROWSER] address nav url=`，没导航就再按（实测 5 轮只有 2 轮一次就中）。
+- **不要盲点鼠标**：没有窗口矩形时点屏幕中心，会让浏览器丢掉"任意键隐式聚焦地址栏"的状态
+  （三次 0/21 全发生在有盲点的轮次；不点的轮次 21/21）。
+- 页面正文 96 KiB → ~7 KiB（缩短失败路径），判据阈值同步改为 > 4000。

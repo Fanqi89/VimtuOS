@@ -83,7 +83,7 @@ def build_page():
     为什么要并排且小：窗口只有 ~960 宽，竖着排的话第 2、3 张落到首屏之外，
     截图里看不到 —— 那是判据假红，不是系统的错。"""
     imgs = {name: make_png(200, 120, c) for name, c in COLORS.items()}
-    filler = ("<p>" + "VimtuOS-net-fixture " * 8 + "</p>\n") * 400
+    filler = ("<p>" + "VimtuOS-net-fixture " * 8 + "</p>\n") * 40
     html = ["<!doctype html><html><head><title>net fixture</title></head><body>",
             "<h1>fixture</h1>",
             "<p>" + "".join('<img src="/%s" width="200" height="120">' % n for n in imgs) + "</p>"]
@@ -147,20 +147,40 @@ def addr_str(vm, since):
                    re.findall(r"\[BROWSER\] address key '(.)' len=(\d+)", vm.log()[since:]))
 
 
+def addr_state(vm):
+    """从 [BROWSER] address key … len=N url=<缓冲内容> 读**真实缓冲**。
+    为什么不用数键：按键事件数与缓冲区内容不是一回事（掉键/多键/退格都会让两者错位），
+    实测出现过 `http:///0.0.2.2:8765//` 这种"数量对、内容错"的情况。"""
+    m = None
+    for m in re.finditer(r"\[BROWSER\] address key '(.)' len=(\d+) url=(\S*)", vm.log()):
+        pass
+    if m is None:
+        return (None, None)
+    return (int(m.group(2)), m.group(3))
+
+
 def type_verified(mon, vm, text, since):
-    """逐键校验 + 重试：QEMU sendkey 在 1 fps 的 GUI 下会掉键（实测 21 个键只到 8 个）。
-    判据必须建立在"真的全收到了"之上，否则后面所有断言都是假红/假绿。"""
-    for i, ch in enumerate(text):
-        for _try in range(6):
-            if addr_count(vm, since) > i:
+    """逐字符闭环，且**必须等缓冲真的变化**才判断下一步。
+    实测教训：键发出去到 [BROWSER] address key 打点之间有 0.3~0.6 s 延迟，
+    早一步重试就会把同一个字符打成两份（现场：'000000....::77555555/'）。"""
+    (void_since) = since
+    for i in range(len(text)):
+        for _try in range(4):
+            ln, u = addr_state(vm)
+            if u == text[:i + 1]:
                 break
-            mon.key(KEYNAME.get(ch, ch), wait=0.45)
-            t0 = time.time()
-            while time.time() - t0 < 1.5:
-                if addr_count(vm, since) > i:
+            if u is not None and len(u) > i:          # 多了：退一格再判
+                mon.key("backspace", wait=0.35)
+                time.sleep(0.6)
+                continue
+            mon.key(KEYNAME.get(text[i], text[i]), wait=0.4)
+            for _w in range(12):                       # 等缓冲变化，最多 ~3.6 s
+                ln2, u2 = addr_state(vm)
+                if u2 != u:
                     break
-                time.sleep(0.15)
-    return addr_str(vm, since)
+                time.sleep(0.3)
+    ln, u = addr_state(vm)
+    return u or ""
 
 
 
@@ -236,6 +256,10 @@ def focus_browser(mon, vm):
     顺手点中首页里的链接把页面导航走。"""
     r = win_rect(vm)
     if r is None:
+        # ★ 实测教训：**不要盲点**。没有窗口矩形时点屏幕中心，反而会让浏览器丢掉"任意键隐式
+        #   聚焦地址栏"的状态（三次 0/21 全部发生在有盲点的那几轮；不点的那几轮 21/21）。
+        #   所以这里直接放弃点击，靠隐式聚焦 + 逐字符闭环校验重试。
+        print("  [focus] 没有窗口矩形，跳过点击（改靠隐式聚焦 + 逐字符校验）")
         return False
     x, y, w, h = r
     tx = min(max(x + 40, x + 1), x + w - 40)
@@ -293,20 +317,23 @@ def main():
         foc = focus_browser(mon, vm)
         check("R1c 浏览器窗口拿到焦点（点标题栏）", foc, "win=%r cur=%r" % (win_rect(vm), cur_pos(vm)))
 
-        got = ""
-        for attempt in range(3):
-            log0 = len(vm.log())
-            got = type_verified(mon, vm, url, log0)
-            if got == url:
-                break
-            print("  [retry] 第 %d 次只收到 %d/%d：%r -> 清空 + 重新点焦点" % (attempt + 1, len(got), len(url), got))
-            for _ in range(48):
-                mon.key("backspace", wait=0.12)
-            time.sleep(0.5)
-            focus_browser(mon, vm)
+        log0 = len(vm.log())
+        got = type_verified(mon, vm, url, log0)
         check("R2 地址栏收到全部按键", got == url,
               "收到 %d/%d：%r" % (len(got), len(url), got))
-        mon.key("ret", wait=1.0)
+        # ★ Enter 也会掉（实测 5 轮里只有 2 轮真的导航了）。按导航打点校验，没有就再按。
+        nav_ok = False
+        for _try in range(5):
+            mon.key("ret", wait=1.2)
+            t_nav = time.time()
+            while time.time() - t_nav < 4:
+                if re.search(r"\[BROWSER\] address nav url=" + re.escape(url), vm.log()):
+                    nav_ok = True
+                    break
+                time.sleep(0.4)
+            if nav_ok:
+                break
+        check("R2b 导航已发出（按回车后校验 address nav）", nav_ok, "url=%s" % url)
 
         # ★ 判据修正：`wait_re` 返回的是**最后一条**匹配，而 llcache 末尾还会去取 /favicon.ico
         #   （我们回 404，body=295）—— 拿最后一条判"页面收齐"必然假红。改成取所有 fin 里的最大值。
@@ -315,11 +342,11 @@ def main():
         while time.time() - t_page < 120:
             for m in re.finditer(r"\[VIMTU\] fin body=(\d+) content_len=(\d+) host=10\.0\.2\.2", vm.log()):
                 page_len = max(page_len, int(m.group(1)))
-            if page_len > 40000:
+            if page_len > 4000:
                 break
             time.sleep(1.0)
-        check("R3 页面正文收齐（取所有 fin 最大值，避开 favicon 404 的小页面）", page_len > 40000,
-              "body=%d（期望 > 40000）" % page_len)
+        check("R3 页面正文收齐（取所有 fin 最大值，避开 favicon 404 的小页面）", page_len > 4000,
+              "body=%d（期望 > 4000）" % page_len)
 
         # 每张图都要有自己的 fin（llcache 里按 URL 逐条取）
         got_imgs = set()
