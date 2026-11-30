@@ -38,6 +38,16 @@ int64_t drm64_events_read64(int pid, void* buf, uint64_t len) __attribute__((wea
 int     drm64_events_pending64(int pid) __attribute__((weak));
 int     proc64_current_pid64() __attribute__((weak));
 
+#include "vfs64.h"     // ★ v6：fd_file_max64() 要读**当前卷**的单文件上限
+// ★ v6：当前卷的单文件上限。为什么需要这一层：上限现在是**按卷**的
+//   （v6 = 512 MiB / v3-v5 = 8 MiB / v2 = 67584），而 FD 层以前拿编译期常量拦人 ——
+//   那样 v6 卷的 512 MiB 会在系统调用这一层就被挡回去，文件系统根本收不到请求。
+//   未挂载（值为 0）时退回编译期上限，避免"0"把一切写操作都拦掉。
+static uint32_t fd_file_max64() {
+    const uint32_t m = vfs64_max_file_bytes64();
+    return (m != 0u) ? m : (uint32_t)FD64_FILE_MAX;
+}
+
 // ==================== 对象 ====================
 #define FD64_KIND_FREE 0
 #define FD64_KIND_FILE 1
@@ -1008,7 +1018,8 @@ int fd64_write64(int fd, const void* buf, int len) {
     const uint64_t if_save = dbg64_irq_save64();
     fd64_refresh64(of);
     if (of->append) of->off = of->size;                        // ★ O_APPEND：每次写都定位到末尾
-    if (of->off > FD64_FILE_MAX || (uint32_t)len > (FD64_FILE_MAX - of->off)) {
+    const uint32_t file_max64 = fd_file_max64();          // ★ v6：按卷上限（v6 = 512 MiB）
+    if (of->off > file_max64 || (uint32_t)len > (file_max64 - of->off)) {
         dbg64_irq_restore64(if_save);
         return -FD64_EFBIG;                                    // 超出单文件上限：路径层也会拒（双保险）
     }
@@ -1055,7 +1066,7 @@ int fd64_lseek64(int fd, int64_t off, int whence) {
     else if (whence == FD64_SEEK_END) base = (int64_t)of->size;
     else return -FD64_EINVAL;
     const int64_t nv = base + off;                              // ★ 64 位算术（不回绕）
-    if (nv < 0 || nv > (int64_t)FD64_FILE_MAX) return -FD64_EINVAL;
+    if (nv < 0 || nv > (int64_t)fd_file_max64()) return -FD64_EINVAL;   // ★ v6：按卷上限
     of->off = (uint32_t)nv;
     return (int)nv;
 }
@@ -1092,7 +1103,7 @@ int fd64_truncate64(int fd, uint32_t len) {
     if (of->kind == FD64_KIND_DIR) return -FD64_EISDIR;
     if (of->kind != FD64_KIND_FILE) return -FD64_ESPIPE;
     if (!of->writable) return -FD64_EBADF;                    // 以只读方式打开的 fd 不能截断
-    if (len > FD64_FILE_MAX) return -FD64_EFBIG;
+    if (len > fd_file_max64()) return -FD64_EFBIG;                     // ★ v6：按卷上限
     const uint64_t if_save = dbg64_irq_save64();
     const int rc = fs64_truncate64(of->vol, of->path, len);
     if (rc == 0) of->size = len;
@@ -1784,7 +1795,7 @@ int fd64_selftest64() {
     dbg64_str("[FD64] selftest table=");
     dbg64_dec((uint64_t)FD64_MAX);
     dbg64_str(" file_max=");
-    dbg64_dec((uint64_t)FD64_FILE_MAX);
+    dbg64_dec((uint64_t)fd_file_max64());       // ★ v6：打的是**当前卷**的上限
     dbg64_str(" tables=");
     dbg64_dec((uint64_t)FD64_TABLE_MAX);
     dbg64_str(" opens=");

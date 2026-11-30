@@ -64,12 +64,16 @@
 //   [FD64] selftest PASS / [FD64] selftest FAIL mask=<n>
 #pragma once
 #include <stdint.h>
+#include "proc64.h"   // 只为拿 PROC64_MAX：fd 表池容量必须**派生**自进程表容量（见下面 FD64_TABLE_MAX）。
+                      // 无循环依赖：proc64.h 只前向声明 `struct FdTable64;`，从不 include 本文件。
 // ★ A4-2a：**槽号 = fd 号**（0..31）。0/1/2 是标准流槽（默认空 = 由 syscall64 认的控制台语义）；
 //   自动分配新 fd 时从 FD64_STDIO_MAX(3) 起，所以 0/1/2 只会被显式 dup2 占用。
 #define FD64_MAX        32u          // 每张 fd 表的槽位数（= 最大 fd 号 + 1）
 #define FD64_STDIO_MAX  3u           // 标准流槽数（0 = stdin / 1 = stdout / 2 = stderr）
 #define FD64_TTY_PATH   "/dev/console"   // ★ 最小"控制台 tty"对象的路径（"/dev/tty" 也认）
-#define FD64_TABLE_MAX  20u          // fd 表池（16 进程 + 内核表 + 余量）
+// 为什么派生而不是写死：一张 fd 表**每进程一张**（proc64_create64 取不到表就建不了进程），
+// 进程表 16 -> 128 之后写死 20 会让第 20 个进程起不来。+8 = 内核表 + 余量（早期任务 / 临时表）。
+#define FD64_TABLE_MAX  (PROC64_MAX + 8u)   // fd 表池 = 每进程一张 + 内核表 + 8 张余量
 #define FD64_OPEN_MAX   64u          // OpenFile64 对象池（引用计数，不按进程复制）
 #define FD64_PIPE_MAX   8u           // pipe 对象池（每条 FD64_PIPE_BYTES = 4096 B 环形缓冲，静态 32 KB）
 #define FD64_PIPE_BYTES 4096u        // ★ pipe 容量（POSIX PIPE_BUF = 4096 B；读/写默认**阻塞**，见文件头）

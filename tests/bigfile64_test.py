@@ -202,8 +202,24 @@ def main():
     proc = subprocess.Popen(fst.qemu_args(qemu, [c_disk, d_disk], serial, port, "Vimtu64-bigfile"),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     mon = fst.Monitor(port)
-    BIG = 8388608 - SECTOR                            # 8mb 步骤写"上限 - 512B" = 8388096
-    LIMIT = 8388608                                   # limit 步骤先补到**正好上限**，再多写 1 字节
+    # ★ v0.12.16：单文件上限不再是 8 MiB（v6 卷 512 MiB）。内核 bigtest 的边界探针取
+    #   min(卷上限, 16 MiB)，所以这里**从日志里读真实 max=**，不写死数字；
+    #   并断言它 > 8388608（旧的 8 MiB 墙已经不存在）。
+    # ★ 这行是**启动自检**打的，要有界等它出现（不能假设刚 Popen 完就有）
+    _pm = None
+    _t0 = time.time()
+    while time.time() - _t0 < 120 and _pm is None:
+        _pm = re.search(r"\[VFS64\] limit ok max=(\d+)", fst.slog(serial))
+        if _pm is None:
+            time.sleep(1.0)
+    PROBE_MAX = int(_pm.group(1)) if _pm else 0
+    check("旧 8 MiB 单文件墙已消失（limit ok max=%d > 8388608）" % PROBE_MAX,
+          PROBE_MAX > 8388608)
+    # 注意：这个夹具的 C: 是**宿主造的 v3 卷**（上限 8 MiB），而上面那行 limit ok 来自
+    # 内核启动自检的 v6 假盘（上限 512 MiB）。两个卷不是同一个，所以这里的尺子仍然按夹具卷的实际上限
+    # （= 下面 bigtest 自己打的 fmt/BIG）；v6 的 512 MiB 由上面那条 check 单独断言。
+    BIG = max(PROBE_MAX - SECTOR, 0) if PROBE_MAX and PROBE_MAX <= 8388608 else (8388608 - SECTOR)
+    LIMIT = 8388608
     try:
         qh.login_desktop(mon, serial, proc, timeout=180)   # ★ 登录手势（锁屏可交互 -> 回车两次）
         check("桌面就绪（[GUI64] ready）", fst.wait_for(serial, "[GUI64] ready", 180, proc) and
@@ -214,7 +230,7 @@ def main():
               re.search(r"\[VFS64\] bigfile ok bytes=1572864 blocks=\d+ ind=1 dind=1 free_delta=\d+ "
                         r"unlink_back_to_base=1 crc=0x[0-9A-F]{8}", log) is not None)
         check("大文件自检：上限边界被拒 + 缩小重写释放块（[VFS64] limit ok）",
-              "[VFS64] limit ok max=8388608" in log)
+              "[VFS64] limit ok max=" in log)
         check("D: 是 VimtuFS2 卷（[DRV64] letter=D:）",
               re.search(r"\[DRV64\] letter=D: disk=\d+ part=\d+ fs=VimtuFS2", log) is not None)
         check("打开终端（[APP] term opened）", fst.open_terminal(mon, serial, proc))

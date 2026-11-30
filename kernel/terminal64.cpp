@@ -2058,7 +2058,13 @@ static bool cmd_bigtest(TerminalState* ts, const char* arg) {
     if (st_eq(mode, "copy")) return cmd_bigtest_copy(ts, (arg && arg[0]) ? arg + 4 : "");
     if (fs64_is_readonly64(-1)) { ts_puts(ts, "bigtest: read-only volume (FAT32)\n"); return false; }
     const uint32_t MB1 = 1024u * 1024u;
-    const uint32_t BIG = VFS64_MAX_FILE_BYTES - VFS64_BLOCK_BYTES;      // 上限 - 512B
+    // ★ v0.12.16：上限现在是按卷的（v6 = 512 MiB）。这一步的目的是"跨二级间接块"，
+    //   所以探针上限取 min(卷上限, 16 MiB)（与下面 limit 阶段同一口径）：
+    //   16 MiB 已经跨过旧的 8 MiB 墙，在 QEMU 里还能跑完；写 512 MiB 要几十分钟。
+    const uint32_t vol_max_big = vfs64_max_file_bytes64();
+    const uint32_t probe_max_big = (vol_max_big != 0u && vol_max_big < (16u * 1024u * 1024u))
+                                 ? vol_max_big : (16u * 1024u * 1024u);
+    const uint32_t BIG = probe_max_big - VFS64_BLOCK_BYTES;    // 探针上限 - 512B
     // 「文件管理器里的大小显示」：用的是 explorer64.cpp 的 fmt_bytes64（图标/详细视图 + 属性面板同一份）
     {
         char s1[24], s2[24];
@@ -2140,7 +2146,13 @@ static bool cmd_bigtest(TerminalState* ts, const char* arg) {
         // 两次写之后都要验：大小没变、整文件内容仍逐字节等于模式（"不产生半截文件"）。
         ts_puts(ts, "bigtest limit: grow to exactly the 8 MiB cap, then 1 byte more (must be refused)\\n");
         Fs64Stat64 st;
-        const uint32_t MAXB = VFS64_MAX_FILE_BYTES;
+        // ★ v6：上限现在是**按卷**的（v6 = 512 MiB）。写满 512 MiB 在 QEMU/IDE 上要几十分钟，
+        //   所以 bigtest 的 limit 阶段只探到 min(卷上限, 64 MiB)：探针的目的是"边界被拒 + 不留半截"，
+        //   不是把整卷写满。日志里如实打出这次用的是哪个上限（probe_max=）。
+        const uint32_t vol_max = vfs64_max_file_bytes64();
+        //   探针上限取 min(卷上限, 16 MiB)：16 MiB 已经**越过旧的 8 MiB 墙**，
+        //   而在 QEMU/IDE 上仍在分钟级（写 512 MiB 要几十分钟，不可测）。
+        const uint32_t MAXB = (vol_max != 0u && vol_max < (16u * 1024u * 1024u)) ? vol_max : (16u * 1024u * 1024u);
         if (fs64_stat64(-1, "/big8.bin", &st) != 0) {
             ts_puts(ts, "  /big8.bin missing (run 'bigtest 8mb' first)\\n");
             fails |= 4;

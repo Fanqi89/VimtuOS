@@ -5,13 +5,13 @@
 没有一行 Linux / Windows / BSD 内核代码。引导扇区、内核、文件系统、合成器、包管理器、验收脚本
 全部为本仓库原创；桌面、终端、文件管理器、应用商店都能真的用，改的东西重启还在。
 
-`版本 0.12.1` · `x86_64 长模式（纯 64 位，无 32 位兼容层）` · `GPL-3.0` · `C/C++ + Rust + NASM + Python`
+`版本 0.12.15` · `x86_64 长模式（纯 64 位，无 32 位兼容层）` · `GPL-3.0` · `C/C++ + Rust + NASM + Python`
 
 | 项目 | 当前值（可复核） |
 |---|---|
-| 系统内核映像 | **3,575,808 B**（`build64/kernel64_os.bin`），硬闸门 **15 MiB = 15,728,640 B**（`kernel/memlayout64.h:69`） |
+| 系统内核映像 | **3,649,744 B**（`build64/kernel64_os.bin`），硬闸门 **15 MiB = 15,728,640 B**（`kernel/memlayout64.h:69`） |
 | 能力清单 | **110 项，完成 110 / 部分 0 / 未做 0**（`py -3 tests/status_report.py`） |
-| 验收脚本 | `tests/` 下 **160** 个 Python 脚本，其中 **151** 个是 `*_test.py` 验收脚本、**101** 个走统一的 `RESULT: PASS/FAIL` 门禁 |
+| 验收脚本 | `tests/` 下 **163** 个 Python 脚本，其中 **154** 个是 `*_test.py` 验收脚本、**106** 个走统一的 `RESULT: PASS/FAIL` 门禁 |
 | 引导 | BIOS 两阶段（512 B MBR Stage-1 → 32 KB Stage-2 窗口）+ UEFI 两段式（PE32+ 桩 → 平铺长模式引导器），**两条都实测** |
 | 内核安全层 | KPTI 双页表 + SMEP + SMAP + WP 全开（CPU 支持时），不支持则**如实降级并打点** |
 | 文件系统 | 原生 **VimtuFS2 v5**（日志 / 配额 / ACL / 快照四特性为格式级能力） |
@@ -60,7 +60,9 @@ VimtuOS 的目标不是"教学玩具"，而是一个**能当日常系统用**的
 |---|---|---|
 | **[VimtuOS 系统介绍](docs/VimtuOS系统介绍.md)** | 架构白皮书：内存布局、引导链、ABI、子系统边界 | 第一次接触这个项目 |
 | **[项目状态总览](docs/项目状态总览.md)** | 逐项能力台账（含每条断言与串口证据原文） | 想知道"到底做到哪一步" |
-| **[开发历程](docs/开发历程.md)** | 从 P1 到 v0.12.1 的完整决策与踩坑记录 | 想知道"为什么这么设计" |
+| **[VimtuFS2 v6 与 128 进程](docs/handover/HANDOVER_v01215_debt_vfs6_proc128.md)** | 单文件上限 8 MiB -> **512 MiB**（三级间接块 `t_ind`）、进程/任务表 16 -> **128** 的实现与实测 | 关心"能塞多大文件/能开多少进程" |
+| **[第三方审计报告 v0.12.11](docs/审计报告_v0.12.11.md)** | 509 条逐项核查（217 Support / 292 Unsupport），含硬边界与文档对账 | 想知道"哪些是真做不到" |
+| **[开发历程](docs/开发历程.md)** | 从 P1 到 v0.12.15 的完整决策与踩坑记录 | 想知道"为什么这么设计" |
 | **[混合驱动架构](docs/混合驱动架构.md)** | Ring 0 控制器 / Ring 3 协议的切分契约 | 想理解本项目的独创部分 |
 | **[用户态驱动框架](docs/用户态驱动框架.md)** | 零拷贝通道、共享环、心跳、监督重启的 ABI | 想写一个 Ring 3 驱动 |
 | **[内核边界与架构规则](docs/内核边界与架构规则.md)** | 什么能进内核、什么必须出去（含 15 MiB 预算规则） | 提交代码之前 |
@@ -95,7 +97,7 @@ VimtuOS 的目标不是"教学玩具"，而是一个**能当日常系统用**的
 | `ML64_KERNEL_SECTORS` | `30,720` 扇区 = **15,728,640 B（15 MiB）** | `kernel/memlayout64.h:69`（唯一真源） |
 | `ML64_KERNEL_LBA` | `65`（= 1 + Stage-2 的 64 扇区） | `memlayout64.h:65` |
 | `ML64_RAW_SECTORS` | `1,799`（原始区：演示 blob + 中文面字体 + 图标包） | `memlayout64.h:81` |
-| 当前实际占用 | **3,575,808 B**（占容量 22.7%） | `build64/kernel64_os.bin` |
+| 当前实际占用 | **3,649,744 B**（占容量 23.2%） | `build64/kernel64_os.bin` |
 
 - 这个数字派生到三条独立闸门：`build64.sh` 的构建期断言、`tools/kernel_size_report.py` 的上限、
   `tests/a42a64_test.py` 的判据 —— **只有一份定义**，改一处三方一起动。
@@ -163,15 +165,15 @@ VimtuOS 的目标不是"教学玩具"，而是一个**能当日常系统用**的
 
 ## 四、质量保障与自动化测试
 
-> **VimtuOS 具备极高的工程严谨性：内置 151 个独立验收脚本，覆盖引导、内存、VFS、Ring 3 驱动、
+> **VimtuOS 具备极高的工程严谨性：内置 154 个独立验收脚本，覆盖引导、内存、VFS、Ring 3 驱动、
 > 图形栈、安装器、三生态加载等全部核心模块 —— 每一条断言都有串口打点、像素判据或宿主侧独立解析支撑。**
 
 | 指标 | 数值 | 怎么数出来的 |
 |---|---|---|
 | 登记能力项 | **110**（完成 110 / 部分 0 / 未做 0） | `py -3 tests/status_report.py` |
-| 验收脚本 | **151**（`tests/*_test.py`） | `(Get-ChildItem tests -Filter *_test.py).Count` |
-| 统一门禁格式 | **101** 个脚本输出 `RESULT: PASS\|FAIL` | 全目录 `Select-String 'RESULT:'` |
-| 测试代码量 | **78,224 行**（其中非空 70,131 行；`tests/*.py` 共 160 个文件） | 逐文件统计 `tests/*.py` 行数 |
+| 验收脚本 | **154**（`tests/*_test.py`） | `(Get-ChildItem tests -Filter *_test.py).Count` |
+| 统一门禁格式 | **106** 个脚本输出 `RESULT: PASS\|FAIL` | 全目录 `Select-String 'RESULT:'` |
+| 测试代码量 | **79,405 行**（其中非空 71,165 行；`tests/*.py` 共 163 个文件） | 逐文件统计 `tests/*.py` 行数 |
 
 **这套体系的三条纪律**（比脚本数量更重要）：
 
@@ -233,7 +235,7 @@ py -3 tests/<模块>_test.py              # 单跑一条
 - **VimtuFS2 v5**（新格式化产出）：目录树、权限（uid/gid/mode）、mtime、kind、符号链接（最多 8 层）+
   **四个格式级特性**：元数据日志 / 配额 / ACL / 只读快照（默认全部关闭，按卷头位开启）。
   v4 旧卷仍可挂载读写，可 `vfs64_migrate64` 就地升 v5（不需要搬数据）。
-- **ext4**：读 + 写在 **Ring 3 服务**里（`user/drivers/ext4svc.c`），内核不解析 ext4，只发反向 RPC。
+- **ext4**：**只读**。解析在 **Ring 3 服务**里（`user/drivers/ext4svc.c`），内核不解析 ext4，只发反向 RPC；卷类型是 `FS64_KIND_EXT4R`（R = readonly），VFS 层写入口一律 `-EROFS`。（写方向只在 Ring 3 驱动通道实验 `tests/drv64_test.py` 里验证过，不是文件系统可写。）
   只支持 extents（`depth ≤ 1`），无 `metadata_csum`、无 journal 重放、无 `STATFS`。
 - **FAT32**：只读浏览（含 VFAT 长名）+ **U 盘可写**（新建/覆盖/建目录/删除/截断 + 写后读回校验）。
 - **ISO9660**：安装介质按真 ISO9660 主卷描述符识别。
@@ -352,7 +354,7 @@ py -3 tests/<模块>_test.py              # 单跑一条
 - **无 Secure Boot 签名验证**、**无无线网卡**（802.11/WPA）、**无输入法（中文 IME）**、
   **无硬件视频解码**、**无 S3/S4 休眠**、**无内核模块加载**（单体内核）、**W^X 非全局强制**（只对部分程序用链接脚本 + 构建断言保证）。
 - **包管理边界**：只解析一层依赖、`update` 只比对提示不自动升级；带 `preinst/postinst` 的 `.deb` 整包拒绝。
-- **性能项**：ATA 单扇区读约 13 ms（QEMU 上本该是微秒级）；首次挂载 100 GiB 卷要读完 26 MB 位图（约 36 s）；inode 上限仍是 512。
+- **性能项**：ATA 单扇区读约 13 ms（QEMU 上本该是微秒级）；首次挂载 100 GiB 卷要读完 26 MB 位图（约 36 s）；inode 上限 **2048**（`kernel/vfs64.h:198` 的 `VFS64_MAX_INODES`；旧卷 inon=512 仍可挂载）。
 
 ---
 
@@ -399,7 +401,7 @@ Vimtu64/
 │   ├── apps/                  示例与夹具程序（hello / libctest / dynhello / wlclient …）
 │   └── …
 │
-├── tests/                     ★ 160 个 Python 脚本（151 个 *_test.py，78,224 行）
+├── tests/                     ★ 163 个 Python 脚本（154 个 *_test.py，79,405 行）
 ├── tools/                     构建期工具：造卷 / 打包 / LBA 回填 / 宿主侧交叉校验（pe_crosscheck.py）
 ├── third_party/               musl / busybox / lua / tcc / make / micropython / lzma / stb
 ├── gui_rs/                    Rust 设计 Token 生成器（颜色 / 圆角 / 间距 / 动效）
@@ -449,7 +451,7 @@ bash build64.sh          # 10~15 分钟；0 error 才算过
 | `vimtu64-64.iso` | 三合一安装盘（BIOS 光盘 + UEFI 光盘 + hybrid U 盘）≈ 93.5 MB |
 | `vimtu64-64.img` | 安装介质裸盘镜像 ≈ 42.7 MB |
 | `vimtu64-64-disk.img` | **日常数据盘**（只在不存在时从 sysdisk 初始化一次，重建**不覆盖**） |
-| `build64/kernel64_os.bin` | 系统内核（当前 3,575,808 B） |
+| `build64/kernel64_os.bin` | 系统内核（当前 3,649,744 B） |
 | `build64/kernel64.bin` | 安装程序内核（带 `-DVIMTU_INSTALLER_MEDIA`） |
 
 > 三块盘别混：`vimtu64-64.img` 是**安装介质**（单盘启动会进安装向导）、`build64/sysdisk.img` 是**构建产物**

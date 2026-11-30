@@ -11,6 +11,9 @@
 #include "usermode64.h"     // user64_range_ok64 / user64_exit_to_kernel64
 #include "debug64.h"        // dbg64_*（串口打点）
 #include "iso64.h"          // ★ v0.12.0：SMAP（往用户页投递信号帧要开窗）
+#include "proc64.h"         // 只为 PROC64_MAX：kill(-pgid)/kill(-1) 的扫描上界必须跟着进程表走
+                            // （为什么可以 include：proc64.h 的声明与下面那组弱声明逐字一致，clang 保留
+                            //  先声明的 weak 链接 —— 实测 nm 显示未定义符号仍是 "w"，安装介质内核照旧解析不到）
 
 // ==================== proc64 侧的弱引用（安装介质内核里为 0）====================
 // ★ 弱符号：这些函数是 C++ 名字，声明必须与 kernel/proc64.h 逐字一致（否则名字对不上，
@@ -489,7 +492,7 @@ int64_t sig64_sys_kill64(int pid, int sig) {
     }
     if (!proc64_proc_pid_at64) return -38;                // 没有进程表（安装介质内核）
     int n = 0;
-    for (int i = 0; i < 16; i++) {                        // PROC64_MAX
+    for (int i = 0; i < PROC64_MAX; i++) {                // 进程表槽数（原来是裸 16 -> 17..128 号进程收不到组信号）
         const int p = proc64_proc_pid_at64(i);
         if (p <= 0) continue;
         const int pg = proc64_pgid_of64 ? proc64_pgid_of64(p) : p;

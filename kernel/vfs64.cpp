@@ -101,6 +101,9 @@ static const uint32_t VFS_I4_MODE   = 79;    // u16 类型位 + 权限位（S_IF
 //   xattr_blk（ACL/xattr 块号；0 = 没有）与 snap_flags（快照标记）。其余 [89,124) 仍必须全 0。
 static const uint32_t VFS_I5_XATTR  = 81;    // u32 xattr 块号（仅 v5 + ACL 特性时可非 0）
 static const uint32_t VFS_I5_SNAPF  = 85;    // u32 快照标记（仅 v5 + SNAPSHOT 特性时可非 0）
+// ★ v6：保留区再取 4 字节做**三级间接块指针**（v5 卷这 4 字节必须为 0 -> 上限仍是 8 MiB）。
+//   放在 89 是刻意的：v5 的 [89,124) 本来就要求全 0，所以 v6 的字段正好落在"旧卷的空位"上。
+static const uint32_t VFS_I6_TIND   = 89;    // u32 三级间接块（0 = 没有；仅 v6 卷存在）
 static const uint32_t VFS_I4_RSVD3  = 81;    // v4 的保留区起点 [81,124) 必须全 0（旧卷口径不变）
 // v2 的名字/CRC：
 static const uint32_t VFS_I2_NAME   = 32;    // 28B 名字（只用前 27）
@@ -125,26 +128,34 @@ struct Vfs64Layout {
     uint32_t mode_off;         // ★ P4：mode 偏移（0 = 没有）
     uint32_t xattr_off;        // ★ v0.9.28（v5）：xattr 块号偏移（0 = 该版本没有这两个字段）
     uint32_t snapf_off;        // ★ v0.9.28（v5）：快照标记偏移（0 = 没有）
+    uint32_t tind_off;         // ★ v6：三级间接块指针偏移（0 = 该版本没有这一层 -> 单文件 8 MiB）
 };
 static constexpr Vfs64Layout VFS_LAY_V2 = { VFS64_VERSION_V2, 64u,  8u,
                                             VFS_I2_NAME, VFS64_NAME_MAX_V2, 0u, 0u, 0u, VFS_I2_CRC, 0u,
-                                            0u, 0u, 0u, 0u, 0u };
+                                            0u, 0u, 0u, 0u, 0u, 0u };
 // v3：与 v4 **inode 大小/每块个数/名字/CRC 全同**，只有权限三字段缺失（保留区是 [75,124)）
 static constexpr Vfs64Layout VFS_LAY_V3 = { VFS64_VERSION_V3, 128u, 4u,
                                             VFS_I3_NAME, VFS64_NAME_MAX, VFS_I3_MTIME, VFS_I3_NLINK,
                                             VFS_I3_KIND, 124u, VFS_I3_DIND,
-                                            0u, 0u, 0u, 0u, 0u };
+                                            0u, 0u, 0u, 0u, 0u, 0u };
 // v4：**旧卷**（仍可挂载读写；权限字段在 75/77/79；保留区 [81,124) 必须全 0；没有特性扩展头）
 static constexpr Vfs64Layout VFS_LAY_V4 = { VFS64_VERSION_V4, 128u, 4u,
                                             VFS_I3_NAME, VFS64_NAME_MAX, VFS_I3_MTIME, VFS_I3_NLINK,
                                             VFS_I3_KIND, 124u, VFS_I3_DIND,
-                                            VFS_I4_UID, VFS_I4_GID, VFS_I4_MODE, 0u, 0u };
+                                            VFS_I4_UID, VFS_I4_GID, VFS_I4_MODE, 0u, 0u, 0u };
 // v5：**当前格式化产出**。与 v4 的唯一差别 = 保留区前 8 字节变成 xattr_blk + snap_flags
 //     （只在对应特性位打开时才允许非 0）→ 所以 v4 卷**不需要搬数据**就能迁到 v5（见 vfs64_migrate64）。
-static constexpr Vfs64Layout VFS_LAY_V5 = { VFS64_VERSION,    128u, 4u,
+static constexpr Vfs64Layout VFS_LAY_V5 = { VFS64_VERSION_V5, 128u, 4u,
                                             VFS_I3_NAME, VFS64_NAME_MAX, VFS_I3_MTIME, VFS_I3_NLINK,
                                             VFS_I3_KIND, 124u, VFS_I3_DIND,
-                                            VFS_I4_UID, VFS_I4_GID, VFS_I4_MODE, VFS_I5_XATTR, VFS_I5_SNAPF };
+                                            VFS_I4_UID, VFS_I4_GID, VFS_I4_MODE, VFS_I5_XATTR, VFS_I5_SNAPF, 0u };
+// v6：**当前格式化产出**。与 v5 的唯一差别 = 偏移 89 的 u32 t_ind（三级间接块）→ 单文件 512 MiB。
+//     v5 卷的 [89,124) 必须全 0，所以 v6 的字段没有挤占任何既有字节（老卷读进来 t_ind 恒为 0）。
+static constexpr Vfs64Layout VFS_LAY_V6 = { VFS64_VERSION,    128u, 4u,
+                                            VFS_I3_NAME, VFS64_NAME_MAX, VFS_I3_MTIME, VFS_I3_NLINK,
+                                            VFS_I3_KIND, 124u, VFS_I3_DIND,
+                                            VFS_I4_UID, VFS_I4_GID, VFS_I4_MODE, VFS_I5_XATTR, VFS_I5_SNAPF,
+                                            VFS_I6_TIND };
 
 static_assert(VFS64_BLOCK_BYTES == VFS64_SECTOR_BYTES, "块就是扇区（vfs64_format 也按这个算几何）");
 static_assert(VFS64_INODES_PER_BLK * VFS64_INODE_BYTES == VFS64_BLOCK_BYTES, "v3/v4：每块必须正好 4 个 inode");
@@ -168,9 +179,14 @@ static_assert(VFS_LAY_V4.uid_off == VFS64_INO_UID_OFF && VFS_LAY_V4.gid_off == V
 static_assert(VFS_LAY_V5.mode_off == VFS_LAY_V4.mode_off && VFS_LAY_V5.crc_off == VFS_LAY_V4.crc_off,
               "★ v5 与 v4 的 inode 前 81 字节必须完全同形（这是 v4->v5 免搬数据迁移的前提）");
 static_assert(VFS64_L2_FIRST_BLOCK == 132u, "第一个走二级间接的 fs 块必须是 132（4 直接 + 128 一级）");
-static_assert(VFS64_MAX_MAP_BLOCKS == 16516u, "映射能力 = 4 + 128 + 128*128");
-static_assert(VFS64_MAX_FILE_BYTES == 8388608u, "★ 单文件上限 = 8 MiB（16384 块）");
+static_assert(VFS64_MAX_MAP_BLOCKS == 2113668u, "映射能力 = 4 + 128 + 128*128 + 128*128*128");
+static_assert(VFS64_MAX_FILE_BYTES == 536870912u, "★ v6 单文件上限 = 512 MiB（1,048,576 块）");
 static_assert(VFS64_MAX_FILE_BYTES <= VFS64_MAX_MAP_BLOCKS * VFS64_BLOCK_BYTES, "上限不能超过映射能力");
+static_assert(VFS64_MAX_FILE_BYTES_V5 == 8388608u, "v3/v4/v5 卷的单文件上限仍是 8 MiB（没有 t_ind）");
+static_assert(VFS64_L3_FIRST_BLOCK == 16516u, "三级间接区的第一个 fs 块 = 4 + 128 + 128*128");
+static_assert(VFS_I6_TIND >= 89u && VFS_I6_TIND + 4u <= 124u, "v6 的 t_ind 必须落在 [89,124) 的保留区里");
+static_assert(VFS_LAY_V6.tind_off == VFS_I6_TIND, "v6 的 t_ind 偏移必须与 VFS_I6_TIND 一致");
+static_assert(VFS_LAY_V5.tind_off == 0u && VFS_LAY_V4.tind_off == 0u, "★ v5/v4 没有 t_ind（上限仍是 8 MiB 的依据）");
 static_assert(VFS64_MAX_FILE_BYTES_V2 == 67584u, "v2 卷上限 = 4 + 128 块（与 vfs64.h 的描述一致）");
 static_assert(VFS_O_CRC + 4u <= VFS64_SECTOR_BYTES, "超级块 CRC 必须落在扇区 0 内");
 
@@ -388,9 +404,19 @@ static uint8_t  g_l3[VFS64_SECTOR_BYTES];             // 二级间接块里"当�
 static uint32_t g_rm_ind[VFS64_INDIRECT_PTRS];        // 只读路径：一级间接块的 128 个块号
 static uint32_t g_rm_dind[VFS64_INDIRECT_PTRS];       // 只读路径：二级间接块的 128 个子块号
 static uint32_t g_rm_child[VFS64_INDIRECT_PTRS];      // 只读路径：当前子块的 128 个块号
+// ★ v6：三级间接块的三层（t1 = inode->t_ind 那块；t2 = 它指的第 a 项；t3 = t2 指的第 b 项）
+static uint8_t  g_t1[VFS64_SECTOR_BYTES];             // t_ind 镜像（128 个 t2 块号）
+static uint8_t  g_t2[VFS64_SECTOR_BYTES];             // 二级间接块镜像（128 个 t3 块号）
+static uint8_t  g_t3[VFS64_SECTOR_BYTES];             // 一级间接块镜像（128 个数据块号）
+static uint32_t g_rm_t1[VFS64_INDIRECT_PTRS];         // 只读路径：t_ind 的 128 个块号
+static uint32_t g_rm_t2[VFS64_INDIRECT_PTRS];         // 只读路径：当前 t2 的 128 个块号
+static uint32_t g_rm_t3[VFS64_INDIRECT_PTRS];         // 只读路径：当前 t3 的 128 个块号
 // 本次操作**新分配**的块号（失败回滚用）。上限 = 映射能力 + 间接块数 + 余量：
 // 一次调用最多把整个文件链建起来（write_stream 整文件重写），所以按最坏情况开表。
-static uint32_t g_newblk[VFS64_MAX_MAP_BLOCKS + VFS64_DIND_CHILDREN + 16u];
+// ★ v6：这张表按"一次操作最多能新分配多少块"开，而不是按映射能力（2.1M 块 = 8.4 MiB BSS）。
+//   一次操作的上限 = 单文件上限 1,048,576 块数据 + 间接块（每 64 块数据约 1 个指针块，取 1/64 余量）。
+static const uint32_t VFS64_NEWBLK_MAX = VFS64_MAX_FILE_BLOCKS + (VFS64_MAX_FILE_BLOCKS / 64u) + 64u;
+static uint32_t g_newblk[VFS64_NEWBLK_MAX];
 static uint32_t g_newn = 0;
 static int      g_ino_cache_slot  = -1;               // ★ 缓存键 = (slot, drive, **卷起始 LBA**) + 窗口区间
 static int      g_ino_cache_drive = -1;
@@ -966,7 +992,8 @@ static int sb_verify(const uint8_t* sb, Vfs64SbGeo* geo) {
     if (rd32(sb + VFS_O_CRC) != crc32_64(sb, VFS_SB_CRC_LEN)) return SB_ERR_CRC;
     const uint32_t ver = rd32(sb + VFS_O_VERSION);
     const Vfs64Layout* lay = nullptr;
-    if (ver == VFS64_VERSION)             lay = &VFS_LAY_V5;    // ★ 当前格式化产出
+    if (ver == VFS64_VERSION)             lay = &VFS_LAY_V6;    // ★ v6：有 t_ind（单文件 512 MiB）
+    else if (ver == VFS64_VERSION_V5)     lay = &VFS_LAY_V5;    // v5：xattr/快照，无 t_ind（单文件 8 MiB）
     else if (ver == VFS64_VERSION_V4)     lay = &VFS_LAY_V4;    // 旧卷（仍可挂载读写，可迁移到 v5）
     else if (ver == VFS64_VERSION_V3)     lay = &VFS_LAY_V3;
     else if (ver == VFS64_VERSION_V2)     lay = &VFS_LAY_V2;
@@ -1564,7 +1591,11 @@ int vfs64_migrate64() {
     wr32(sb + VFS_O_CRC, crc32_64(sb, VFS_SB_CRC_LEN));   // 主 CRC 覆盖 [0,60)，版本号在里面
     if (sb[VFS_O_SIG] != 0x55 || sb[VFS_O_SIG + 1] != 0xAA) return -1;
     if (!dev_write(g_start, 1, sb)) return -1;
-    g_lay = &VFS_LAY_V5;
+    // ★ v6：迁移目标必须是**当前格式版本的布局**。
+    //   上面 wr32(…, VFS64_VERSION) 写进去的版本号与这里必须一致；升到 6 之后若不改这里，
+    //   就会出现“超级块说 v6、布局还是 v5”的不自洽（自检 bit22 就是拓这个的）。
+    //   v4/v5 卷的 [89,124) 本来就必须全 0，所以迁到 v6 无需搬任何字节（t_ind = 0）。
+    g_lay = &VFS_LAY_V6;
     g_feat = 0; g_jx_start = 0; g_jx_blocks = 0; g_quota_blk = 0; g_snap_blk = 0;
     ino_cache_invalidate();
     dbg64_line_begin64();
@@ -2442,7 +2473,10 @@ static bool inode_ok(const uint8_t* b, const char** why) {
     if (t == VFS64_TYPE_FREE) return true;
     if (rd32(b + g_lay->crc_off) != crc32_64(b, g_lay->crc_off)) { *why = "crc"; return false; }
     // ★ 批次 M：上限按**当前卷布局**算（v3/v4 = 8 MiB、v2 = 67584）—— 不能拿 v3 的上限去放行 v2 的 inode。
-    const uint32_t lim = (g_lay->dind_off != 0) ? VFS64_MAX_FILE_BYTES : VFS64_MAX_FILE_BYTES_V2;
+    // ★ v6：三档上限（v6 = 512 MiB / v3-v5 = 8 MiB / v2 = 67584）—— 按**布局字段**判，
+    //   不用 vfs64_max_file_bytes64()：后者依赖 g_mounted，而挂载过程中就会走到这里。
+    const uint32_t lim = (g_lay->tind_off != 0) ? VFS64_MAX_FILE_BYTES
+                       : (g_lay->dind_off != 0) ? VFS64_MAX_FILE_BYTES_V5 : VFS64_MAX_FILE_BYTES_V2;
     if (t == VFS64_TYPE_FILE && rd32(b + VFS_I_SIZE) > lim) { *why = "size"; return false; }
     if (t == VFS64_TYPE_LINK && rd32(b + VFS_I_SIZE) > 511u) { *why = "link-size"; return false; }
     // ★ v0.9.28：v3/v4/v5 都是"128B + mtime/nlink/kind + 保留区"这一族 —— 判定改成**看布局字段**
@@ -2458,7 +2492,9 @@ static bool inode_ok(const uint8_t* b, const char** why) {
                 if (!blk_ok_data(xb)) { *why = "xattr range"; return false; }
             }
         }
-        const uint32_t rsvd_from = (g_lay->snapf_off != 0) ? (g_lay->snapf_off + 4u)
+        //   ★ v6 从 93 起（[89,93) = t_ind 是有意义字段，必须跳过；否则每个 v6 文件都被判 rsvd3）。
+        const uint32_t rsvd_from = (g_lay->tind_off != 0) ? (g_lay->tind_off + 4u)
+                                 : (g_lay->snapf_off != 0) ? (g_lay->snapf_off + 4u)
                                  : (g_lay->uid_off != 0) ? VFS_I4_RSVD3 : VFS_I3_DIND + 4u;
         for (uint32_t i = rsvd_from; i < g_lay->crc_off; i++)
             if (b[i] != 0) { *why = "rsvd3"; return false; }
@@ -2494,6 +2530,7 @@ static bool inode_ok(const uint8_t* b, const char** why) {
                 if (rd32(b + VFS_I_D0 + 4u * d) != 0) { *why = "dir ptr"; return false; }
             if (rd32(b + VFS_I_IND) != 0) { *why = "dir ind"; return false; }
             if (rd32(b + VFS_I3_DIND) != 0) { *why = "dir dind"; return false; }
+            if (g_lay->tind_off != 0 && rd32(b + g_lay->tind_off) != 0) { *why = "dir tind"; return false; }
         } else if (t == VFS64_TYPE_FILE) {
             // ★ 批次 M：间接块指针**必须在数据区内**（越界一律拒绝：读/删路径都不会去碰它）；且
             //   用到二级间接（size > 132 块）的文件必须同时有一级间接块（几何自洽）。
@@ -2505,6 +2542,13 @@ static bool inode_ok(const uint8_t* b, const char** why) {
             const uint32_t blocks = (rd32(b + VFS_I_SIZE) + VFS64_BLOCK_BYTES - 1u) / VFS64_BLOCK_BYTES;
             if (blocks > VFS64_DIRECT_BLOCKS && ind == 0) { *why = "missing ind"; return false; }
             if (blocks > VFS64_L2_FIRST_BLOCK && dind == 0) { *why = "missing dind"; return false; }
+            // ★ v6：三级间接块指针 —— 必须在数据区、用到三级就必须非 0、且必须已有二级（几何自洽）
+            if (g_lay->tind_off != 0) {
+                const uint32_t tind = rd32(b + g_lay->tind_off);
+                if (tind != 0 && !blk_ok_data(tind)) { *why = "tind range"; return false; }
+                if (tind != 0 && dind == 0) { *why = "tind without dind"; return false; }
+                if (blocks > VFS64_L3_FIRST_BLOCK && tind == 0) { *why = "missing tind"; return false; }
+            }
             if (blocks > VFS64_MAX_MAP_BLOCKS) { *why = "too many blocks"; return false; }
         }
     }
@@ -2551,7 +2595,46 @@ static bool load_indirect(uint32_t ind, uint32_t* out128) {
     for (uint32_t k = 0; k < VFS64_INDIRECT_PTRS; k++) out128[k] = rd32(g_sec + 4u * k);
     return true;
 }
-// 释放 inode 引用的全部数据块（直接 + 一级间接 + **二级间接**及其 128 个子块）。
+// ★ v6：三级间接块的回收工具。位置放在这里是因为 free_file_blocks / shrink 都要用，
+//   而 free_ptr_range64 的实现文件后面（只做前向声明，避免把 500 行挪来挪去）。
+static bool free_ptr_range64(const uint32_t* p, uint32_t k0, uint32_t k1);
+
+// 释放一个"一级间接块"（t3）指着的 128 个数据块 + t3 自己
+static bool free_t3_block64(uint32_t t3) {
+    if (!blk_ok_data(t3)) { log_bad_block(t3); return false; }
+    if (!load_indirect(t3, g_rm_child)) return false;
+    bool ok = free_ptr_range64(g_rm_child, 0, VFS64_INDIRECT_PTRS);
+    if (!bitmap_set(t3, false)) ok = false;
+    return ok;
+}
+// 释放一棵"二级间接块"（t2）子树：它的全部 t3 子树 + t2 自己
+static bool free_t2_subtree64(uint32_t t2) {
+    if (!blk_ok_data(t2)) { log_bad_block(t2); return false; }
+    if (!load_indirect(t2, g_rm_dind)) return false;
+    bool ok = true;
+    for (uint32_t b = 0; b < VFS64_INDIRECT_PTRS; b++) {
+        const uint32_t t3 = g_rm_dind[b];
+        if (t3 == 0) continue;
+        if (!free_t3_block64(t3)) ok = false;
+    }
+    if (!bitmap_set(t2, false)) ok = false;
+    return ok;
+}
+// 释放整棵三级间接树（t_ind + 128 个 t2 子树 + t_ind 自己）
+static bool free_tind_tree64(uint32_t t1) {
+    if (!blk_ok_data(t1)) { log_bad_block(t1); return false; }
+    if (!load_indirect(t1, g_ptrs)) return false;
+    bool ok = true;
+    for (uint32_t a = 0; a < VFS64_TIND_CHILDREN; a++) {
+        const uint32_t t2 = g_ptrs[a];
+        if (t2 == 0) continue;
+        if (!free_t2_subtree64(t2)) ok = false;
+    }
+    if (!bitmap_set(t1, false)) ok = false;
+    return ok;
+}
+
+// 释放 inode 引用的全部数据块（直接 + 一级间接 + **二级间接**及其 128 个子块 + **三级间接树**）。
 // 遇到越界块号：打印并返回 false，但已经释放的部分保持释放（宁可泄漏，也不越界读写）。
 // ★ 批次 M：二级间接块自己 + 它的每个子块 + 子块里的数据块都要回收 —— 写-删循环不能漏块。
 static bool free_file_blocks(const uint8_t* ino) {
@@ -2593,6 +2676,11 @@ static bool free_file_blocks(const uint8_t* ino) {
         }
         if (!bitmap_set(dind, false)) ok = false;
     }
+    // ★ v6：三级间接树（t_ind -> 128 个 t2 -> 每个 128 个 t3 -> 每个 128 个数据块）
+    const uint32_t tind = (g_lay->tind_off != 0) ? rd32(ino + g_lay->tind_off) : 0u;
+    if (tind != 0) {
+        if (!free_tind_tree64(tind)) ok = false;
+    }
     return ok;
 }
 
@@ -2632,6 +2720,14 @@ struct Vfs64MapCtx {
     bool     l3_loaded, l3_dirty;
     uint32_t l3_child;         // 当前 l3 对应二级间接块里的第几个子块（0xFFFFFFFF = 无）
     uint32_t l3_blk;           // 当前子块的卷块号
+    // ★ v6：三级间接的三层（t1 -> t2(a) -> t3(a,b)）
+    bool     t1_loaded, t1_dirty;
+    bool     t2_loaded, t2_dirty;
+    uint32_t t2_idx;           // 当前 t2 是 t_ind 里的第几项（0xFFFFFFFF = 无）
+    uint32_t t2_blk;
+    bool     t3_loaded, t3_dirty;
+    uint32_t t3_idx;           // 当前 t3 是 t2 里的第几项（0xFFFFFFFF = 无）
+    uint32_t t3_blk;
     uint32_t max_fs_blocks;    // 本次操作最多会用到多少个 fs 块（用于拒绝超上限）
     bool     used_l2;          // 本次是否真的碰过二级间接（诊断/自检用）
 };
@@ -2643,6 +2739,13 @@ static void ctx_init(Vfs64MapCtx* m, uint8_t* ino) {
     m->l3_loaded = m->l3_dirty = false;
     m->l3_child = 0xFFFFFFFFu;
     m->l3_blk = 0;
+    m->t1_loaded = m->t1_dirty = false;
+    m->t2_loaded = m->t2_dirty = false;
+    m->t2_idx = 0xFFFFFFFFu;
+    m->t2_blk = 0;
+    m->t3_loaded = m->t3_dirty = false;
+    m->t3_idx = 0xFFFFFFFFu;
+    m->t3_blk = 0;
     m->max_fs_blocks = 0;
     m->used_l2 = false;
 }
@@ -2738,6 +2841,116 @@ static bool ctx_l3_ensure(Vfs64MapCtx* m, uint32_t child) {
 }
 
 
+// ---- ★ v6：三级间接的装载 / 按需分配（t1 -> t2(a) -> t3(a,b)）----
+// 前向声明：t3 装载要回落到 t2、t2_ensure 又要回落 t2_load（互相调用，C++ 需要先声明）
+static bool ctx_t2_load(Vfs64MapCtx* m, uint32_t a);
+static bool ctx_t2_ensure(Vfs64MapCtx* m, uint32_t a);
+static bool ctx_t1_load(Vfs64MapCtx* m) {
+    if (g_lay->tind_off == 0) { log_op_fail("map", "no triple indirect on this volume"); return false; }
+    if (m->t1_loaded) return true;
+    const uint32_t b = rd32(m->ino + g_lay->tind_off);
+    if (b != 0) {
+        if (!blk_ok_data(b)) { log_bad_block(b); return false; }
+        if (!blk_read(b, g_t1)) return false;
+    } else {
+        zero_bytes(g_t1, VFS64_SECTOR_BYTES);
+    }
+    m->t1_loaded = true;
+    return true;
+}
+static bool ctx_t1_ensure(Vfs64MapCtx* m) {
+    if (g_lay->tind_off == 0) { log_op_fail("map", "no triple indirect on this volume"); return false; }
+    if (rd32(m->ino + g_lay->tind_off) != 0) return ctx_t1_load(m);
+    uint32_t b = 0;
+    if (!alloc_track(&b)) return false;
+    wr32(m->ino + g_lay->tind_off, b);
+    zero_bytes(g_t1, VFS64_SECTOR_BYTES);
+    m->t1_loaded = true;
+    m->t1_dirty = true;
+    return true;
+}
+static bool ctx_t3_flush(Vfs64MapCtx* m) {
+    if (!m->t3_loaded || !m->t3_dirty) return true;
+    if (!meta_write64(m->t3_blk, g_t3)) return false;
+    m->t3_dirty = false;
+    return true;
+}
+static bool ctx_t2_flush(Vfs64MapCtx* m) {
+    if (!ctx_t3_flush(m)) return false;
+    if (!m->t2_loaded || !m->t2_dirty) return true;
+    if (!meta_write64(m->t2_blk, g_t2)) return false;
+    m->t2_dirty = false;
+    return true;
+}
+static bool ctx_t3_load(Vfs64MapCtx* m, uint32_t b) {
+    if (m->t3_loaded && m->t3_idx == b) return true;
+    if (!ctx_t3_flush(m)) return false;
+    m->t3_loaded = false;
+    if (!m->t2_loaded) return ctx_t2_load(m, m->t2_idx);
+    m->t3_idx = b;
+    m->t3_blk = rd32(g_t2 + 4u * b);
+    if (m->t3_blk != 0) {
+        if (!blk_ok_data(m->t3_blk)) { log_bad_block(m->t3_blk); return false; }
+        if (!blk_read(m->t3_blk, g_t3)) return false;
+    } else {
+        zero_bytes(g_t3, VFS64_SECTOR_BYTES);
+    }
+    m->t3_loaded = true;
+    return true;
+}
+static bool ctx_t2_load(Vfs64MapCtx* m, uint32_t a) {
+    if (m->t2_loaded && m->t2_idx == a) return true;
+    if (!ctx_t3_flush(m)) return false;
+    if (!ctx_t2_flush(m)) return false;
+    m->t2_loaded = false;
+    m->t3_loaded = false;
+    if (!ctx_t1_load(m)) return false;
+    m->t2_idx = a;
+    m->t2_blk = rd32(g_t1 + 4u * a);
+    if (m->t2_blk != 0) {
+        if (!blk_ok_data(m->t2_blk)) { log_bad_block(m->t2_blk); return false; }
+        if (!blk_read(m->t2_blk, g_t2)) return false;
+    } else {
+        zero_bytes(g_t2, VFS64_SECTOR_BYTES);
+    }
+    m->t2_loaded = true;
+    return true;
+}
+static bool ctx_t3_ensure(Vfs64MapCtx* m, uint32_t a, uint32_t b) {
+    if (!ctx_t2_ensure(m, a)) return false;
+    if (rd32(g_t2 + 4u * b) != 0) return ctx_t3_load(m, b);
+    if (!ctx_t3_flush(m)) return false;
+    m->t3_loaded = false;
+    uint32_t blk = 0;
+    if (!alloc_track(&blk)) return false;
+    wr32(g_t2 + 4u * b, blk);
+    m->t2_dirty = true;
+    m->t3_idx = b;
+    m->t3_blk = blk;
+    zero_bytes(g_t3, VFS64_SECTOR_BYTES);
+    m->t3_loaded = true;
+    m->t3_dirty = true;
+    return true;
+}
+static bool ctx_t2_ensure(Vfs64MapCtx* m, uint32_t a) {
+    if (!ctx_t1_ensure(m)) return false;
+    if (rd32(g_t1 + 4u * a) != 0) return ctx_t2_load(m, a);
+    if (!ctx_t3_flush(m)) return false;
+    if (!ctx_t2_flush(m)) return false;
+    m->t2_loaded = false;
+    m->t3_loaded = false;
+    uint32_t blk = 0;
+    if (!alloc_track(&blk)) return false;
+    wr32(g_t1 + 4u * a, blk);
+    m->t1_dirty = true;
+    m->t2_idx = a;
+    m->t2_blk = blk;
+    zero_bytes(g_t2, VFS64_SECTOR_BYTES);
+    m->t2_loaded = true;
+    m->t2_dirty = true;
+    return true;
+}
+
 // ---- 写侧：按 fs 块号查/设映射块号（顺序访问友好；需要时按需分配间接块）----
 // map_get：*out = 0 表示该 fs 块**还没映射**（文件尾部的空洞是正常的；空洞出现在 size 以内 = 损坏）。
 static bool map_get(Vfs64MapCtx* m, uint32_t i, uint32_t* out_blk) {
@@ -2749,9 +2962,24 @@ static bool map_get(Vfs64MapCtx* m, uint32_t i, uint32_t* out_blk) {
         return true;
     }
     if (i >= VFS64_MAX_MAP_BLOCKS) { log_op_fail("map", "fs block index beyond map capacity"); return false; }
-    const uint32_t child = (i - VFS64_L2_FIRST_BLOCK) / VFS64_INDIRECT_PTRS;
-    if (!ctx_l3_load(m, child)) return false;
-    *out_blk = rd32(g_l3 + 4u * ((i - VFS64_L2_FIRST_BLOCK) % VFS64_INDIRECT_PTRS));
+    if (i < VFS64_L3_FIRST_BLOCK) {
+        const uint32_t child = (i - VFS64_L2_FIRST_BLOCK) / VFS64_INDIRECT_PTRS;
+        if (!ctx_l3_load(m, child)) return false;
+        *out_blk = rd32(g_l3 + 4u * ((i - VFS64_L2_FIRST_BLOCK) % VFS64_INDIRECT_PTRS));
+        return true;
+    }
+    // ★ v6：三级间接区
+    if (g_lay->tind_off == 0) { log_op_fail("map", "no triple indirect on this volume (v5 or older)"); return false; }
+    {
+        const uint32_t d = i - VFS64_L3_FIRST_BLOCK;
+        const uint32_t a = d / (VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS);
+        const uint32_t b = (d / VFS64_INDIRECT_PTRS) % VFS64_INDIRECT_PTRS;
+        if (!ctx_t3_load(m, b) || m->t2_idx != a) {
+            if (!ctx_t2_load(m, a)) return false;
+            if (!ctx_t3_load(m, b)) return false;
+        }
+        *out_blk = rd32(g_t3 + 4u * (d % VFS64_INDIRECT_PTRS));
+    }
     return true;
 }
 // map_put：把块号写进**RAM 镜像**（间接块按需分配）；落盘统一由 map_flush 负责
@@ -2764,14 +2992,39 @@ static bool map_put(Vfs64MapCtx* m, uint32_t i, uint32_t blk) {
         return true;
     }
     if (i >= VFS64_MAX_MAP_BLOCKS) { log_op_fail("map", "fs block index beyond map capacity"); return false; }
-    const uint32_t child = (i - VFS64_L2_FIRST_BLOCK) / VFS64_INDIRECT_PTRS;
-    if (!ctx_l3_ensure(m, child)) return false;
-    wr32(g_l3 + 4u * ((i - VFS64_L2_FIRST_BLOCK) % VFS64_INDIRECT_PTRS), blk);
-    m->l3_dirty = true;
+    if (i < VFS64_L3_FIRST_BLOCK) {
+        const uint32_t child = (i - VFS64_L2_FIRST_BLOCK) / VFS64_INDIRECT_PTRS;
+        if (!ctx_l3_ensure(m, child)) return false;
+        wr32(g_l3 + 4u * ((i - VFS64_L2_FIRST_BLOCK) % VFS64_INDIRECT_PTRS), blk);
+        m->l3_dirty = true;
+        return true;
+    }
+    // ★ v6：三级间接区
+    if (g_lay->tind_off == 0) { log_op_fail("map", "no triple indirect on this volume (v5 or older)"); return false; }
+    {
+        const uint32_t d = i - VFS64_L3_FIRST_BLOCK;
+        const uint32_t a = d / (VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS);
+        const uint32_t b = (d / VFS64_INDIRECT_PTRS) % VFS64_INDIRECT_PTRS;
+        if (!ctx_t3_ensure(m, a, b)) return false;
+        wr32(g_t3 + 4u * (d % VFS64_INDIRECT_PTRS), blk);
+        m->t3_dirty = true;
+    }
     return true;
 }
 // 指针块落盘：**子块 -> 二级间接 -> 一级间接**（数据块早已写好；顺序保证"先有被指的人，再有指针"）
 static bool map_flush(Vfs64MapCtx* m) {
+    // ★ v6：三级链的顺序同样是"先有被指的人，再有指针"：t3 -> t2 -> t1
+    if (!ctx_t3_flush(m)) { log_op_fail("map", "triple-indirect leaf write failed"); return false; }
+    if (m->t2_dirty) {
+        const uint32_t b = (g_lay->tind_off != 0 && m->t1_loaded) ? rd32(g_t1 + 4u * m->t2_idx) : 0u;
+        if (b == 0 || !meta_write64(b, g_t2)) { log_op_fail("map", "triple-indirect mid write failed"); return false; }
+        m->t2_dirty = false;
+    }
+    if (m->t1_dirty) {
+        const uint32_t b = rd32(m->ino + g_lay->tind_off);
+        if (b == 0 || !meta_write64(b, g_t1)) { log_op_fail("map", "t_ind write failed"); return false; }
+        m->t1_dirty = false;
+    }
     if (!ctx_l3_flush(m)) { log_op_fail("map", "child block write failed"); return false; }
     if (m->l2_dirty) {
         const uint32_t b = rd32(m->ino + g_lay->dind_off);
@@ -2792,12 +3045,17 @@ struct Vfs64RMap {
     uint32_t ind_blk, dind_blk;
     uint32_t child_idx;        // 0xFFFFFFFF = 还没装载任何子块
     uint32_t child_blk;
+    // ★ v6：三级间接的三层游标
+    bool     t1_loaded, t2_loaded, t3_loaded;
+    uint32_t t2_idx, t3_idx;
 };
 static void rmap_init(Vfs64RMap* r) {
     r->ind_loaded = r->dind_loaded = false;
     r->ind_blk = r->dind_blk = 0;
     r->child_idx = 0xFFFFFFFFu;
     r->child_blk = 0;
+    r->t1_loaded = r->t2_loaded = r->t3_loaded = false;
+    r->t2_idx = r->t3_idx = 0xFFFFFFFFu;
 }
 // 取 fs 块 i 的卷块号（0 = 未映射）；-1 = 指针越界/读盘失败
 static bool rmap_get(Vfs64RMap* r, const uint8_t* ino, uint32_t i, uint32_t* out) {
@@ -2829,18 +3087,57 @@ static bool rmap_get(Vfs64RMap* r, const uint8_t* ino, uint32_t i, uint32_t* out
         r->dind_loaded = true;
         r->dind_blk = b;
     }
-    const uint32_t child = (i - VFS64_L2_FIRST_BLOCK) / VFS64_INDIRECT_PTRS;
-    if (r->child_idx != child) {
-        const uint32_t cb = g_rm_dind[child];
-        zero_bytes(g_rm_child, (uint32_t)sizeof(g_rm_child));
-        if (cb != 0) {
-            if (!blk_ok_data(cb)) { log_bad_block(cb); return false; }
-            if (!load_indirect(cb, g_rm_child)) return false;
+    if (i < VFS64_L3_FIRST_BLOCK) {
+        const uint32_t child = (i - VFS64_L2_FIRST_BLOCK) / VFS64_INDIRECT_PTRS;
+        if (r->child_idx != child) {
+            const uint32_t cb = g_rm_dind[child];
+            zero_bytes(g_rm_child, (uint32_t)sizeof(g_rm_child));
+            if (cb != 0) {
+                if (!blk_ok_data(cb)) { log_bad_block(cb); return false; }
+                if (!load_indirect(cb, g_rm_child)) return false;
+            }
+            r->child_idx = child;
+            r->child_blk = cb;
         }
-        r->child_idx = child;
-        r->child_blk = cb;
+        *out = g_rm_child[(i - VFS64_L2_FIRST_BLOCK) % VFS64_INDIRECT_PTRS];
+        return true;
     }
-    *out = g_rm_child[(i - VFS64_L2_FIRST_BLOCK) % VFS64_INDIRECT_PTRS];
+    // ★ v6：三级间接区（读游标：t1 只读一次，t2/t3 只在换项时读盘）
+    if (g_lay->tind_off == 0) { log_op_fail("read", "no triple indirect on this volume (v5 or older)"); return false; }
+    if (!r->t1_loaded) {
+        const uint32_t tb = rd32(ino + g_lay->tind_off);
+        zero_bytes(g_rm_t1, (uint32_t)sizeof(g_rm_t1));
+        if (tb != 0) {
+            if (!blk_ok_data(tb)) { log_bad_block(tb); return false; }
+            if (!load_indirect(tb, g_rm_t1)) return false;
+        }
+        r->t1_loaded = true;
+    }
+    {
+        const uint32_t d = i - VFS64_L3_FIRST_BLOCK;
+        const uint32_t a = d / (VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS);
+        const uint32_t b = (d / VFS64_INDIRECT_PTRS) % VFS64_INDIRECT_PTRS;
+        if (r->t2_idx != a) {
+            const uint32_t mb = g_rm_t1[a];
+            zero_bytes(g_rm_t2, (uint32_t)sizeof(g_rm_t2));
+            if (mb != 0) {
+                if (!blk_ok_data(mb)) { log_bad_block(mb); return false; }
+                if (!load_indirect(mb, g_rm_t2)) return false;
+            }
+            r->t2_idx = a;
+            r->t3_idx = 0xFFFFFFFFu;                 // 换 t2 -> t3 游标必须失效
+        }
+        if (r->t3_idx != b) {
+            const uint32_t lb = g_rm_t2[b];
+            zero_bytes(g_rm_t3, (uint32_t)sizeof(g_rm_t3));
+            if (lb != 0) {
+                if (!blk_ok_data(lb)) { log_bad_block(lb); return false; }
+                if (!load_indirect(lb, g_rm_t3)) return false;
+            }
+            r->t3_idx = b;
+        }
+        *out = g_rm_t3[d % VFS64_INDIRECT_PTRS];
+    }
     return true;
 }
 
@@ -2852,11 +3149,21 @@ uint32_t vfs64_blocks_for_bytes64(uint32_t bytes) {
     if (data > VFS64_DIRECT_BLOCKS) n += 1u;                                   // 一级间接块
     if (data > VFS64_L2_FIRST_BLOCK)                                           // 二级间接块 + 子块
         n += 1u + ((data - VFS64_L2_FIRST_BLOCK + VFS64_INDIRECT_PTRS - 1u) / VFS64_INDIRECT_PTRS);
+    if (data > VFS64_L3_FIRST_BLOCK) {                                         // ★ v6：三级间接块 + 它的两级子块
+        const uint32_t d3 = data - VFS64_L3_FIRST_BLOCK;
+        n += 1u;                                                               // t_ind 自己
+        n += (d3 + VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS - 1u) /
+             (VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS);                       // 二级子块
+        n += (d3 + VFS64_INDIRECT_PTRS - 1u) / VFS64_INDIRECT_PTRS;             // 一级子块
+    }
     return n;
 }
 uint32_t vfs64_max_file_bytes64() {
     if (!g_mounted) return 0u;
-    return (g_lay->dind_off != 0) ? VFS64_MAX_FILE_BYTES : VFS64_MAX_FILE_BYTES_V2;
+    // ★ v6：按**卷布局**给上限 —— 这是\"8 MiB 锁\"唯一该看的地方
+    if (g_lay->tind_off != 0) return VFS64_MAX_FILE_BYTES;       // v6 -> 512 MiB
+    if (g_lay->dind_off != 0) return VFS64_MAX_FILE_BYTES_V5;    // v3/v4/v5 -> 8 MiB
+    return VFS64_MAX_FILE_BYTES_V2;                              // v2 -> 67584 B
 }
 
 // ---- 写一段字节到 fs 块区间（src == nullptr 表示写 0 = 补空洞）----
@@ -2894,7 +3201,7 @@ static bool write_range_ctx(Vfs64MapCtx* m, uint32_t off, const uint8_t* src, ui
 // ---- 部分写（盘上 inode 由调用方提交；本函数只改 ino 镜像 + 盘上的数据/指针块）----
 static int write_at_inode(uint8_t* ino, uint32_t off, const void* buf, uint32_t len, bool* out_used_l2) {
     if (out_used_l2) *out_used_l2 = false;
-    const uint32_t lim = (g_lay->dind_off != 0) ? VFS64_MAX_FILE_BYTES : VFS64_MAX_FILE_BYTES_V2;
+    const uint32_t lim = vfs64_max_file_bytes64();             // ★ v6：按卷布局（v6 = 512 MiB / 旧卷 = 8 MiB）
     if (off > lim || len > (lim - off)) {                      // ★ 上限检查在**任何写盘之前**
         log_op_fail("write_at64", "too large (over the single-file limit)");
         return -1;
@@ -2912,6 +3219,13 @@ static int write_at_inode(uint8_t* ino, uint32_t off, const void* buf, uint32_t 
         if (need_blocks > VFS64_DIRECT_BLOCKS) ptr_max += 1u;
         if (need_blocks > VFS64_L2_FIRST_BLOCK)
             ptr_max += 2u + ((need_blocks - VFS64_L2_FIRST_BLOCK + VFS64_INDIRECT_PTRS - 1u) / VFS64_INDIRECT_PTRS);
+        if (need_blocks > VFS64_L3_FIRST_BLOCK) {                              // ★ v6：三级间接的三层指针块
+            const uint32_t d3 = need_blocks - VFS64_L3_FIRST_BLOCK;
+            ptr_max += 1u;
+            ptr_max += (d3 + VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS - 1u) /
+                       (VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS);
+            ptr_max += (d3 + VFS64_INDIRECT_PTRS - 1u) / VFS64_INDIRECT_PTRS;
+        }
         const uint32_t data_need = (need_blocks > have_blocks) ? (need_blocks - have_blocks) : 0u;
         uint32_t fb = 0;
         if (vfs64_free64(&fb, nullptr, nullptr) != 0) { log_op_fail("write_at64", "free space unknown"); return -1; }
@@ -2943,7 +3257,7 @@ static int write_at_inode(uint8_t* ino, uint32_t off, const void* buf, uint32_t 
 // ---- 流式建链（整体重写）：建**全新**块链，数据由 src 回调提供（want ≤ 512，必须写满）----
 // 新块号写进 ino_new 镜像 + 间接块镜像并落盘；失败时（建链阶段）释放本次新分配的块。
 static int build_chain_stream64(uint8_t* ino_new, uint32_t len, Vfs64Src64 src, void* ctx) {
-    const uint32_t lim = (g_lay->dind_off != 0) ? VFS64_MAX_FILE_BYTES : VFS64_MAX_FILE_BYTES_V2;
+    const uint32_t lim = vfs64_max_file_bytes64();
     if (len > lim) { log_op_fail("write_stream64", "too large (over the single-file limit)"); return -1; }
     const uint32_t needed = (len + VFS64_BLOCK_BYTES - 1u) / VFS64_BLOCK_BYTES;
     if (needed > VFS64_MAX_MAP_BLOCKS) { log_op_fail("write_stream64", "size exceeds block map"); return -1; }
@@ -3597,7 +3911,7 @@ int vfs64_format(int drive, uint32_t start_lba, uint32_t total_sectors) {
     g_inode_count = inodes;
     g_data_start = data_start;
     g_data_blocks = data_blocks;
-    g_lay = &VFS_LAY_V5;                                // ★ v0.9.28：新格式化一律产出 **v5**
+    g_lay = &VFS_LAY_V6;                                // ★ v0.12.16：新格式化一律产出 **v6**（含 t_ind -> 512 MiB）
     // ★ v0.9.28：新 v5 卷 feature_bits = 0（= v4 的全部行为），扩展头全 0。
     //   日志/配额/ACL/快照由管理动作按需打开（vfs64_feature_enable64）。
     g_feat = 0; g_jx_start = 0; g_jx_blocks = 0; g_quota_blk = 0; g_snap_blk = 0; g_ro = false;
@@ -4524,7 +4838,7 @@ int vfs64_write64(const char* path, const void* buf, int len) {
     if (!_vfs_io.held) return -5;
     if (!g_mounted) { log_op_fail("write64", "not mounted"); return -1; }
     if (!path || (!buf && len > 0) || len < 0) { log_op_fail("write64", "bad args"); return -1; }
-    const uint32_t lim = (g_lay->dind_off != 0) ? VFS64_MAX_FILE_BYTES : VFS64_MAX_FILE_BYTES_V2;
+    const uint32_t lim = vfs64_max_file_bytes64();
     if ((uint32_t)len > lim) { log_op_fail("write64", "too large"); return -1; }
     Vfs64MemSrc64 s;
     s.p = (const uint8_t*)buf;
@@ -4651,6 +4965,16 @@ static bool shrink_detach64(uint8_t* ino, uint32_t new_blocks, uint32_t old_bloc
         else if (!blk_ok_data(ind)) { log_bad_block(ind); ok = false; }
         else { wr32(out_tail + VFS_I_IND, ind); wr32(ino + VFS_I_IND, 0); }
     }
+    // ---- 三级间接块（fs 块 >= 16516）：整棵摘到 tail，交给 free_file_blocks 收 ----
+    if (g_lay->tind_off != 0 && old_blocks > VFS64_L3_FIRST_BLOCK && new_blocks <= VFS64_L3_FIRST_BLOCK) {
+        const uint32_t tind = rd32(ino + g_lay->tind_off);
+        if (tind == 0) { log_op_fail("truncate", "missing triple-indirect block (corrupt chain)"); ok = false; }
+        else if (!blk_ok_data(tind)) { log_bad_block(tind); ok = false; }
+        else {
+            wr32(out_tail + g_lay->tind_off, tind);
+            wr32(ino + g_lay->tind_off, 0);
+        }
+    }
     // ---- 二级间接块（fs 块 >= 132）----
     if (g_lay->dind_off != 0 && old_blocks > VFS64_L2_FIRST_BLOCK && new_blocks <= VFS64_L2_FIRST_BLOCK) {
         const uint32_t dind = rd32(ino + g_lay->dind_off);
@@ -4659,6 +4983,84 @@ static bool shrink_detach64(uint8_t* ino, uint32_t new_blocks, uint32_t old_bloc
         else {
             wr32(out_tail + g_lay->dind_off, dind);
             wr32(ino + g_lay->dind_off, 0);
+        }
+    }
+    return ok;
+}
+
+// ★ v6：一棵 t2 子树里回收 [keep_in_t2, 16384) 的部分（keep_in_t2 = 这棵子树里仍保留的数据块数）。
+//   顺序与既有 shrink 一致：先把**死的指针在父块里清零并落盘**（断指针），再按 RAM 里的原值释放块。
+static bool shrink_t2_64(const uint8_t* ino, uint32_t t2, uint32_t keep_in_t2) {
+    bool ok = true;
+    if (!blk_ok_data(t2)) { log_bad_block(t2); return false; }
+    if (!load_indirect(t2, g_rm_dind)) return false;
+    uint32_t tv[VFS64_INDIRECT_PTRS];
+    for (uint32_t b = 0; b < VFS64_INDIRECT_PTRS; b++) tv[b] = g_rm_dind[b];
+
+    copy_bytes(g_sec, (const uint8_t*)g_rm_dind, VFS64_SECTOR_BYTES);
+    bool any_dead = false;
+    for (uint32_t b = 0; b < VFS64_INDIRECT_PTRS; b++) {
+        const uint32_t lo = b * VFS64_INDIRECT_PTRS;
+        if (tv[b] != 0 && lo >= keep_in_t2) { wr32(g_sec + 4u * b, 0); any_dead = true; }
+    }
+    if (any_dead && !meta_write64(t2, g_sec)) {
+        log_op_fail("truncate", "triple-indirect child rewrite failed");
+        return false;
+    }
+    for (uint32_t b = 0; b < VFS64_INDIRECT_PTRS; b++) {
+        const uint32_t t3 = tv[b];
+        if (t3 == 0) continue;
+        const uint32_t lo = b * VFS64_INDIRECT_PTRS;
+        if (lo >= keep_in_t2) {                                  // 整块 t3 都用不到
+            if (!free_t3_block64(t3)) ok = false;
+            continue;
+        }
+        if (lo + VFS64_INDIRECT_PTRS > keep_in_t2) {             // 活着的这个 t3：清尾巴条目
+            const uint32_t k1 = keep_in_t2 - lo;
+            if (k1 < VFS64_INDIRECT_PTRS) {
+                if (!blk_ok_data(t3)) { log_bad_block(t3); ok = false; continue; }
+                if (!load_indirect(t3, g_rm_child)) { ok = false; continue; }
+                copy_bytes(g_sec, (const uint8_t*)g_rm_child, VFS64_SECTOR_BYTES);
+                for (uint32_t k = k1; k < VFS64_INDIRECT_PTRS; k++) wr32(g_sec + 4u * k, 0);
+                if (!meta_write64(t3, g_sec)) {
+                    log_op_fail("truncate", "triple-indirect leaf rewrite failed");
+                    ok = false;
+                } else if (!free_ptr_range64(g_rm_child, k1, VFS64_INDIRECT_PTRS)) ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+// ★ v6：三级树里回收 [keep, 128^3) 的部分（keep = 这棵树里仍保留的数据块数）
+static bool shrink_tind64(const uint8_t* ino, uint32_t keep) {
+    bool ok = true;
+    const uint32_t t1 = rd32(ino + g_lay->tind_off);
+    if (t1 == 0) { log_op_fail("truncate", "missing triple-indirect block (corrupt chain)"); return false; }
+    if (!load_indirect(t1, g_ptrs)) return false;
+    uint32_t t1v[VFS64_TIND_CHILDREN];
+    for (uint32_t a = 0; a < VFS64_TIND_CHILDREN; a++) t1v[a] = g_ptrs[a];
+
+    const uint32_t per_t2 = VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS;   // 16384
+    copy_bytes(g_sec, (const uint8_t*)g_ptrs, VFS64_SECTOR_BYTES);
+    bool any_dead = false;
+    for (uint32_t a = 0; a < VFS64_TIND_CHILDREN; a++) {
+        if (t1v[a] != 0 && a * per_t2 >= keep) { wr32(g_sec + 4u * a, 0); any_dead = true; }
+    }
+    if (any_dead && !meta_write64(t1, g_sec)) {
+        log_op_fail("truncate", "triple-indirect rewrite failed");
+        return false;
+    }
+    for (uint32_t a = 0; a < VFS64_TIND_CHILDREN; a++) {
+        const uint32_t t2 = t1v[a];
+        if (t2 == 0) continue;
+        const uint32_t lo = a * per_t2;
+        if (lo >= keep) {                                        // 整棵 t2 子树回收
+            if (!free_t2_subtree64(t2)) ok = false;
+            continue;
+        }
+        if (lo + per_t2 > keep) {                                // 活着但尾巴要收
+            if (!shrink_t2_64(ino, t2, keep - lo)) ok = false;
         }
     }
     return ok;
@@ -4691,6 +5093,10 @@ static bool shrink_reclaim64(const uint8_t* ino, uint32_t new_blocks, uint32_t o
             if (!meta_write64(ind, g_sec)) { log_op_fail("truncate", "indirect rewrite failed"); ok = false; }
             else if (!free_ptr_range64(g_ptrs, k0, k1)) ok = false;
         }
+    }
+    // ---- ★ v6 三级间接树：新旧都落在三级区里 -> 树内局部回收 ----
+    if (g_lay->tind_off != 0 && old_blocks > VFS64_L3_FIRST_BLOCK && new_blocks > VFS64_L3_FIRST_BLOCK) {
+        if (!shrink_tind64(ino, new_blocks - VFS64_L3_FIRST_BLOCK)) ok = false;
     }
     // ---- 二级间接块：部分保留 -> 先摘掉"整块都用不到"的子块，再清还活着的那个子块的尾巴 ----
     if (!whole_dind && old_blocks > VFS64_L2_FIRST_BLOCK && new_blocks > VFS64_L2_FIRST_BLOCK &&
@@ -4840,7 +5246,7 @@ int vfs64_truncate64(const char* path, uint32_t len) {
     if (!g_mounted) { log_op_fail("truncate", "not mounted"); return -1; }
     if (!path) { log_op_fail("truncate", "bad args"); return -1; }
     // 上限：与 write_at / write_stream 同一口径（v2 卷 67584，v3/v4 = 8 MiB）；**先查上限再动盘**
-    const uint32_t lim = (g_lay->dind_off != 0) ? VFS64_MAX_FILE_BYTES : VFS64_MAX_FILE_BYTES_V2;
+    const uint32_t lim = vfs64_max_file_bytes64();
     if (len > lim) { log_op_fail("truncate", "too large (over the single-file limit)"); return -1; }
     // 解析路径：**跟随**符号链接（POSIX truncate(2)）；不存在 -> -1；某一级目录缺 x -> -EACCES
     uint32_t idx = 0;

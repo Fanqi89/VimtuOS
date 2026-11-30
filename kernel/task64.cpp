@@ -1185,7 +1185,11 @@ int task_selftest64() {
 
     // ---- bit1：轮转顺序（本地表，不动真表）----
     {
-        Task64 tbl[TASK64_MAX];
+        // 为什么必须 static（真缺陷级）：128 槽 × sizeof(Task64)=688 B = 86 KiB，放栈上直接压穿
+        //   TASK64_STACK_BYTES(32 KiB) 的内核栈 —— 一进自检就踩烂任务 0 的栈。
+        //   能 static 的前提已核对：task_selftest64 只被 task_start64 调用一次（g_sched_on 幂等闸门），
+        //   不递归、不重入，也没有第二个上下文会同时用它；函数内自己 memset，与真表 g_tasks 无交集。
+        static Task64 tbl[TASK64_MAX];
         tz_memset(tbl, 0, sizeof(tbl));
         tbl[1].state = TASK64_READY;
         tbl[2].state = TASK64_READY;

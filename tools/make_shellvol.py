@@ -87,7 +87,7 @@ def align_up_sectors(n, align):
     return ((int(n) + a - 1) // a) * a
 
 
-VFS_VERSION = 5          # ★ v0.9.28：VimtuFS2 v5（= v4 + 超级块特性扩展头 + inode xattr/快照字段）
+VFS_VERSION = 6          # ★ v0.12.16：VimtuFS2 v6（= v5 + inode 偏移 89 的三级间接块 t_ind -> 单文件 512 MiB）
                          #   本脚本产出的卷 feature_bits 恒 0（扩展头全 0），行为与 v4 逐字节相同；
                          #   与内核 vfs64_format 的产出一致，安装后的系统卷才支持日志/配额/ACL/快照。
 VFS_INODE_BYTES = 128
@@ -97,7 +97,9 @@ VFS_MAX_INODES = 2048                                   # ★ v0.6.0：512 -> 20
 VFS_DIRECT_BLOCKS = 4
 VFS_INDIRECT_PTRS = 128
 VFS_DIND_CHILDREN = 128                                  # 二级间接块里的一级间接块个数（v4；见 kernel/vfs64.h）
-VFS_MAX_FILE_BLOCKS = 16384                              # 8 MiB 上限（v4）
+VFS_MAX_FILE_BLOCKS = 16384                              # ★ 本造卷器**只建到二级间接**（8 MiB）；
+                                                         #   v6 卷的内核上限是 512 MiB，但宿主侧还没实现 t_ind 构造，
+                                                         #   所以这里保持 8 MiB 并如实拦住（不让它造出坏链）。
 VFS_MAX_FILE_BLOCKS_L1 = VFS_DIRECT_BLOCKS + VFS_INDIRECT_PTRS   # 132：再往上需要二级间接块
 VFS_INODE_BLOCKS = (VFS_MAX_INODES + VFS_INODES_PER_BLK - 1) // VFS_INODES_PER_BLK  # 512
 

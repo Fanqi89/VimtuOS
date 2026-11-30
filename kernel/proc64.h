@@ -69,7 +69,7 @@
 #include "sig64.h"      // ★ A4-5：每进程信号状态（Sig64State64）内嵌在 Proc64 里
 
 // ==================== 规模与状态 ====================
-static const int PROC64_MAX          = 16;    // 进程槽（与 TASK64_MAX 一致：1 进程 1 任务）
+static const int PROC64_MAX          = 128;   // 进程槽（必须 == TASK64_MAX：1 进程 1 任务；v0.12.x 从 16 扩到 128）
 static const int PROC64_NAME_MAX     = 16;
 static const int PROC64_PATH_MAX     = 32;
 static const int PROC64_CHILDREN_MAX = 8;     // 每个进程最多同时记 8 个子（够演示/够验收）

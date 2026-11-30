@@ -689,14 +689,14 @@ def cap_fs_bigfile():
             return "MISSING", ["缺文件：%s" % f]
     lim = grep_count(r"VFS64_MAX_FILE_BYTES\s+\(VFS64_MAX_FILE_BLOCKS \* VFS64_BLOCK_BYTES\)",
                      ["kernel/vfs64.h"])
-    blocks = grep_count(r"VFS64_MAX_FILE_BLOCKS\s+16384u", ["kernel/vfs64.h"])
+    blocks = grep_count(r"VFS64_MAX_FILE_BLOCKS\s+1048576u", ["kernel/vfs64.h"])
     dind = grep_count(r"VFS_I3_DIND\s+=\s+71", ["kernel/vfs64.cpp"])
     l2 = grep_count(r"VFS64_DIND_CHILDREN|VFS64_L2_FIRST_BLOCK", ["kernel/vfs64.h", "kernel/vfs64.cpp"])
     ra = grep_count(r"vfs64_read_at64|vfs64_write_at64|vfs64_write_stream64", ["kernel/vfs64.cpp"])
     norwbuf = 0 if grep_count(r"g_fd64_rbuf|g_fd64_wbuf", ["kernel/fd64.cpp"]) else 1
     chunk = grep_count(r"fs64_write_at64|fs64_read_range64", ["kernel/explorer64.cpp"])
     test = exists("tests/bigfile64_test.py")
-    ev = ["单文件上限 = VFS64_MAX_FILE_BLOCKS(16384 块) x 512B = **8 MiB（8388608 B）**；"
+    ev = ["单文件上限 = VFS64_MAX_FILE_BLOCKS(1048576 块) x 512B = **512 MiB（536870912 B，v6 卷）**；"
           "  vfs64.h 的上限表达式（VFS64_MAX_FILE_BYTES = 块数 x 512）：命中 %d" % lim,
           "inode 偏移 71 = 二级间接块指针（VFS_I3_DIND）：命中 %d；二级间接常量（128 子块）：命中 %d" % (dind, l2),
           "按偏移读写原语（read_at64 / write_at64 / write_stream64）：命中 %d" % ra,

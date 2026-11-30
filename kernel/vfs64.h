@@ -102,11 +102,12 @@
 //   * 所有索引（inode 号 / 块号 / 段下标）**先范围校验再用**，越界一律打点 + 返回 -1，绝不越界读写。
 //
 // ---- 如实标注的限制 ----
-//   * 单文件上限 **8 MiB（8388608 B = 16384 块）**：
-//       直接块 4（2 KiB）+ 一级间接块 1×128 块（64 KiB，覆盖到 67584 B）
-//       + 二级间接块 1×128×128 块（8 MiB 映射能力）→ 合计映射能力 16516 块 = 8456192 B；
-//       上限**刻意取整到 16384 块（正好 8 MiB）**，留 132 块映射余量（见 .cpp 的 vfs64_blocks_for_bytes64）。
-//     **只有 v3/v4 卷有二级间接块与权限字段**；v2 卷的 inode 只有 64 B → 单文件上限仍是 67584 B。
+//   * 单文件上限：**v6 卷 = 512 MiB（536,870,912 B = 1,048,576 块）**；v3/v4/v5 卷 = 8 MiB；v2 卷 = 67584 B。
+//       v6 的块链：直接 4 块 + 一级间接 128 块 + 二级间接 128×128 块 + **三级间接 128³ = 2,097,152 块**
+//       （偏移 89 的 u32 `t_ind`）→ 映射能力 2,113,668 块；对外上限取 1,048,576 块（512 MiB）。
+//       v3/v4/v5 卷没有 `t_ind` 字段（[89,124) 必须全 0），所以它们**仍按 8 MiB 工作** —— 这是刻意的：
+//       旧盘升级到 v6 需要重排 inode 保留区，做不到"就地无损"，所以只让新格式化的卷拿到 512 MiB。
+//     **只有 v3 及以后有间接块与权限字段**；v2 卷的 inode 只有 64 B → 单文件上限仍是 67584 B。
 //     空间语义：**没有稀疏文件**（size 以内的每个 fs 块必须有映射块；read 碰到未映射块 = 损坏 -> -1 打点）。
 //     写空洞由上层（fd64 的"seek 过末尾再写"）**补零**，FS 层只负责把块写满。
 //   * 名字上限 31 B（v3/v4/v5）/ 27 B（v2）；inode 总数上限 512（格式化上限 2048）；目录深度上限 16 层；
@@ -164,7 +165,8 @@
 
 // ---- 卷头/几何常量（与 vfs64.cpp 的偏移注释一一对应）----
 #define VFS64_MAGIC            "VIMTUFS2"   // 8B；老占位超级块是 "VIMTUFS1"，故意区分
-#define VFS64_VERSION          5u           // ★ v0.9.28：新格式化产出（v5 = v4 + 特性扩展头 + xattr/快照指针）
+#define VFS64_VERSION          6u           // ★ v0.12.16：新格式化产出（v6 = v5 + 三级间接块 t_ind -> 单文件 512 MiB）
+#define VFS64_VERSION_V6       6u           // 与 VFS64_VERSION 同值（显式名字，给"按版本选布局"读得懂）
 #define VFS64_VERSION_V4       4u           // 旧卷（P4 的 v4：有权限字段、无特性扩展头；仍可挂载读写，可迁移到 v5）
 #define VFS64_VERSION_V3       3u           // 旧卷（批次 M 的 v3：有 dind、无权限字段；仍可挂载）
 #define VFS64_VERSION_V2       2u           // 旧卷（仍可挂载）
@@ -179,11 +181,18 @@
 #define VFS64_DIRECT_BLOCKS    4u           // 直接块（2 KiB）
 #define VFS64_INDIRECT_PTRS    128u         // 一级间接块 = 512B / 4B = 128 个数据块号
 #define VFS64_DIND_CHILDREN    128u         // 二级间接块 = 128 个"一级间接块"号（每个再指 128 块）
+#define VFS64_TIND_CHILDREN    128u         // ★ v6：三级间接块 = 128 个"二级间接块"号（每个再 128×128 块）
 #define VFS64_L2_FIRST_BLOCK   (VFS64_DIRECT_BLOCKS + VFS64_INDIRECT_PTRS)   // 132：第一个走二级间接的 fs 块
-#define VFS64_MAX_MAP_BLOCKS   (VFS64_DIRECT_BLOCKS + VFS64_INDIRECT_PTRS + \
-                                VFS64_DIND_CHILDREN * VFS64_INDIRECT_PTRS)   // 16516 块的**映射能力**
-#define VFS64_MAX_FILE_BLOCKS  16384u       // ★ 单文件上限（块）：16384 = 8 MiB，刻意取整（映射能力 16516）
-#define VFS64_MAX_FILE_BYTES   (VFS64_MAX_FILE_BLOCKS * VFS64_BLOCK_BYTES)   // 8388608
+// ★ v6：三级间接区从 16516 开始。t_ind 指向 128 个"二级间接块"，每个再展开 128×128 块。
+#define VFS64_L3_FIRST_BLOCK   (VFS64_L2_FIRST_BLOCK + VFS64_DIND_CHILDREN * VFS64_INDIRECT_PTRS)  // 16516
+#define VFS64_T3_CAPACITY      (VFS64_TIND_CHILDREN * VFS64_INDIRECT_PTRS * VFS64_INDIRECT_PTRS)   // 2,097,152 块
+#define VFS64_MAX_MAP_BLOCKS   (VFS64_L3_FIRST_BLOCK + VFS64_T3_CAPACITY)    // 2,113,668 块的**映射能力**
+// ★ v6：单文件上限 1,048,576 块 = **512 MiB**（映射能力 2,113,668 块，留 2 倍余量给未来的更高版本）。
+//   为什么是 512 MiB 而不是"用满映射能力"：inode.size 是 u32（理论 4 GiB-1），但 512 MiB 已经
+//   覆盖"塞一个安装包/一份镜像"的实际需求；上限越小，disk 上可能出现的半坏链的最大扫描深度越小。
+#define VFS64_MAX_FILE_BLOCKS  1048576u     // 1,048,576 块
+#define VFS64_MAX_FILE_BYTES   (VFS64_MAX_FILE_BLOCKS * VFS64_BLOCK_BYTES)   // 536870912（512 MiB）
+#define VFS64_MAX_FILE_BYTES_V5 8388608u    // ★ v3/v4/v5 卷的上限（没有 t_ind 字段）：4 + 128 + 128*128 块 = 8 MiB
 #define VFS64_MAX_FILE_BYTES_V2 67584u      // v2 卷（inode 没有 dind 字段）的上限：4 + 128 块
 #define VFS64_READ_CHUNK_BYTES 4096u        // ★ 推荐分块大小（上层一次读/写这么多；见 fd64/explorer）
 // ★ v0.6.0：512 -> 2048。512 个 inode 在装完全部交付物后只剩 108 个空闲，而"把图标包

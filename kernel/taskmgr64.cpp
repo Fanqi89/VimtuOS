@@ -98,7 +98,11 @@ extern "C" char __bss_end[];
 #define TM_DD_ITEM_H  24
 #define TM_DD_PAD     4
 #define TM_PERF_ITEMS 4       // 性能页左列表：CPU / 内存 / 磁盘 / 显卡（显卡 = 帧缓冲指标，无 GPU 驱动）
-#define TM_MAX_ROWS   40      // 进程页一次最多构造的行数
+// 为什么 40 -> 160：进程页的行表 = proc64 进程行 + task64 内核任务行，两张表都扩到 128 之后
+// 40 行会把列表**截断**（第 41 个及以后的进程/任务在界面上直接消失，选中/结束都够不着）。
+// 160 = 128 + 32 的余量；g_rows[] 就是按这个常量声明的（见下面 static TmRow g_rows[TM_MAX_ROWS]），
+// 绘制循环按可视高度 break（tm_draw_rows64 从 st->scroll 起画），所以多出来的行只是滚出去，不会画出界。
+#define TM_MAX_ROWS   160     // 进程页一次最多构造的行数（>= PROC64_MAX + 余量）
 #define TM_MAX_FIELDS 24      // 字段面板（标签+值）行数上限
 #define TM_CURVE_N    60      // 曲线保留最近 60 个采样点（1Hz）
 #define TM_MAX_INST   4       // 同类窗口多开上限（第 5 次只激活最近的）

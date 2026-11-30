@@ -43,6 +43,7 @@
 #include "mem_64.h"       // page_alloc_64 / page_free_64 / PTE_* / PAGE_SIZE_64
 #include "syscall64.h"  // g_syscall64_kstack64：SYSCALL 入口的切栈目标（每任务一份，见 u64_set_kernel_stack64）
 #include "fb.h"         // ★ A1：用户态绘图演示期间关掉内核侧绘制/提交（fb_kernel_paint64）
+#include "task64.h"     // 只为 TASK64_MAX：本文件的用户态保存区/在ring3 位图按任务槽位定容（见 U64_CTX_MAX）
 // 页表助手（自己走表）里的 CR3 读法；u64_rd_cr364 在下面定义，这里先用一个前置声明式的小函数。
 static inline uint64_t u64_rd_cr364();
 
@@ -99,7 +100,11 @@ void user64_force_available64(int on) {
 //       exit 的时候由 user64_exit_to_kernel64 再设一次 —— 同一任务，所以两者必然一致）；
 //     * in_ring3 也变成按槽位的位图（多进程时"我这一帧该不该改写"只能问自己）。
 // extern "C"：汇编块按名字引用（见下面 user64_enter64/user64_resume_tramp64）。
-static const int U64_CTX_MAX = 20;                 // >= TASK64_MAX(16)，留几个兜底槽
+// 为什么 = TASK64_MAX 而不是写死的 20：保存区是**按任务槽位**下标的（见下面 u64_ctx_bind64），
+// 任务表 16 -> 128 之后少一个槽就少一份保存区，越界会被 u64_ctx_slot64 判掉（打点 + 归 0）。
+// 为什么不再"+几个兜底"：槽位号来自 task_slot_current64()，它只会返回 [0, TASK64_MAX)；
+// 多出来的兜底槽永远不会被用到，只是白占内存（每份 User64Ctx64 = 64 B）。
+static const int U64_CTX_MAX = TASK64_MAX;          // == 任务槽数（usermode64.cpp 的保存区容量）
 // ★ v0.7.6：末尾加 ret —— 进 ring3 时的返回地址也存进**静态**保存区。
 //   为什么必须（真缺陷，断点级实测）：原来蹦床靠 `ret` 从内核栈里弹返回地址，
 //   而 exit 之前处理器链可能已经压穿了"入口帧"那块栈：实测子进程
@@ -113,7 +118,15 @@ static User64Ctx64 g_user64_ctx64[U64_CTX_MAX];
 extern "C" uint64_t g_user64_ctxp64 = (uint64_t)(uintptr_t)&g_user64_ctx64[0];  // 当前任务的保存区
 extern "C" uint64_t g_user64_exit_code64 = 0;  // 最近一次用户 exit(code) 的 code（蹦床写进 rax）
 // 是否正处在"用户程序跑在 ring3"的状态：按槽位位图（exit 只对**本任务**这种状态才改写帧）
-static uint32_t g_user64_in_ring3_mask64 = 0;
+// ★ 扩容（任务表 16 -> 128）：128 槽 = 4 个字，索引 = slot/32、位 = 1u << (slot%32)。
+//   为什么必须拆成 4 个字：原来 1×u32 只覆盖 0..31，槽位 >= 32 时 `1u << 32` 是**未定义行为**
+//   （x86 上实际移位量只取低 5 位 -> 32 号槽会去改 0 号槽的位：退出时误清别人的 in_ring3，
+//   或者死循环不被识别成"还在 ring3"）。拆字之后 0..127 全覆盖，每个槽一个独立位。
+static const int U64_MASK_WORDS64 = (U64_CTX_MAX + 31) / 32;      // 128 槽 -> 4 个字
+static uint32_t g_user64_in_ring3_mask64[U64_MASK_WORDS64];
+// 槽位 -> 位图里的字与位（唯一口径：置位 / 清位 / 查询 / 回收四处的位运算全部走这两个助手）
+static inline uint32_t* u64_mask_word64(int slot) { return &g_user64_in_ring3_mask64[(uint32_t)slot / 32u]; }
+static inline uint32_t  u64_mask_bit64 (int slot) { return 1u << ((uint32_t)slot % 32u); }
 
 // 进 ring3 用的用户帧（静态：task_switch_iret64 只读它，且进入时 IF=0、立刻被 iretq 消费，
 // 所以多任务共用一块也安全 —— 见下面 user64_enter64 的 cli 说明）。
@@ -127,10 +140,27 @@ extern "C" uint64_t task_syscall_stack_top64()  __attribute__((weak));
 extern "C" int      task_slot_current64()       __attribute__((weak));
 
 // 当前任务槽位（0 = 任务 0 / 没有调度器）。多进程的"每任务一份"就靠它。
+// ★ 越界**不再静默归 0**：先打一条日志（只打一次，防刷屏）再归 0。
+//   为什么归 0 而不是返回 -1：四个调用方（u64_ctx_bind64 / 置位 / 清位 / 查询）都拿它直接当下标，
+//   返回 -1 会把一次越界立刻变成野写；归 0 = 退化到"任务 0 的那份静态保存区"，
+//   与没有调度器时逐字相同，而日志已经把事故现场（越界的槽号 + 上界）留下来了。
+//   正常情况下这条日志**不该出现**：槽号来自 task_slot_current64()，上界 = TASK64_MAX = U64_CTX_MAX。
+static int g_user64_slot_warn64 = 0;      // 越界日志只打一次
 static int u64_ctx_slot64() {
     if (!task_slot_current64) return 0;
     const int s = task_slot_current64();
-    return (s >= 0 && s < U64_CTX_MAX) ? s : 0;
+    if (s >= 0 && s < U64_CTX_MAX) return s;
+    if (!g_user64_slot_warn64) {
+        g_user64_slot_warn64 = 1;
+        dbg64_line_begin64();
+        dbg64_str("[USER64] ctx slot OUT OF RANGE slot=");
+        dbg64_dec(s < 0 ? (uint64_t)0xFFFFFFFFu : (uint64_t)(uint32_t)s);   // 负槽位打 0xFFFFFFFF，如实
+        dbg64_str(" max=");
+        dbg64_dec((uint64_t)U64_CTX_MAX);
+        dbg64_str(" -> fallback slot 0（任务槽数与 U64_CTX_MAX 不一致，见 usermode64.cpp）\n");
+        dbg64_line_end64();
+    }
+    return 0;
 }
 // 把汇编用的保存区指针指向当前任务那一份（进 ring3 前 / exit 改写帧前各一次）
 static void u64_ctx_bind64() { g_user64_ctxp64 = (uint64_t)(uintptr_t)&g_user64_ctx64[u64_ctx_slot64()]; }
@@ -164,11 +194,18 @@ static void u64_fpu_enable64() {
     dbg64_str(" (ring3 可使用 SSE/SSE2；无 FPU 上下文切换，如实标注)\n");
     dbg64_line_end64();
 }
+// 置位 / 清位 / 查询：全部走 u64_mask_word64 + u64_mask_bit64（slot/32 + 1u<<(slot%32)）。
+// 为什么不再 `1u << slot`：槽位 32..127 在 32 位字上是未定义移位（见上面位图那段），必须按字散开。
 static inline void u64_in_ring3_set64(int on) {
-    const uint32_t bit = 1u << u64_ctx_slot64();
-    if (on) g_user64_in_ring3_mask64 |= bit; else g_user64_in_ring3_mask64 &= ~bit;
+    const int      slot = u64_ctx_slot64();
+    const uint32_t bit  = u64_mask_bit64(slot);
+    uint32_t*      w    = u64_mask_word64(slot);
+    if (on) *w |= bit; else *w &= ~bit;
 }
-static inline bool u64_in_ring3_get64() { return (g_user64_in_ring3_mask64 >> u64_ctx_slot64()) & 1u; }
+static inline bool u64_in_ring3_get64() {
+    const int slot = u64_ctx_slot64();
+    return (*u64_mask_word64(slot) & u64_mask_bit64(slot)) != 0;
+}
 
 // ==================== 槽位回收（给 task64 的回收/强杀路径调用）====================
 // 缺陷与修法见 usermode64.h 的同名声明。三条不可少的动作：
@@ -180,9 +217,10 @@ static inline bool u64_in_ring3_get64() { return (g_user64_in_ring3_mask64 >> u6
 // 调用时机关中断（task_drain_reap 的临界区）/ 单 CPU：位图与保存区的读改写不会被并发穿插。
 extern "C" void user64_slot_release64(int slot) {
     if (slot < 0 || slot >= U64_CTX_MAX) return;
-    const uint32_t bit = 1u << slot;
-    const bool was_in_ring3 = (g_user64_in_ring3_mask64 & bit) != 0;
-    g_user64_in_ring3_mask64 &= ~bit;
+    const uint32_t bit = u64_mask_bit64(slot);            // 128 槽 = 4 个字：先定位到 slot/32 那个字
+    uint32_t* const mw = u64_mask_word64(slot);           // 名字避开下面保存区清零用的 w
+    const bool was_in_ring3 = (*mw & bit) != 0;
+    *mw &= ~bit;
     uint64_t* w = (uint64_t*)&g_user64_ctx64[slot];
     for (uint32_t i = 0; i < (uint32_t)(sizeof(User64Ctx64) / sizeof(uint64_t)); i++) w[i] = 0;
     if (g_user64_ctxp64 == (uint64_t)(uintptr_t)&g_user64_ctx64[slot]) {

@@ -30,7 +30,10 @@ enum Task64State : uint32_t {
     TASK64_DEAD    = 4
 };
 
-static const int      TASK64_MAX         = 16;
+// 为什么是 128 且必须与 PROC64_MAX **相等**：进程表按 1 进程 1 任务建模（proc64_create64 建任务，
+// 进程槽位与它的任务槽位一一对应）。任务数少于进程 = 进程建得出来却跑不起来；多于进程 = 多出的
+// 槽永远空着。这个等式由 proc64_selftest64 的 bit3 与 task64 的槽位扫描两处自检钉住。
+static const int      TASK64_MAX         = 128;   // 任务槽（必须 == PROC64_MAX：1 进程 1 任务）
 static const int      TASK64_NAME_MAX    = 16;
 // ★ v0.7.6：16KB -> 32KB。真缺陷实测：16KB 栈里 SYSCALL 处理器只有
 //   0x2000-0x1000-0xD0 = 0xF30（≈3.9KB）可用，而 execve -> VFS -> 磁盘读链路实测要

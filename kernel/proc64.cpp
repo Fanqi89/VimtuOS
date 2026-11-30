@@ -936,6 +936,18 @@ void proc64_init64() {
     dbg64_nl();
     dbg64_line_end64();
 
+    // ★ 容量自证（验收判据，格式勿改）：三个数都用常量拼出来，改了头文件这行自己就跟着变。
+    //   为什么单独打一行：proc_max 只说进程表；fd 表池与任务表是否跟上了，只有并排打印才能一眼核对。
+    dbg64_line_begin64();
+    dbg64_str("[PROC64] cap proc=");
+    dbg64_dec((uint64_t)PROC64_MAX);
+    dbg64_str(" task=");
+    dbg64_dec((uint64_t)TASK64_MAX);
+    dbg64_str(" fd_tables=");
+    dbg64_dec((uint64_t)FD64_TABLE_MAX);
+    dbg64_nl();
+    dbg64_line_end64();
+
     if (!own) {
         dbg64_line_begin64();
         dbg64_str("[PROC64] cr3 isolation OFF (boot paging is firmware-owned, check=");
@@ -2420,8 +2432,10 @@ int proc64_selftest64() {
     if (USER64_MMAP_VA64 < USER64_BRK_VA64 + USER64_BRK_BYTES64) fail |= 8;
     if (USER64_MMAP_VA64 + USER64_MMAP_MIN_BYTES64 > USER64_CODE_VA64 + USER64_WINDOW_BYTES64) fail |= 8;
     if (PROC64_FORK_MAX_PAGES < 16 || PROC64_FORK_MAX_PAGES > 4096) fail |= 8;
-    if (PROC64_MAX < 2 || PROC64_MAX > 64) fail |= 8;
-    if (PROC64_MAX > 16) fail |= 8;                       // 内存里那两张静态帧表是 16 项（见 fork/start）
+    // 为什么只留这两条：进程/任务表已经是 128，其余"16 项静态表"的旧上限检查（> 64 / > 16）随扩容作废；
+    // 真正会失配的只剩"两张表容量不一致"（1 进程 1 任务的建模约束）与"小到没法演示"。
+    // 注：fork/start 的两张静态帧表（s_frames / s_cframes）本身就是按 PROC64_MAX 声明的，自动跟着走。
+    if (PROC64_MAX < 2 || PROC64_MAX != TASK64_MAX) fail |= 8;
 
     // ---- bit1/bit2/bit4：只在隔离模式下才能真建进程 ----
     if (g_isolate64) {

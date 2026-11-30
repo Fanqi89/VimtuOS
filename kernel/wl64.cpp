@@ -175,8 +175,17 @@ static int  g_wl64_painted64 = 0;             // 面板底色/边框是否已经
 
 // seat：座位 id（每个持有者都是 1，语义 = "这台显示器的那个座位"）+ 每 pid 的键盘焦点 surface
 static const uint32_t WL64_SEAT_ID64 = 1;
-static const int WL64_FOCUS_SLOTS64  = 16;    // 下标 = pid % 16
-static uint32_t g_wl64_focus64[WL64_FOCUS_SLOTS64];
+// ★ 扩容（进程表 16 -> 128）：焦点表从"pid % 16 的哈希"改成**按 pid 精确匹配**的 128 条小表。
+//   为什么必须改：pid % 16 让 pid 16..127 与 pid 0..15 共用同一格 —— 两家的窗口轮流"指针命中"，
+//   键盘焦点就在两家的窗口之间来回跳（进程越多抢得越凶），而且 pid >= 128 之后任何定长取模都会重现这个坑。
+//   为什么不是把 16 直接改成 128 再做 pid % 128：跨进程 pid 是**全局自增且不复用**的
+//   （proc64 的 g_next_pid64 只增不减），跑久了 pid 必然 > 128，mod 128 会把 pid 1 和 pid 129 配成一对。
+//   精确匹配之后唯一还会撞的情形是"128 条记录被 128 个不同 pid 占满、又来了第 129 个 pid"，
+//   那时按 pid % 128 定点覆盖（下一步就把它变成自己的），属于可判定的一次性覆盖，不再是常态抢焦点。
+//   记录在进程退出时整条回收（wl64_proc_release64 -> wl64_focus_drop64），所以长期运行不会漏满。
+static const int WL64_FOCUS_SLOTS64 = PROC64_MAX;    // 128 条 {pid, surface id}，死 pid 由 drop 回收
+struct Wl64Focus64 { int pid; uint32_t sid; };       // pid = 0 表示这条记录空闲
+static Wl64Focus64 g_wl64_focus64[WL64_FOCUS_SLOTS64];
 static uint64_t g_wl64_seat_users64 = 0;      // 申请过座位的进程数（诊断）
 // 计时标定（rdtsc -> us；打点用）
 static uint64_t g_wl64_tsc_per_ms64 = 0;
@@ -238,8 +247,39 @@ int wl64_surfaces_held64() {
     const int64_t pid = wl64_pid64();
     return (pid > 0) ? wl64_count_of_pid64((int)pid) : 0;
 }
+// 取该 pid 的焦点 sid 指针（**会分配**：指针命中 / seat_get 都要写焦点，必须先有一条记录）。
+// 查找顺序：同 pid 记录 -> 第一条空闲记录 -> pid % 128 定点覆盖（表满，唯一还会撞的那种情形）。
 static inline uint32_t* wl64_focus_slot64(int pid) {
-    return &g_wl64_focus64[(uint32_t)(pid < 0 ? 0 : pid) % (uint32_t)WL64_FOCUS_SLOTS64];
+    const int want = (pid < 0) ? 0 : pid;
+    int freed = -1;
+    for (int i = 0; i < WL64_FOCUS_SLOTS64; i++) {
+        if (g_wl64_focus64[i].pid == want) return &g_wl64_focus64[i].sid;   // want == 0：落到空闲记录（sid 恒 0）
+        if (freed < 0 && g_wl64_focus64[i].pid == 0) freed = i;
+    }
+    const int idx = (freed >= 0) ? freed : (want % WL64_FOCUS_SLOTS64);
+    g_wl64_focus64[idx].pid = want;
+    g_wl64_focus64[idx].sid = 0;
+    return &g_wl64_focus64[idx].sid;
+}
+// 只查不建（清理路径用：不能让"正在销毁的进程"顺手占一条新记录）
+static inline uint32_t* wl64_focus_find64(int pid) {
+    const int want = (pid < 0) ? 0 : pid;
+    if (want == 0) return nullptr;                    // 0 = 空闲标记，不是真进程
+    for (int i = 0; i < WL64_FOCUS_SLOTS64; i++)
+        if (g_wl64_focus64[i].pid == want) return &g_wl64_focus64[i].sid;
+    return nullptr;
+}
+// 进程退出：整条记录回收（只清 sid 不清 pid 的话，128 条迟早被死 pid 占满 -> 又退化成定点覆盖）
+static inline void wl64_focus_drop64(int pid) {
+    const int want = (pid < 0) ? 0 : pid;
+    if (want == 0) return;
+    for (int i = 0; i < WL64_FOCUS_SLOTS64; i++) {
+        if (g_wl64_focus64[i].pid == want) {
+            g_wl64_focus64[i].pid = 0;
+            g_wl64_focus64[i].sid = 0;
+            return;
+        }
+    }
 }
 // 命中测试：返回最上层的、**有内容**的、包含 (x,y) 的 surface（z 序 = id 升序 -> 取 id 最大者）
 static Wl64Surface* wl64_hit64(int x, int y) {
@@ -798,8 +838,8 @@ static void wl64_free_surface64(Wl64Surface* s, const char* why) {
     s->used = 0;
     if (g_wl64_live64 > 0) g_wl64_live64--;
     // 键盘焦点指到它就清掉（下一次键盘事件会退回"本进程 id 最大的 surface"）
-    uint32_t* f = wl64_focus_slot64(pid);
-    if (*f == s->id) *f = 0;
+    uint32_t* f = wl64_focus_find64(pid);          // 只查不建：这条 surface 可能从来没拿到过焦点
+    if (f && *f == s->id) *f = 0;
 }
 // 按 pid 回收（进程退出/销毁的兜底；幂等）
 extern "C" void wl64_proc_release64(int pid) {
@@ -812,7 +852,7 @@ extern "C" void wl64_proc_release64(int pid) {
         wl64_free_surface64(s, "exit");
         surfs++;
     }
-    *wl64_focus_slot64(pid) = 0;
+    wl64_focus_drop64(pid);                        // 整条记录回收（pid + sid 一起清，否则 128 条会被死 pid 占满）
     // ★ B-wm：合成器进程退出/被杀 -> **交回合成权**（回到 A5 的内核合成老路）。
     // 为什么必须做：内核不能留着一个指向已死进程的"合成权"——否则提交队列永远没人来拉，
     // 表面上看就是"客户端提交了却什么都不显示"（假死）。交回之后内核合成继续工作，
