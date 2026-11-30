@@ -194,3 +194,61 @@ PASS 3b 反向对照：把 t3[0] 的数据块号 +1 -> CRC 必须不同  [0xB2EE
   下一步按 [HANDOVER_v01216_capacity.md](HANDOVER_v01216_capacity.md) §4 的清单走。
 - `tests/browsernet64_test.py` 的通过结论（见 §4）。
 - 真机 `[FB64]` 两行、IDE 装载 2 s（历史遗留，见封存单）。
+
+---
+
+## §8 同日续修（本轮追加，实测数据在下面）
+
+### 8.1 3 秒 ACK 停顿：根因找到了，也修掉了一层（有判据）
+
+新加判据 `rxpend`（RX 环里"已填未取"的描述符数 / 环长）第一次实测就打顶：
+
+```
+[SOCK64] pollstall h=200 idle_ms=2068 … dup=20 … rxpend=127/128
+[SOCK64] pollstall h=200 idle_ms=2616 … dup=26 … rxpend=127/128
+```
+
+**环填到多大就填多大** → 不是环小，而是**盲窗里没人泵收包**：GUI 合成一帧 45~125 ms，
+期间没有任何线程调用 `net64_poll64()`；环满后 e1000 **静默丢帧**，对端于是不停重传（`dup`）。
+
+修法（两层）：
+- RX 环 **32 → 128**、`NET64_POLL_MAX_FRAMES` **32 → 128**；
+- **PIT tick 软中断**：`net64_tick64()`（`kernel/x86_64.cpp` 的 tick 钩子，weak）每 4 ms 调
+  `e1000_rxq_pump64(8)`，把环里的帧搬进 32 帧软件 FIFO。**ISR 里只 memcpy + 归还描述符**，
+  不发包、不打日志（避免与被它打断的线程上下文 TX 打架）；线程侧 `e1000_recv64()` 先弹 FIFO，
+  空了再用 `pushfq; cli / popfq` 保护的短临界区取环。
+
+**实测（同一夹具，改造后）**：`rxpend=0/128` —— 环再也没被填满过，溢出丢帧这一类原因被根除。
+
+**残留（UNVERIFIED）**：仍偶发 `dup=27`（对端重传 27 次后又能继续）。同时 `retx=0`，
+说明**不是我们自己的重传定时器死锁**，也不是窗口更新死锁（每次都自愈）。
+仍未定的是"对端为什么那一刻不认我们的纯 ACK"；`[SOCK64] rx dup seg seq/ack/win + our_rcv/snd/una/iss`
+这条打点就是为下一步准备的。
+
+### 8.2 看图验收：图片"抓到了"是绿的，"画出来"还是红的
+
+`tests/browsernet64_test.py`（宿主自建页面：3 张 200×120 纯色 PNG 并排 + 96 KiB 正文，
+走 slirp `10.0.2.2` 纯 HTTP）最新一轮：
+
+| 判据 | 结果 | 证据 |
+|---|---|---|
+| R1 浏览器起来 | PASS | `[APPREG64] launch exec=/bin/browser` |
+| R1c 点标题栏取焦点 | FAIL（夹具） | `win=None`：`[WL64] blit … src=…,dst=…` 那行在本轮日志里没打出来，拿不到窗口矩形 —— 但 R2 仍 21/21，说明焦点其实是有的 |
+| R2 地址栏 21/21 键 | PASS | 逐键校验 + 重试（上一版 0/21、8/21 的 flake 已解决） |
+| R3 页面正文收齐 | **FAIL** | 只有 `fin body=295`（favicon 404）；正文 96 KiB 的 `fin` 没出现 → 需要查 HTML 那条 fetch 为什么没收尾 |
+| **R4 三张图片都收齐** | **PASS** | 按 PNG 实际长度逐条匹配 `fin body=<len> content_len=<len>`，3/3 —— 每张都跨多个 MSS |
+| R5b 截图里出现三种纯色 | **FAIL** | `{red:88, green:0, blue:0}`（88 是桌面/壁纸的红，不是我们的图）→ 图片**未绘制** |
+| R6 无 pollstall | FAIL | 残留 `dup=27`（见 8.1） |
+
+结论：**"能联网抓图"这条路已经通了（R4 三张图逐字节收齐）**，但"把图画到窗口上"还没通，
+下一步要查的是 NetSurf 图像内容 → bitmap → html redraw 这条链（不是网络层了）。
+另外夹具侧还有一个判据要修：窗口矩形应从 `[UI] perf`/`[WL64] blit` 任一处取，不能只认一行。
+
+### 8.3 本轮新增/改动的文件
+
+```
+kernel/x86_64.cpp      PIT tick 里挂 net64_tick64()（weak，安装介质内核不受影响）
+kernel/net64.cpp/.h    net64_tick64() = e1000_rxq_pump64(8)；NET64_POLL_MAX_FRAMES 128
+kernel/e1000_64.cpp/.h RX 环 128；RX 软件 FIFO（ISR 只搬不解析）；rxpend 峰值判据；rxq_full 计数
+tests/browsernet64_test.py  点标题栏取焦点 + 逐键校验重试 + R3 判据修正（取所有 fin 最大值）
+```

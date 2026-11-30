@@ -29,6 +29,9 @@ int net64_init64();
 // 非阻塞；一次最多处理若干个帧（有上界）。
 void net64_poll64();
 
+// ★ v0.12.16e：PIT tick 里调（ISR 上下文）。只把 RX 环搬进软件 FIFO，不发包、不打日志。
+void net64_tick64();
+
 // 发一个 ARP 请求（广播）问 ip 的 MAC。返回 0 = 已发出；-1 = 无链路/发送失败。
 int net64_arp_request64(uint32_t ip);
 

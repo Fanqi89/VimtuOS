@@ -40,7 +40,9 @@ void sock64_rx64(uint8_t proto, uint32_t src_ip, const uint8_t* payload, int len
 #define NET64_TTL          64
 #define NET64_ICMP_ID      0x5649  // "VI"
 #define NET64_MAX_PAYLOAD  (NET64_FRAME_MAX - NET64_ETH_HDR - NET64_IP_HDR)
-#define NET64_POLL_MAX_FRAMES 32   // 单次 poll 最多处理多少帧（防止无限循环）
+// ★ v0.12.16d：32 -> 128。上限必须 >= RX 环长（128），否则"一次 poll 取不完一整环"，
+//   在 GUI 掉帧的间隙里还是会把环留满。
+#define NET64_POLL_MAX_FRAMES 128  // 单次 poll 最多处理多少帧（防止无限循环）
 
 // 超时：250Hz PIT 下 500 tick = 2 秒。用 tick 而不是忙等次数：QEMU 慢/快都一致。
 #define NET64_ARP_TIMEOUT_TICKS   500
@@ -400,6 +402,14 @@ static void n64_handle_frame(const uint8_t* f, int len) {
 }
 
 // ==================== 对外 API ====================
+// ★ v0.12.16e：PIT tick（ISR）调用。**只搬不解析**：把 e1000 环里的帧挪进软件 FIFO。
+//   为什么不在 ISR 里直接解析：解析会发 ACK（TX），会和被它打断的线程上下文 TX 打架。
+//   每 tick 搬 8 帧 -> 250 Hz × 8 = 2000 帧/s 上限，远高于 slirp 的推送速率。
+void net64_tick64() {
+    if (!g_up) return;
+    e1000_rxq_pump64(8);
+}
+
 void net64_poll64() {
     if (!g_up) return;
     for (int i = 0; i < NET64_POLL_MAX_FRAMES; i++) {

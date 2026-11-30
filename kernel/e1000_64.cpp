@@ -87,7 +87,10 @@ static const uint8_t E1000_TXD_CMD_RS   = 0x08;    // Report Status（写完置 
 static const uint8_t E1000_DESC_DD      = 0x01;    // Descriptor Done
 static const uint8_t E1000_DESC_EOP     = 0x02;    // RX：帧结束
 
-static const int E1000_RX_DESC_N = 32;             // RX 环：32 × 16B 描述符
+// ★ v0.12.16d：32 -> 128。GUI 一帧合成 45~125 ms（实测 us=124583），这期间没人调用 net64_poll64；
+//   32 个 2 KiB 描述符最多缓冲 64 KiB，正好等于一个 TCP 窗口，一旦打满 e1000 就**静默丢帧**，
+//   对端于是不停重传（实测 [SOCK64] pollstall … dup=29）。128 × 2 KiB = 256 KiB 足够吸收。
+static const int E1000_RX_DESC_N = 128;            // RX 环：128 × 16B 描述符
 static const int E1000_TX_DESC_N = 32;             // TX 环：32 × 16B 描述符
 static const int E1000_RX_BUF_SZ = 2048;           // RCTL.BSIZE=2048
 static const int E1000_DESC_BYTES = 16;            // ★ legacy 描述符是 16 字节，必须按 16 对齐
@@ -149,6 +152,17 @@ static uint64_t g_rx_drop = 0;     // 坏帧（缺 EOP / 跨描述符拼不出�
 static uint64_t g_rx_noeop = 0;    // 其中：描述符缺 EOP
 static uint64_t g_rx_trunc = 0;    // 其中：帧长 > 调用方缓冲（被截断，上层会判 total>len）
 static uint64_t g_tx_full = 0;     // TX 描述符等不到 DD
+static uint64_t g_rx_pend_max = 0; // ★ v0.12.16d：RX 环"已填未取"峰值（判"环满丢帧"）
+
+// ★ v0.12.16e：RX 软件 FIFO（ISR 把环里的帧搬到这里，线程上下文再解析）。
+//   32 帧 × 1600 B = 51 KiB .bss。为什么必须有这一层：ring 只是"硬件的邮箱柜"，
+//   只要没人取就会满；而 GUI 合成一帧就要 45~125 ms，期间没有任何线程在泵收包。
+#define E1000_RXQ_N      32
+#define E1000_RXQ_FRAME  1600
+static uint8_t  g_rxq_buf[E1000_RXQ_N][E1000_RXQ_FRAME];
+static uint16_t g_rxq_len[E1000_RXQ_N];
+static volatile int g_rxq_head = 0, g_rxq_tail = 0;
+static uint64_t g_rxq_full = 0;
 
 // ==================== 小工具 ====================
 static const char E1000_HEXL[] = "0123456789abcdef";   // 统一小写（验收 grep 用字符类）
@@ -495,9 +509,68 @@ int e1000_send64(const void* frame, int len) {
 //   net64_poll64 又把 0 当成"环空了"立刻 break —— 于是只要环里出现过一次"取走但拼不出"的情况，
 //   同一次突发里**后面的描述符全部留在环里没人取**，上层只看到第一段数据。
 //   现在：一直取到 EOP（有界 = 整环），按顺序拼成整帧；拼不出来才算一次坏帧，返回值 -2 与"空环"区分开。
+// ---- RX 软件 FIFO（v0.12.16e）----
+// 只在**关中断**的短临界区里被调用（ISR 侧天然关中断；线程侧用 cli/popfq 包住）。
+void e1000_rxq_pump64(int budget) {
+    if (!g_ok) return;
+    for (int k = 0; k < budget; k++) {
+        E1000RxDesc* d = &g_rx_ring[g_rx_cur];
+        if ((d->status & E1000_DESC_DD) == 0) return;          // 环里没新帧
+        const int next = (g_rxq_head + 1) % E1000_RXQ_N;
+        int len = (int)d->length;
+        if (len < 0) len = 0;
+        if (len > E1000_RXQ_FRAME) { len = E1000_RXQ_FRAME; g_rx_trunc++; }
+        const bool eop = (d->status & E1000_DESC_EOP) != 0;
+        if (next == g_rxq_tail) g_rxq_full++;                  // FIFO 满：只计数，照样还描述符
+        else if (len > 0 && eop) {
+            memcpy_64(g_rxq_buf[g_rxq_head], (const void*)(uintptr_t)d->addr, (uint64_t)len);
+            g_rxq_len[g_rxq_head] = (uint16_t)len;
+            g_rxq_head = next;
+        } else if (!eop) {
+            g_rx_noeop++;
+        }
+        d->status = 0;                                         // 归还描述符
+        ewr(E1000_REG_RDT, (uint32_t)g_rx_cur);
+        g_rx_cur = (g_rx_cur + 1) % E1000_RX_DESC_N;
+    }
+}
+
+static int e1000_rxq_pop(void* buf, int max) {
+    if (g_rxq_tail == g_rxq_head) return 0;
+    int len = (int)g_rxq_len[g_rxq_tail];
+    int got = 0;
+    if (len > 0 && buf && max > 0) {
+        got = (len < max) ? len : max;
+        if (got < len) g_rx_trunc++;
+        memcpy_64(buf, g_rxq_buf[g_rxq_tail], (uint64_t)got);
+    }
+    g_rxq_tail = (g_rxq_tail + 1) % E1000_RXQ_N;
+    if (got > 0) g_rx_count++;
+    return got > 0 ? got : -2;
+}
+
 int e1000_recv64(void* buf, int max) {
     if (!g_ok) return -1;
+    {
+        const int q = e1000_rxq_pop(buf, max);
+        if (q != 0) return q;
+    }
+    // FIFO 空：关中断把环里现成的帧搬进 FIFO，再弹一次（ISR 与线程共享 g_rx_cur，必须互斥）
+    __asm__ volatile("pushfq; cli" ::: "memory");
+    e1000_rxq_pump64(16);
+    __asm__ volatile("popfq" ::: "memory");
+    {
+        const int q = e1000_rxq_pop(buf, max);
+        if (q != 0) return q;
+    }
     if ((g_rx_ring[g_rx_cur].status & E1000_DESC_DD) == 0) return 0;   // 非阻塞：没有新帧
+    // ★ v0.12.16d：硬件头（RDH）比我们的游标超前多少 = 环里"已填未取"的描述符数。
+    //   它逼近环长就说明"这一拍没人收包、差点被硬件丢掉"。实测判据，不靠猜。
+    {
+        const int rdh = (int)erd(E1000_REG_RDH);
+        int pend = (g_rx_cur - (rdh % E1000_RX_DESC_N) + E1000_RX_DESC_N) % E1000_RX_DESC_N;
+        if (pend > 0 && (uint64_t)pend > g_rx_pend_max) g_rx_pend_max = (uint64_t)pend;
+    }
     int got = 0;
     bool bad = false;
     for (int n = 0; n < E1000_RX_DESC_N; n++) {
@@ -536,6 +609,9 @@ uint64_t e1000_rx_drop64()   { return g_rx_drop; }
 uint64_t e1000_rx_noeop64()  { return g_rx_noeop; }
 uint64_t e1000_rx_trunc64()  { return g_rx_trunc; }
 uint64_t e1000_tx_full64()   { return g_tx_full; }
+uint64_t e1000_rx_pend_max64() { return g_rx_pend_max; }
+uint64_t e1000_rxq_full64()    { return g_rxq_full; }
+int      e1000_rx_desc_n64()   { return E1000_RX_DESC_N; }
 int e1000_link64()           { return (g_ok && g_link) ? 1 : 0; }
 
 // ==================== 自检 ====================

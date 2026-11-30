@@ -164,6 +164,85 @@ def type_verified(mon, vm, text, since):
 
 
 
+def cur_pos(vm):
+    """从串口 [UI] perf 的 cur=x,y 取当前指针位置（1 fps，够用）。"""
+    m = None
+    for m in re.finditer(r"cur=(\d+),(\d+)", vm.log()):
+        pass
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def win_rect(vm):
+    """从 [WL64] blit … src=0,?,W,H dst=X,Y 取前台窗口矩形（没有就 None）。"""
+    m = None
+    for m in re.finditer(r"\[WL64\] blit surf=\d+[^\n]*?src=0,\d+,(\d+),(\d+) dst=(\d+),(\d+)", vm.log()):
+        pass
+    if m is None:
+        return None
+    w, h, x, y = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return (x, y, w, h)
+
+
+def move_to(mon, vm, tx, ty, rounds=16):
+    """闭环把指针挪到 (tx,ty)：先量一次"1 单位 = 多少像素"，再按比例走。
+    为什么不用固定步长：QEMU 的 mouse_move 单位与客户机灵敏度绑定（实测 sens=1700），
+    写死步长会在不同机器/不同窗口缩放下走到别处去。"""
+    p0 = cur_pos(vm)
+    if p0 is None:
+        return False
+    mon.send("mouse_move 10 10", wait=0.12)
+    time.sleep(1.3)                                  # 等一条 [UI] perf
+    p1 = cur_pos(vm)
+    if p1 is None:
+        return False
+    kx = (p1[0] - p0[0]) / 10.0
+    ky = (p1[1] - p0[1]) / 10.0
+    if abs(kx) < 0.05:
+        kx = 1.0
+    if abs(ky) < 0.05:
+        ky = 1.0
+    for _ in range(rounds):
+        p = cur_pos(vm)
+        if p is None:
+            return False
+        dx, dy = tx - p[0], ty - p[1]
+        if abs(dx) <= 8 and abs(dy) <= 8:
+            return True
+        ux = max(-500, min(500, int(round(dx / kx))))
+        uy = max(-500, min(500, int(round(dy / ky))))
+        if ux == 0 and abs(dx) > 8:
+            ux = 1 if dx > 0 else -1
+        if uy == 0 and abs(dy) > 8:
+            uy = 1 if dy > 0 else -1
+        mon.send("mouse_move %d %d" % (ux, uy), wait=0.12)
+        time.sleep(1.3)
+    p = cur_pos(vm)
+    return p is not None and abs(p[0] - tx) <= 14 and abs(p[1] - ty) <= 14
+
+
+def click_at(mon, vm, tx, ty):
+    if not move_to(mon, vm, tx, ty):
+        return False
+    mon.send("mouse_button 1", wait=0.25)
+    mon.send("mouse_button 0", wait=0.30)
+    time.sleep(0.8)
+    return True
+
+
+def focus_browser(mon, vm):
+    """v0.12.10 的定案：**指针按下是焦点迁移的唯一触发点**。
+    所以给浏览器窗口焦点不能靠"敲一个键看看有没有反应"，必须真的点它。
+    点**标题栏**（窗口顶部 25 px，src=0,25 说明内容从 25 开始）而不是页面内容 —— 免得
+    顺手点中首页里的链接把页面导航走。"""
+    r = win_rect(vm)
+    if r is None:
+        return False
+    x, y, w, h = r
+    tx = min(max(x + 40, x + 1), x + w - 40)
+    ty = y + 12
+    return click_at(mon, vm, tx, ty)
+
+
 def wait_re(vm, pattern, timeout):
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -209,22 +288,38 @@ def main():
         wait_re(vm, r"\[BROWSER\] home=default", 200)
         time.sleep(2.0)
 
-        log0 = len(vm.log())
-        got = type_verified(mon, vm, url, log0)
-        if got != url:
-            # 掉键：清空后重来一次（BackSpace 也走同一条键盘通路，只发不收，不需要校验）
+        # ★ 焦点必须**真的点出来**（v0.12.10 定案：指针按下 = 焦点迁移的唯一触发点）。
+        #   上一版靠"敲键看看有没有反应"，实测有整轮 21 个键都没进窗口的（0/21）。
+        foc = focus_browser(mon, vm)
+        check("R1c 浏览器窗口拿到焦点（点标题栏）", foc, "win=%r cur=%r" % (win_rect(vm), cur_pos(vm)))
+
+        got = ""
+        for attempt in range(3):
+            log0 = len(vm.log())
+            got = type_verified(mon, vm, url, log0)
+            if got == url:
+                break
+            print("  [retry] 第 %d 次只收到 %d/%d：%r -> 清空 + 重新点焦点" % (attempt + 1, len(got), len(url), got))
             for _ in range(48):
                 mon.key("backspace", wait=0.12)
             time.sleep(0.5)
-            log0 = len(vm.log())
-            got = type_verified(mon, vm, url, log0)
+            focus_browser(mon, vm)
         check("R2 地址栏收到全部按键", got == url,
               "收到 %d/%d：%r" % (len(got), len(url), got))
         mon.key("ret", wait=1.0)
 
-        fin_page = wait_re(vm, r"\[VIMTU\] fin body=(\d+) content_len=(\d+) host=10\.0\.2\.2", 120)
-        check("R3 页面正文收齐", fin_page is not None and int(fin_page.group(1)) > 40000,
-              fin_page.group(0) if fin_page else "(无 fin 行)")
+        # ★ 判据修正：`wait_re` 返回的是**最后一条**匹配，而 llcache 末尾还会去取 /favicon.ico
+        #   （我们回 404，body=295）—— 拿最后一条判"页面收齐"必然假红。改成取所有 fin 里的最大值。
+        page_len = 0
+        t_page = time.time()
+        while time.time() - t_page < 120:
+            for m in re.finditer(r"\[VIMTU\] fin body=(\d+) content_len=(\d+) host=10\.0\.2\.2", vm.log()):
+                page_len = max(page_len, int(m.group(1)))
+            if page_len > 40000:
+                break
+            time.sleep(1.0)
+        check("R3 页面正文收齐（取所有 fin 最大值，避开 favicon 404 的小页面）", page_len > 40000,
+              "body=%d（期望 > 40000）" % page_len)
 
         # 每张图都要有自己的 fin（llcache 里按 URL 逐条取）
         got_imgs = set()

@@ -436,6 +436,9 @@ extern "C" int sig64_user_fault64(uint64_t int_no, pt_regs64* r) __attribute__((
 //   内核里，由这里在下一个 4 ms tick 真正入队 —— 这就是"提交后立即返回、帧边界再投递"。
 //   weak：安装介质内核不链 drm64.cpp —— 那时指针为 0，一个字节的行为都不变。
 extern "C" void drm64_tick64(void) __attribute__((weak));
+// ★ v0.12.16e：网卡收帧的 tick 钩子（kernel/net64.cpp 的 net64_tick64）。ISR 里只搬 FIFO。
+//   weak：安装介质内核不链 net64/sock64 时指针为 0，一个字节的行为都不变。
+extern "C" void net64_tick64(void) __attribute__((weak));
 
 extern "C" void isr_handler64(pt_regs64* r) {
     const uint64_t no = r->int_no;
@@ -446,6 +449,7 @@ extern "C" void isr_handler64(pt_regs64* r) {
     if (no == 32) {
         g_ticks64++;
         if (drm64_tick64) drm64_tick64();       // ★ v0.9.20：DRM 事件投递（无事件时只读一个 int）
+        if (net64_tick64) net64_tick64();       // ★ v0.12.16e：把网卡环搬进软件 FIFO（防盲窗丢帧）
         pic_eoi(0);
         ISO64_TICK64();                          // ★ v0.12.0：SMAP 探针模式的"重新武装"钩子（非探针模式为空）
         schedule64(r);
