@@ -12,7 +12,8 @@
 ```powershell
 cd C:\Users\fanqi\Desktop\VimtuOS\Vimtu64
 Select-String build64.sh -Pattern '^VIMTUOS_VERSION'            # 0.12.20
-(Get-Item build64\kernel64_os.bin).Length                       # 见 §5 实测值
+(Get-Item build64\kernel64_os.bin).Length                       # 3,683,152（见 §5）
+git rev-parse v0.12.20                                          # f6978d91…（annotated → fcdea528）
 py -3 tests\flock64_test.py                                     # 文件锁跨进程（本批新增）
 py -3 tests\appstore64_test.py                                  # 商店（含 R18 键盘 / R19 管道进度）
 py -3 tests\vpm64_test.py                                       # vpm 链路（回归）
@@ -162,10 +163,16 @@ v0.12.19 登记的偶发（`install` 约 1/6 概率 `code=11` VP_E_IO，随后�
 
 ## §5 收尾状态
 
-**本批没有发版**（这是有意为之）：工程三第 1 批（文件锁）做完了，第 2 批（clone/futex）
-还没做 —— 两批一起发 `v0.12.20`，免得一个版本号里塞半条主线。所以：
-**tag / GitHub Release 都还没有**，`VIMTUOS_VERSION` 已经是 `0.12.20`（内核串、
-`/proc/version` 自报都验过：`tests/version64_test.py` 8/8）。
+**已发版**（2026-12-01）：`tag v0.12.20` = `f6978d91b46a82dff4405d3097cc3b74931bac28`
+（annotated → commit `fcdea528`），GitHub Release **`464777884`**。
+本版只含工程三第 1 批（文件锁）；第 2 批（clone/futex）留到下一版，**不塞半条主线**进同一个号。
+
+发布产物（`rel_v01220.py` 双向核对全 PASS，旧版 v0.12.19 附件 id/size/digest/updated_at 全等未动）：
+
+| 附件 | 大小 | sha256 |
+|---|---|---|
+| `vimtu64-64.iso` | 98,523,136 B | `250e5de07ce968c66460d003af7d572c3ffdd4fc2fc293879e7a119ce3fa5f06` |
+| `vimtu64-64.img` | 47,749,632 B | `26fdd61365973b6c748e2cb092fd46ae978e00a63fc59ffb818434f8b125635f` |
 
 实测数字（`bash build64.sh` EXIT=0，约 11.8 min）：
 
@@ -175,6 +182,7 @@ v0.12.19 登记的偶发（`install` 约 1/6 概率 `code=11` VP_E_IO，随后�
 | `build64/store/store.elf` | **98,464** |
 | `build64/vpm/vpm.elf` | **153,720** |
 | `build64/sysdisk.img` | **43,554,816** |
+（卷内 `/bin/store` 与 `/bin/vpm` 走 `alias_vol_path` 落成 `/usr/bin/*`，文件字节同上。）
 
 验收（全绿）：
 
