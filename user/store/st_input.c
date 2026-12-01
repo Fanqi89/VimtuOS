@@ -68,8 +68,9 @@ int st_action_search(struct StApp* a, const char* kw) {
     if (!kw) kw = "";
     while (kw[i] && i < ST_KW_MAX - 1) { a->m.kw[i] = kw[i]; i++; }
     a->m.kw[i] = 0;
-    a->m.top = 0;
+    a->m.top = 0;                   /* 搜索一变，列表回到顶部（否则会停在看不见的行上） */
     a->m.sel = -1;
+    a->kwcaret = i;                 /* ★ v0.12.20：光标跟到词尾（Enter 搜索之后接着打字） */
     const int hits = view_count(a);
     printf("[STORE] search kw=%s hits=%d\n", a->m.kw, hits);
     st_dirty_add(&a->dirty, 0, 0, ST_W, ST_TOP_H);
@@ -265,8 +266,11 @@ void st_action_on_done(struct StApp* a, int code) {
     }
 }
 
-/* ==================== 点击 ==================== */
-int st_click(struct StApp* a, int x, int y) {
+/* ==================== 点击 ====================
+ * ★ v0.12.20：点击是**键盘焦点**的唯一迁移点（与内核 ev64_route64 的"指针按下才迁焦点"
+ *   同一条设计）：点搜索框 = 拿走焦点，点别处 = 放掉焦点。外壳 st_click 做这件事，
+ *   真正的分派在 st_click_body 里（它有很多提前 return，放外壳里才漏不掉）。 */
+static int st_click_body(struct StApp* a, int x, int y) {
     /* 详情面板优先（它是模态的） */
     if (a->detail) {
         const int by = ST_DET_Y + ST_DET_H - 58;
@@ -292,7 +296,7 @@ int st_click(struct StApp* a, int x, int y) {
     /* 顶栏：搜索框 / 日志 / 刷新 */
     if (inside(x, y, ST_SEARCH_X, ST_SEARCH_Y, ST_SEARCH_W, ST_SEARCH_H)) {
         printf("[STORE] click x=%d y=%d hit=search idx=-1\n", x, y);
-        return 1;
+        return 1;               /* 焦点已由 st_click 外壳迁移过来 */
     }
     if (inside(x, y, ST_BTN_LOG_X, ST_BTN_Y, ST_BTN_LOG_W, ST_BTN_H)) {
         printf("[STORE] click x=%d y=%d hit=btn-log idx=-1\n", x, y);
@@ -363,9 +367,46 @@ int st_scroll(struct StApp* a, int n) {
     return after;
 }
 
+/* 点击外壳：唯一的**键盘焦点迁移点**（点搜索框拿走焦点，点别处放掉）。
+ * 为什么放在外壳：st_click_body 里有 10 多个提前 return，逐个加清理必然漏一个。 */
+int st_click(struct StApp* a, int x, int y) {
+    const int on_kw = inside(x, y, ST_SEARCH_X, ST_SEARCH_Y, ST_SEARCH_W, ST_SEARCH_H);
+    if (on_kw && !a->kwfocus) {
+        a->kwfocus = 1;
+        printf("[STORE] kw focus=1 caret=%d kw=%s\n", a->kwcaret, a->m.kw);
+        st_dirty_add(&a->dirty, 0, 0, ST_W, ST_TOP_H);
+    } else if (!on_kw && a->kwfocus) {
+        a->kwfocus = 0;
+        printf("[STORE] kw focus=0\n");
+        st_dirty_add(&a->dirty, 0, 0, ST_W, ST_TOP_H);
+    }
+    return st_click_body(a, x, y);
+}
+
 /* ==================== 键盘 ==================== */
+/* ==================== 键盘（★ v0.12.20：真的能打字了）====================
+ * 内核 ev64_key_press64 送来的 `code` 就是**解码后的字符**（kernel/input.cpp 的 kbd_map /
+ * kbd_map_shift 已经做完 Shift/Caps 的换算），所以这里不需要任何扫描码表：
+ *   0x20..0x7E  可打印 ASCII -> 插到光标处
+ *   0x08        退格（kbd_map 里 Backspace 就是 '\b'）
+ *   0x0A / 0x0D 回车 = 立刻按 kw 搜索
+ *   V64_KEY_*   方向键/翻页/Esc 等特殊键
+ * 焦点规则：只有搜索框有焦点（a->kwfocus）时字符才进 kw；否则方向键照旧滚列表。
+ * 如实边界：**没有输入法**（内核 kbd_ime_available64() 恒 0），只能输入 ASCII。
+ */
+static void kw_repaint(struct StApp* a) {
+    st_dirty_add(&a->dirty, 0, 0, ST_W, ST_TOP_H);        /* 顶栏（搜索框+光标） */
+    st_dirty_add(&a->dirty, ST_LIST_X, ST_LIST_Y, ST_LIST_W, ST_LIST_H);
+}
+
 int st_key(struct StApp* a, uint32_t code) {
     if (code == V64_KEY_ESC) {
+        if (a->kwfocus) {                                  /* 先退焦点，再关面板，最后关窗 */
+            a->kwfocus = 0;
+            kw_repaint(a);
+            printf("[STORE] key esc target=search kw=%s\n", a->m.kw);
+            return 1;
+        }
         if (a->detail) {
             a->detail = 0;
             st_dirty_add(&a->dirty, ST_LIST_X, ST_LIST_Y, ST_LIST_W, ST_LIST_H);
@@ -376,9 +417,54 @@ int st_key(struct StApp* a, uint32_t code) {
         a->quit = 1;
         return 1;
     }
+    if (code == V64_KEY_LEFT) {
+        if (a->kwfocus && a->kwcaret > 0) { a->kwcaret--; kw_repaint(a); }
+        else (void)st_scroll(a, 0);
+        return 1;
+    }
+    if (code == V64_KEY_RIGHT) {
+        if (a->kwfocus) {
+            int n = 0;
+            while (a->m.kw[n]) n++;
+            if (a->kwcaret < n) a->kwcaret++;
+            kw_repaint(a);
+        }
+        return 1;
+    }
     if (code == V64_KEY_DOWN) return st_scroll(a, 1) >= 0;
     if (code == V64_KEY_UP) return st_scroll(a, -1) >= 0;
     if (code == V64_KEY_PAGEDOWN) return st_scroll(a, ST_ROWS) >= 0;
     if (code == V64_KEY_PAGEUP) return st_scroll(a, -ST_ROWS) >= 0;
+
+    /* ---- 文本编辑（只在搜索框有焦点时生效）---- */
+    if (!a->kwfocus) return 0;
+    int n = 0;
+    while (a->m.kw[n]) n++;
+    if (code == 0x08 || code == 0x7F) {                    /* 退格 / DEL */
+        if (a->kwcaret > 0 && n > 0) {
+            for (int i = a->kwcaret - 1; i < n; i++) a->m.kw[i] = a->m.kw[i + 1];
+            a->kwcaret--;
+            printf("[STORE] kw backspace caret=%d kw=%s\n", a->kwcaret, a->m.kw);
+            kw_repaint(a);
+            return 1;
+        }
+        return 1;
+    }
+    if (code == 0x0A || code == 0x0D) {                    /* 回车 = 按当前 kw 搜索 */
+        const int hits = st_action_search(a, a->m.kw);
+        printf("[STORE] kw enter kw=%s hits=%d\n", a->m.kw, hits);
+        return 1;
+    }
+    if (code >= 0x20 && code <= 0x7E) {                    /* 可打印 ASCII */
+        if (n >= ST_KW_MAX - 1) { printf("[STORE] kw full n=%d\n", n); return 1; }
+        if (a->kwcaret < 0) a->kwcaret = 0;
+        if (a->kwcaret > n) a->kwcaret = n;
+        for (int i = n; i >= a->kwcaret; i--) a->m.kw[i + 1] = a->m.kw[i];
+        a->m.kw[a->kwcaret] = (char)code;
+        a->kwcaret++;
+        printf("[STORE] kw type ch=%c caret=%d kw=%s\n", (char)code, a->kwcaret, a->m.kw);
+        kw_repaint(a);
+        return 1;
+    }
     return 0;
 }

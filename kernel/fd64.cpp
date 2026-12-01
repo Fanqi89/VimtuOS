@@ -37,6 +37,9 @@ int64_t evdev64_read64(int which, void* ubuf, uint64_t len) __attribute__((weak)
 int64_t drm64_events_read64(int pid, void* buf, uint64_t len) __attribute__((weak));
 int     drm64_events_pending64(int pid) __attribute__((weak));
 int     proc64_current_pid64() __attribute__((weak));
+// ★ v0.12.20：关 fd 时放掉本进程在该文件上的 flock（见 kernel/flock64.h 的说明）。
+//   弱引用：安装介质内核不链 flock64.cpp 时这里为 0 -> 自然跳过。
+void flock64_on_close64(int fd) __attribute__((weak));
 
 #include "vfs64.h"     // ★ v6：fd_file_max64() 要读**当前卷**的单文件上限
 // ★ v6：当前卷的单文件上限。为什么需要这一层：上限现在是**按卷**的
@@ -637,6 +640,9 @@ int fd64_close64(int fd) {
     t->slot[fd] = nullptr;
     // ★ 写者关闭了 /etc/apps.json -> 让 app64 在**它自己的上下文里**重读一遍注册表
     //   （见上面的弱声明与 kernel/app64.cpp 的说明）。必须在 unref 之前：对象可能被释放。
+    // ★ v0.12.20：关掉一个文件 fd 也放掉本进程在该 (卷,路径) 上的 flock（POSIX 记录锁语义）。
+    //   同样必须在 fd64_of_unref64 之前 —— 对象一旦释放，of->path 就没了。
+    if (of->kind == FD64_KIND_FILE && flock64_on_close64) flock64_on_close64(fd);
     if (of->writable && app64_registry_on_close64) app64_registry_on_close64(of->path, 1);
     fd64_of_unref64(of);
     dbg64_line_begin64();

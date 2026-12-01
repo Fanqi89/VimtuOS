@@ -385,3 +385,30 @@ long long vp_now(void) {
 void vp_sleep_ms(int ms) {
     if (ms > 0) Sleep((DWORD)ms);
 }
+
+/* ==================== ★ v0.12.20（工程三）：文件锁 / 进程原语（宿主侧）====================
+ * ★ 如实登记：**宿主后端没有跨进程文件锁**。
+ *   Windows 没有与 flock 对应的"按路径的 pid 锁"，而 vpm_host_test 是**单进程**跑完
+ *   79 条断言（没有并发读者/写者），在这里用 CreateFileA(share=0) 模拟只会引入新的
+ *   "句柄占用 -> 后续 rename 失败"的假故障。
+ *   所以：vp_flock 返回 0（no-op）、vp_lock_acquire 返回 1、vp_lock_release 什么也不做。
+ *   跨进程阻塞语义的**唯一**证据在 ring3 侧（`vpm lockprobe` + tests/flock64_test.py）。
+ *   fork 同理：Windows 没有 fork，vpm_fork 返回 -ENOSYS(38)。
+ */
+int vp_flock(int fd, int op) { (void)fd; (void)op; return 0; }
+int vp_fork(void) { return -38; }                 /* -ENOSYS：宿主侧不 fork */
+int vp_waitpid(int pid, int* status) { (void)pid; if (status) *status = 0; return -38; }
+void vp_exit_now(int code) { ExitProcess((UINT)code); }
+int vp_getpid(void) { return (int)GetCurrentProcessId(); }
+int vp_lock_acquire(int mode, int nb) { (void)mode; (void)nb; return 1; }   /* no-op 句柄 */
+void vp_lock_release(int h) { (void)h; }
+/* fcntl 的记录锁：宿主侧同样 no-op（见上面那段说明），但**返回值口径一致**：
+ * F_GETLK 报"没有冲突"（UNLCK/0），SETLK 报成功。 */
+int vp_fcntl_lock(int fd, int cmd, int type, int* out_type, int* out_pid) {
+    (void)fd; (void)type;
+    if (cmd == VP_F_GETLK) {
+        if (out_type) *out_type = VP_F_UNLCK;
+        if (out_pid)  *out_pid = 0;
+    }
+    return 0;
+}

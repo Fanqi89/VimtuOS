@@ -47,6 +47,7 @@
 #include "usermode64.h" // 用户态（ring3）：建用户页 + 进/出 ring3（只在系统内核路径里调用）
 #include "display64.h"  // 运行期显示层：模式清单 + 0x3DA 实测刷新率 + EDID 对比（只进系统内核）
 #include "fd64.h"       // 小 FD 层（终端文件命令 + ring3 open/read/close 的公共底座）
+#include "flock64.h"    // ★ v0.12.20：文件锁（flock/fcntl 记录锁）的自检
 #include "syscall64.h"  // int 0x80 系统调用分发（两份内核都链接实现，安装程序不调用）
 #include "app64.h"      // VAP64 可安装应用：安装器 + 启动器（只进系统内核，见 os_boot_path）
 #include "elf64.h"      // ELF64 加载器（自有静态 ELF64 程序 + syscall 指令路径；只进系统内核）
@@ -1401,6 +1402,10 @@ display64_init64();
             // ---- 批次 B：FD 层自检（路径规范化 + 目录句柄）；终端文件命令与 ring3
             //      open/read/close 都走这一层（kernel/fd64.cpp）。放在 VFS 挂载成功之后。----
             (void)fd64_selftest64();
+            // ---- ★ v0.12.20（工程三）：文件锁表的**记账**自检（不碰盘、不需要第二个进程）----
+            //   它只证明"找锁、冲突判定、槽满边界"这三件事；真正的跨进程阻塞由 ring3 夹具
+            //   （tests/flock64_test.py + `vpm lockprobe`）证明 —— 两条证据都写在交接单里。
+            (void)flock64_selftest64();
         } else {
             // ★ 批次 K：系统卷挂不上（例如"装好但主分区还没格式化"的盘）也**照常枚举盘符** ——
             //   FAT32 只读卷（ESP / U 盘）不依赖 VimtuFS2，文件管理器和终端仍然要能进去看。

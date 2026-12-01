@@ -64,14 +64,34 @@ static void out_line(const char* fmt, ...) {
     out_raw(b, o);
 }
 
-/* ==================== 进度文件 ==================== */
+/* ==================== 进度（文件 + 可选的标准输出协议行）====================
+ * ★ v0.12.20（并发修复，见 docs/handover/HANDOVER_v01220_flock_threads.md §2）：
+ *   原来**只有**进度文件一条路，于是应用商店必须每 150 ms 开一次
+ *   /var/lib/vpm/progress 去读 —— 那是一次真实的磁盘/VFS 访问，而 vpm 同时在同一个卷上
+ *   写包文件与状态库。实测约 1/6 次 install 返回 VP_E_IO(11)，随后那条命令被残留 journal
+ *   卡成 VP_E_TXN(14)（v0.12.19 交接单 §3 登记的就是它）。
+ *   现在多给一条**零磁盘**的路：带 --machine-progress 时，每个阶段额外在 stdout 打一行
+ *     `##ST-PROG <phase> <pct> <name>`
+ *   stdout 就是商店早就接着的那条管道（runner -> 父进程），所以商店**一次盘都不用读**
+ *   就能显示进度。文件仍然照写（终端用户 `cat /var/lib/vpm/progress`、外部工具要靠它），
+ *   但**商店不再读它** —— 并发窗口从"每次 install 几十次"降到 0。
+ *   为什么用独立开关而不是"一律打"：不加开关时 vpm 的输出必须保持人话（CLI 用户不该
+ *   看见协议行），而且商店的 `repo cmd=... lines=N` 判据数的是**非协议行** —— 协议行会被
+ *   截走，所以 lines 计数不受影响。
+ */
+static int g_machine_prog = 0;
+
 void vp_progress(const char* phase, int pct, const char* name) {
     char path[VP_MAX_PATH];
     char b[256];
+    const int p = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    if (g_machine_prog) {
+        /* 协议行：不带 '[' 前缀、单行、由 out_line 一次写出去（一行一次 write） */
+        out_line("##ST-PROG %s %d %s", phase ? phase : "-", p, name ? name : "-");
+    }
     if (vp_path(path, (int)sizeof(path), g_root, VP_FILE_PROGRESS) != 0) return;
-    int p = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
-    int o = vp_fmt(b, (int)sizeof(b), "phase=%s pct=%d name=%s\n",
-                   phase ? phase : "-", p, name ? name : "-");
+    const int o = vp_fmt(b, (int)sizeof(b), "phase=%s pct=%d name=%s\n",
+                         phase ? phase : "-", p, name ? name : "-");
     (void)vp_write_file(path, (const unsigned char*)b, o);
 }
 
@@ -946,12 +966,33 @@ static void usage(void) {
     out_line("  sources                    list configured sources");
     out_line("  recover                    roll back an unfinished transaction");
     out_line("  selftest                   built-in logic self-test");
+    out_line("  lockprobe                  ★ flock/fcntl 文件锁的跨进程证据（fork + 阻塞 + 退出自动放锁）");
     out_line("options: --yes --root <dir> --json --dry-run --force-depends -v");
     out_line("no arguments: run every line of /etc/vpm/task (batch mode)");
 }
 
 /* ==================== 一条命令（唯一一份分派） ==================== */
-static int run_one(const char* cmd, const char* const* args, int nargs) {
+/* ★ v0.12.20（工程三）：状态库/进度/文件树的三处并发入口，现在由一把 flock 串起来。
+ * 为什么必须在这一层加锁（不是"多加一层保险"）：vpm 现在会被**两个并发的主体**拉起 ——
+ *   ① 应用商店的 runner（用户在 GUI 里连点两个包）；
+ *   ② 终端里的 /bin/vpm。
+ * 两者都会写 /var/lib/vpm/installed + txn.journal + 同一批目标文件。串行化只有一处能落地：
+ * 在**拿锁之后**才碰状态库。取锁位置就是这里（run_one 的壳），所以"谁能写"只有一个答案。
+ *
+ * 锁粒度（如实，不夸大）：
+ *   * 写者（update / install / remove / recover）= VP_LOCK_EX，**阻塞**等（内核有界 30 s）；
+ *     拿不到就返回 VP_E_TXN(14) 并说清"另一个 vpm 正在运行"，绝不装作成功。
+ *   * 读者（sources / list / search / info）= VP_LOCK_SH + **LOCK_NB**：拿不到就
+ *     **不打锁继续读**并打一行 `lock read skip` —— 商店的界面绝不许因为另一个进程装东西
+ *     而冻住 30 秒。这条取舍写在交接单里，是**已知的弱化**，不是隐形行为。
+ */
+static int vp_cmd_writes(const char* cmd) {
+    return vp_streq(cmd, "update") || vp_streq(cmd, "install") ||
+           vp_streq(cmd, "remove") || vp_streq(cmd, "recover");
+}
+static int lockprobe(void);          /* ★ v0.12.20：定义在 main 之前（见文件末尾） */
+
+static int run_one_body(const char* cmd, const char* const* args, int nargs) {
     char err[256];
     /* ★ 必须初始化：下面每个分支都有 `for (...; rc == VP_OK; ...)`，
      *   rc 是垃圾值时循环体一次都不跑 —— 实测实机里 remove 就是这么被整条跳过的
@@ -994,6 +1035,8 @@ static int run_one(const char* cmd, const char* const* args, int nargs) {
     } else if (vp_streq(cmd, "recover")) {
         rc = vp_txn_recover();
         if (rc == VP_OK) vp_log(VP_TAG, "recover done rc=ok");
+    } else if (vp_streq(cmd, "lockprobe")) {
+        rc = lockprobe();                 /* ★ v0.12.20：文件锁的跨进程证据（任务文件也能调） */
     } else {
         out_line("vpm: unknown command %s", cmd);
         usage();
@@ -1006,6 +1049,32 @@ static int run_one(const char* cmd, const char* const* args, int nargs) {
     }
     vp_log(VP_TAG, "done cmd=%s rc=0", cmd);
     return 0;
+}
+
+/* 加锁壳：写者独占（阻塞）/ 读者共享（非阻塞）。见上面那段注释里的锁粒度。
+ * ★ 释放放在这里（而不是各个分支里）：run_one_body 有多个提前 return，漏一个就会让
+ *   锁一直挂到进程退出 —— 那正好是最难查的一类死锁。 */
+static int run_one(const char* cmd, const char* const* args, int nargs) {
+    /* lockprobe 自己做锁实验，**绝不能**被这把事务锁包住（否则它测的是自己） */
+    if (vp_streq(cmd, "lockprobe")) return run_one_body(cmd, args, nargs);
+    const int writes = vp_cmd_writes(cmd);
+    int h = -1;
+    if (writes) {
+        h = vp_lock_acquire(VP_LOCK_EX, 0);              /* 阻塞等（内核有界 30 s） */
+        if (h < 0) {
+            vp_log(VP_TAG, "lock cmd=%s mode=ex rc=%d (另一个 vpm 正在运行)", cmd, h);
+            out_line("vpm: %s: 状态库被占用（另一个 vpm 正在运行）", cmd);
+            return VP_E_TXN;
+        }
+        vp_log(VP_TAG, "lock cmd=%s mode=ex hold=%d", cmd, h);
+    } else {
+        h = vp_lock_acquire(VP_LOCK_SH, 1);              /* 非阻塞：绝不冻住界面 */
+        if (h < 0) vp_log(VP_TAG, "lock read skip cmd=%s rc=%d (另一个 vpm 正在写，本次无锁读)", cmd, h);
+        else       vp_log(VP_TAG, "lock cmd=%s mode=sh hold=%d", cmd, h);
+    }
+    const int rc = run_one_body(cmd, args, nargs);
+    if (h >= 0) vp_lock_release(h);
+    return rc;
 }
 
 /* ==================== 任务文件模式（无参数时触发） ====================
@@ -1080,6 +1149,133 @@ static int task_run(void) {
     return fail ? VP_E_USAGE : VP_OK;
 }
 
+/* ==================== ★ v0.12.20：`vpm lockprobe` —— 文件锁的**跨进程**证据 ====================
+ * 为什么必须有一个专门的探针：内核里那个 flock64_selftest64() 只验"记账"（找锁/冲突判定/
+ * 槽满边界），它**证明不了**"另一个进程真的被挡住"。这一支探针把 6 件事逐条打出来：
+ *   ① 自己拿 EX（非阻塞）         -> rc=0
+ *   ② 同一 pid 再拿一次 EX        -> rc=0（可重入）
+ *   ③ 子进程拿 EX（非阻塞）       -> rc=-11（父进程拿着）
+ *   ④ 子进程拿 EX（阻塞）         -> rc=0，且**发生在父进程放锁之后**（真阻塞）
+ *   ⑤ 子进程**带着锁退出**，父进程立刻能拿 EX -> rc=0（进程退出自动释放）
+ *   ⑥ fcntl 的 F_SETLK / F_GETLK  -> SETLK rc=0；子进程 F_GETLK 报出父进程的 pid
+ * ★ 必须在 vp_global_init() **之前**跑：vpm 的几张表是 mmap 出来的（>256 页），
+ *   内核的 fork 是整页复制、上限 256 页 —— 表都映射好之后再 fork 会失败。
+ *   这条也是探针要单独成一支、不能塞进 install 链路里的真正原因。
+ */
+static int lockprobe(void) {
+    char path[VP_MAX_PATH];
+    int pass = 0, fail = 0;
+    if (vp_path(path, (int)sizeof(path), g_root, VP_FILE_LOCK) != 0) {
+        out_line("[LOCKPROBE] FAILED stage=path");
+        return VP_E_PATH;
+    }
+    (void)vp_mkdir(VP_DIR_STATE, 0755);
+    int fd = vp_open(path, VP_O_WRONLY | VP_O_CREAT);
+    if (fd < 0) { out_line("[LOCKPROBE] FAILED stage=open rc=%d", fd); return VP_E_IO; }
+    out_line("[LOCKPROBE] open path=%s fd=%d pid=%d", path, fd, vp_getpid());
+
+    /* ① */
+    int rc = vp_flock(fd, VP_LOCK_EX | VP_LOCK_NB);
+    if (rc == 0) pass++; else fail++;
+    out_line("[LOCKPROBE] self ex nb rc=%d want=0", rc);
+    /* ② */
+    int rc2 = vp_flock(fd, VP_LOCK_EX);
+    if (rc2 == 0) pass++; else fail++;
+    out_line("[LOCKPROBE] self ex again rc=%d want=0 (same-pid reentrant)", rc2);
+
+    /* ③④⑤：子进程 */
+    const int me = vp_getpid();
+    const int child = vp_fork();
+    if (child < 0) { out_line("[LOCKPROBE] FAILED stage=fork rc=%d", child); return VP_E_NOMEM; }
+    if (child == 0) {
+        const int cpid = vp_getpid();
+        int cfd = vp_open(path, VP_O_WRONLY | VP_O_CREAT);
+        out_line("[LOCKPROBE] child pid=%d fd=%d parent=%d", cpid, cfd, me);
+        if (cfd < 0) { out_line("[LOCKPROBE] child FAILED stage=open rc=%d", cfd); vp_exit_now(3); }
+        const int c1 = vp_flock(cfd, VP_LOCK_EX | VP_LOCK_NB);
+        out_line("[LOCKPROBE] child ex nb rc=%d want=-11", c1);
+        const int c2 = vp_flock(cfd, VP_LOCK_EX);          /* ★ 真阻塞：等父进程放锁 */
+        out_line("[LOCKPROBE] child ex block rc=%d want=0", c2);
+        /* ★ 故意不 UNLOCK、不 close：靠"进程退出自动放锁"证明 ⑤ */
+        out_line("[LOCKPROBE] child exit holding pid=%d", cpid);
+        vp_exit_now(0);
+    }
+    out_line("[LOCKPROBE] parent pid=%d child=%d", me, child);
+    vp_sleep_ms(600);                       /* 让子进程先撞 -11、再进阻塞 */
+    /* 父进程放锁两次（②多拿了一次），再关掉 fd —— 子进程在这一刻被唤醒 */
+    (void)vp_flock(fd, VP_LOCK_UN);
+    (void)vp_flock(fd, VP_LOCK_UN);
+    (void)vp_close(fd);
+    out_line("[LOCKPROBE] parent unlock twice + close");
+    int st = 0;
+    const int w = vp_waitpid(child, &st);
+    out_line("[LOCKPROBE] waitpid rc=%d status=%d", w, st);
+
+    /* ⑤ 子进程已退出：它的锁必须已经自动放掉 */
+    int fd2 = vp_open(path, VP_O_WRONLY | VP_O_CREAT);
+    const int r5 = (fd2 >= 0) ? vp_flock(fd2, VP_LOCK_EX | VP_LOCK_NB) : -999;
+    if (r5 == 0) pass++; else fail++;
+    out_line("[LOCKPROBE] after-child-exit ex nb rc=%d want=0 (exit auto-release)", r5);
+
+    /* ⑥ fcntl 的记录锁：父进程 F_SETLK(WRLCK)，子进程 F_GETLK 必须报出父进程 pid */
+    const int r6 = vp_fcntl_lock(fd2, VP_F_SETLK, VP_F_WRLCK, 0, 0);
+    if (r6 == 0) pass++; else fail++;
+    out_line("[LOCKPROBE] fcntl setlk wr rc=%d want=0", r6);
+    const int child2 = vp_fork();
+    if (child2 == 0) {
+        int cf3 = vp_open(path, VP_O_WRONLY | VP_O_CREAT);
+        int gt = -1, gp = -1;
+        const int gr = (cf3 >= 0) ? vp_fcntl_lock(cf3, VP_F_GETLK, VP_F_WRLCK, &gt, &gp) : -999;
+        out_line("[LOCKPROBE] child getlk rc=%d type=%d holder=%d want_type=1 want_holder=%d",
+                 gr, gt, gp, me);
+        if (gr == 0 && gt == VP_F_WRLCK && gp == me) { out_line("[LOCKPROBE] child getlk ok=1"); vp_exit_now(0); }
+        out_line("[LOCKPROBE] child getlk ok=0");
+        vp_exit_now(4);
+    }
+    if (child2 > 0) {
+        int st2 = 0;
+        const int w2 = vp_waitpid(child2, &st2);
+        if (w2 == child2 && st2 == 0) pass++; else fail++;
+        out_line("[LOCKPROBE] waitpid2 rc=%d status=%d want_status=0", w2, st2);
+    }
+    const int r7 = vp_fcntl_lock(fd2, VP_F_SETLK, VP_F_UNLCK, 0, 0);
+    if (r7 == 0) pass++; else fail++;
+    out_line("[LOCKPROBE] fcntl setlk un rc=%d want=0", r7);
+    if (fd2 >= 0) (void)vp_close(fd2);
+    out_line("[LOCKPROBE] done pass=%d fail=%d", pass, fail);
+    return fail ? VP_E_IO : VP_OK;
+}
+
+/* ★ v0.12.20：任务文件的第一条命令是不是 want（跳过空行与 '#' 注释）。
+ * 为什么需要这个 look-ahead（**实测踩出来的**，不是预防性设计）：
+ *   任务模式原来先 `boot_state(1)` —— 那会把几张大表 mmap 出来；而 lockprobe 要靠 fork
+ *   起子进程做跨进程实验，本内核的 fork 是**整页物理复制、上限 256 页**（PROC64_FORK_MAX_PAGES）。
+ *   表映射好之后 fork 实测直接 `[PROC64] fork FAILED reason=copy-or-limit why=3 pages=256
+ *   max=256` -> -ENOMEM，探针连第一条都没跑完（v0.12.20 第一轮实机就是这个症状）。
+ *   所以锁探针必须在 boot_state **之前**执行 —— 这里只做"第一条是什么"的判断，
+ *   其余任何命令都不受影响。 */
+static int task_head_is(const char* want) {
+    char path[VP_MAX_PATH];
+    char buf[256];
+    if (vp_path(path, (int)sizeof(path), g_root, "/etc/vpm/task") != 0) return 0;
+    const int n = vp_read_file(path, (unsigned char*)buf, (int)sizeof(buf) - 1);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    const char* s = buf;
+    while (*s) {
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+        if (!*s || *s == '#') {                       /* 空行 / 注释：跳到下一行 */
+            while (*s && *s != '\n') s++;
+            continue;
+        }
+        int i = 0;
+        while (want[i] && s[i] == want[i]) i++;
+        if (!want[i] && (!s[i] || s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) return 1;
+        return 0;                                    /* 第一条不是它，就别管了 */
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const char* cmd = 0;
     const char* args[8];
@@ -1093,6 +1289,8 @@ int main(int argc, char** argv) {
         if (vp_streq(a, "--json")) { g_opts.json = 1; continue; }
         if (vp_streq(a, "--dry-run")) { g_opts.dry_run = 1; continue; }
         if (vp_streq(a, "--force-depends")) { g_opts.force_depends = 1; continue; }
+        /* ★ v0.12.20：机器可读进度（只有应用商店会用；见 vp_progress 的说明） */
+        if (vp_streq(a, "--machine-progress")) { g_machine_prog = 1; continue; }
         if (vp_streq(a, "--root")) {
             if (i + 1 < argc) vp_strcpy_cap(g_root, VP_MAX_PATH, argv[++i]);
             continue;
@@ -1104,6 +1302,16 @@ int main(int argc, char** argv) {
 
     /* 无参数：任务文件模式（零键盘验收入口），没有任务文件就打印用法 */
     if (!cmd) {
+        /* ★ v0.12.20：锁探针必须在 boot_state 之前（fork 页预算，见 task_head_is 的说明） */
+        if (task_head_is("lockprobe")) {
+            /* 任务文件的**唯一**一行就是 lockprobe。这里补上与 task_run 逐字相同的两行收尾，
+             * 验收判据（cmd=lockprobe rc=ok / task done ok=1 fail=0）因此仍成立。 */
+            const int prc = lockprobe();
+            vp_log(VP_TAG, "task line=1 cmd=lockprobe argc=0 rc=%s", vp_err_name(prc));
+            vp_log(VP_TAG, "task done lines=1 ok=%d fail=%d expect_fail=0",
+                   (prc == VP_OK) ? 1 : 0, (prc == VP_OK) ? 0 : 1);
+            return prc;
+        }
         rc = boot_state(1);
         if (rc != VP_OK) return rc;
         rc = task_run();
@@ -1115,6 +1323,9 @@ int main(int argc, char** argv) {
         return vp_selftest();
     }
     if (vp_streq(cmd, "help")) { usage(); return VP_OK; }
+    /* ★ v0.12.20：文件锁探针。**必须在 boot_state（= vp_global_init 的几张大表 mmap）之前**：
+     *   内核 fork 是整页复制、上限 256 页，表映射好之后再 fork 会失败（见 lockprobe 的注释）。 */
+    if (vp_streq(cmd, "lockprobe")) return lockprobe();
 
     rc = boot_state(1);
     if (rc != VP_OK) return rc;

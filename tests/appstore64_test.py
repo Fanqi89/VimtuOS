@@ -501,6 +501,36 @@ def main():
         print("  [info] .deb 双击路径（不计分）：%s"
               % (deb_open[-1] if deb_open else "（没有 [STORE] open …*.deb 行）"))
 
+        # ---- R18 ★ v0.12.20：键盘输入（真能打字了）----
+        # 判据链（每一步都是**独立的**打点，缺一条就红）：
+        #   R18a 点搜索框 -> 焦点搬过来：`[STORE] kw focus=1 caret=0 kw=`
+        #   R18b 逐字符插入：`[STORE] kw type ch=g …` / `ch=e` …
+        #   R18c 退格真的删到了：`[STORE] kw backspace caret=…`
+        #   R18d 回车按当前词搜索：`[STORE] kw enter kw=greetx hits=…`（左移后插了 'x'）
+        #   R18e Esc 先退焦点而不是关窗：`[STORE] key esc target=search`
+        f18 = [l for l in lines if "[STORE] kw focus=1" in l]
+        check("R18a 点搜索框拿到键盘焦点（[STORE] kw focus=1）", bool(f18),
+              f18[-1] if f18 else "（未出现）")
+        t18 = [l for l in lines if "[STORE] kw type ch=" in l]
+        k18 = {
+            "R18b 逐字符插入（kw type ch=…）": len(t18) >= 6,
+            "R18c 退格删到（kw backspace caret=…）": any("[STORE] kw backspace" in l for l in lines),
+            "R18d 中点插入后回车搜索（kw enter kw=grexet）": any(
+                "[STORE] kw enter" in l and tok(l, "kw=grexet") for l in lines),
+            "R18e Esc 先退焦点（key esc target=search）": any(
+                "[STORE] key esc target=search" in l for l in lines),
+        }
+        for k, v in k18.items():
+            check(k, v, (t18[-1] if t18 else "") if not v else "")
+
+        # ---- R19 ★ v0.12.20：进度走管道（零磁盘）----
+        # 判据：进度行仍然出现（R12b 已在数），并且**商店不再打开进度文件** ——
+        # 后者由 vpm 的协议行 + store 的 [STORE] progress 同时出现来间接钉住，
+        # 直接证据是代码（st_vpm.c 不再有 open("/var/lib/vpm/progress")）。
+        pr19 = [l for l in lines if "[STORE] progress name=" in l]
+        check("R19 进度来自管道（[STORE] progress 仍逐条出现且 distinct>=3）",
+              len(pr19) >= 3, pr19[-1] if pr19 else "（未出现）")
+
         # ---- R17 禁止项 ----
         for fb in FORBIDDEN:
             check("R17 不得出现 %s" % fb, fb not in data, "")

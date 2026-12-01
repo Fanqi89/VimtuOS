@@ -387,3 +387,81 @@ void vp_sleep_ms(int ms) {
     if (ms <= 0) return;
     (void)__v64_int80(5, (long)ms, 0, 0, 0);   /* 自有 ABI 号 5 = sleep_ms */
 }
+/* ==================== ★ v0.12.20（工程三）：文件锁 / 进程原语 ====================
+ * 依据（都去内核里查过，不是猜的）：
+ *   ⑨ flock = **73 号**（syscall 指令路径，kernel/syscall64.cpp 的 case 73 ->
+ *      kernel/flock64.cpp）。op 位与 Linux 同值：SH=1 EX=2 NB=4 UN=8。
+ *      冲突（别人拿着）返回 -11；带 NB 立刻返回，不带 NB 内核有界等 30 s。
+ *      ★ 内核按 **pid** 记属主，fork 出来的子进程**不继承**（见 flock64.h ①）。
+ *   ⑩ fork=57 / exit_group=231 / wait4=61 / getpid=39（syscall 指令路径，
+ *      kernel/syscall64.cpp 的 case 57/231/61/39）。wait4 是**真阻塞**（v0.7.7 起）。
+ */
+#define VP_LX_FLOCK      73
+#define VP_LX_FORK       57
+#define VP_LX_EXIT_GROUP 231
+#define VP_LX_WAIT4      61
+#define VP_LX_GETPID     39
+
+int vp_flock(int fd, int op) {
+    return (int)__v64_syscall(VP_LX_FLOCK, (long)fd, (long)op, 0, 0, 0);
+}
+
+int vp_fork(void) {
+    return (int)__v64_syscall(VP_LX_FORK, 0, 0, 0, 0, 0);
+}
+
+int vp_waitpid(int pid, int* status) {
+    return (int)__v64_syscall(VP_LX_WAIT4, (long)pid, (long)status, 0, 0, 0);
+}
+
+void vp_exit_now(int code) {
+    (void)__v64_syscall(VP_LX_EXIT_GROUP, (long)code, 0, 0, 0, 0);
+    for (;;) { }                              /* 退出失败也绝不回落到调用方 */
+}
+
+int vp_getpid(void) {
+    return (int)__v64_syscall(VP_LX_GETPID, 0, 0, 0, 0, 0);
+}
+
+/* 事务锁：<root>/var/lib/vpm/lock。
+ * ★ 必须**以可写方式打开并一直持有 fd**：本内核的 flock 归属 pid，close(fd) 会放锁
+ *   （flock64_on_close64）。所以这个 fd **不能**用完就关 —— 它同时是"我还活着"的凭证。 */
+int vp_lock_acquire(int mode, int nb) {
+    char path[VP_MAX_PATH];
+    if (vp_path(path, (int)sizeof(path), g_root, VP_FILE_LOCK) != 0) return -VP_E_IO;
+    int fd = vp_open(path, VP_O_WRONLY | VP_O_CREAT);
+    if (fd < 0) {
+        /* 打不开就退化成"目录不存在"——先建目录再试一次（同 vp_progress 的口径） */
+        (void)vp_mkdir(VP_DIR_STATE, 0755);
+        fd = vp_open(path, VP_O_WRONLY | VP_O_CREAT);
+        if (fd < 0) return -VP_E_IO;
+    }
+    const int rc = vp_flock(fd, mode | (nb ? VP_LOCK_NB : 0));
+    if (rc != 0) { (void)vp_close(fd); return (rc < 0) ? rc : -VP_E_IO; }
+    return fd;
+}
+
+void vp_lock_release(int h) {
+    if (h < 0) return;
+    (void)vp_flock(h, VP_LOCK_UN);
+    (void)vp_close(h);
+}
+
+/* fcntl(72) 的记录锁：struct flock 按**字节**自己铺（x86_64 布局，32 B）——
+ *   +0 short l_type / +2 short l_whence / +8 off_t l_start / +16 off_t l_len / +24 pid_t l_pid
+ * 不用 C 的 struct 是为了不依赖编译器对齐/ABI 细节（本文件里所有结构都是这么处理的）。 */
+int vp_fcntl_lock(int fd, int cmd, int type, int* out_type, int* out_pid) {
+    unsigned char b[32];
+    for (int i = 0; i < 32; i++) b[i] = 0;
+    b[0] = (unsigned char)(type & 0xFF);
+    b[1] = (unsigned char)((type >> 8) & 0xFF);
+    /* l_whence = SEEK_SET(0)、l_start = 0、l_len = 0 = 整文件锁 */
+    const long r = __v64_syscall(72, (long)fd, (long)cmd, (long)(unsigned long)b, 0, 0);
+    if (r != 0) return (int)r;
+    if (cmd == VP_F_GETLK) {
+        if (out_type) *out_type = (int)(int16_t)(unsigned)(b[0] | ((unsigned)b[1] << 8));
+        if (out_pid)  *out_pid  = (int)(unsigned)((unsigned)b[24] | ((unsigned)b[25] << 8) |
+                                                 ((unsigned)b[26] << 16) | ((unsigned)b[27] << 24));
+    }
+    return 0;
+}

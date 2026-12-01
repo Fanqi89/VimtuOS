@@ -195,6 +195,8 @@ struct StApp {
     int hot_row;                          /* 指针悬停的行（过滤后序号，-1 = 无） */
     int detail;                           /* 1 = 详情面板打开 */
     int detail_pkg;                       /* 详情对应的包下标（-1） */
+    int kwfocus;                          /* ★ v0.12.20：搜索框有键盘焦点（1 = 字符进 kw） */
+    int kwcaret;                          /* ★ v0.12.20：搜索框光标位置（0..kw 长度） */
     int logopen;                          /* 1 = 日志面板打开 */
     int dirty_side;                       /* 侧栏是否需要重画 */
 
@@ -218,6 +220,7 @@ struct StApp {
     int pct_raw;                          /* vpm 这一瞬间写的原值（可能回退：vpm 每装一个包都从 10 走到 100） */
     int prog_seen[16];                    /* 见过的 pct 原值（去重，用来证明至少 3 个不同阶段） */
     int nprog;
+    int prog_changed;                     /* ★ v0.12.20：有新的进度行（来自管道），待打点+重画 */
 
     /* 帧 / 统计 */
     int frame;
@@ -280,10 +283,15 @@ int  st_run_submit(const char* line);
 /* 非阻塞读 runner 的输出并按行切分：内部协议行（##ST-DONE）截走写 *code_out，
  * 其余行进日志（[STORE] vpm line "…"），list 命令同时进 a->vjson。返回处理的行数。 */
 int  st_run_poll(struct StApp* a, int* code_out);
-/* 进度文件 /var/lib/vpm/progress（vpm 每阶段原子覆盖写） */
-int  st_vpm_progress_read(char* phase, int phasecap, int* pct);
+/* ==================== 进度（★ v0.12.20：来自管道，不再读盘）====================
+ * `##ST-PROG <phase> <pct> <name>` 由 vpm 打到 stdout，商店在 st_run_poll 里截走并
+ * 调 st_vpm_progress_feed。文件 /var/lib/vpm/progress 仍由 vpm 写（CLI 要看），
+ * 但**商店一次都不读它** —— 那正是 v0.12.19 那个 1/6 概率 VP_E_IO 的来源。 */
+int  st_vpm_progress_read(char* phase, int phasecap, int* pct);   /* 仅排障用 */
 void st_vpm_progress_reset(struct StApp* a);
-int  st_vpm_progress_track(struct StApp* a, int* distinct);
+int  st_vpm_progress_track(struct StApp* a, int* distinct);       /* 读文件版（兼容） */
+int  st_vpm_progress_feed(struct StApp* a, const char* phase, int pct, const char* name);
+
 /* --- st_ui.c --- */
 void st_ui_layout_log(struct StApp* a);
 void st_paint_all(struct StApp* a);

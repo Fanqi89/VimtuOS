@@ -40,4 +40,36 @@ open /opt/store/deb/vpkg-debdemo.deb
 
 wait 1500
 
+close
+
+# ---- ★ v0.12.20：键盘输入链路 ----
+# kwfocus 走 st_click（与真点一下搜索框同一条路）；type/key 逐字符走 st_key
+# （与内核 V64_EV_KEY_DOWN 送进来的入口是同一个函数）。
+# 预期序列：greet -> bs,bs -> gre -> +et -> greet -> left,left -> caret=3 -> +x -> grexet
+kwfocus
+
+type gr
+
+type eet
+
+key bs
+
+key bs
+
+type et
+
+key left
+
+key left
+
+type x
+
+key enter
+
+wait 800
+
+key esc
+
+clear
+
 done

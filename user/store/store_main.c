@@ -167,24 +167,20 @@ int main(int argc, char** argv) {
             if (open_path[0]) (void)st_action_open(&g_app, open_path);
         }
 
-        /* vpm 进度（vpm 自己写的原子覆盖文本）
-         * ★ 限速 150 ms：本内核的 IDE 命令表/DMA 暂存页池是**全驱动共享**的，商店每帧
-         *   （~60 Hz）开一次 /var/lib/vpm/progress 会和 vpm 自己的写盘并发 —— 实测出现过
-         *   一次 install 返回 VP_E_IO(11)（同一镜像下一轮又是 code=0，属抖动）。
-         *   人对进度条的感知只需 6–7 Hz；降频后并发窗口小一个数量级。 */
-        if (g_app.vcmd != ST_CMD_NONE) {
-            static unsigned long last_prog_ticks = 0;
-            const unsigned long nowp = vimtu64_ticks();
-            if (last_prog_ticks == 0 || (nowp - last_prog_ticks) >= 38u) {   /* 38 tick = 152 ms */
-                last_prog_ticks = nowp;
-                int distinct = 0;
-                if (st_vpm_progress_track(&g_app, &distinct)) {
-                    printf("[STORE] progress name=%s pct=%d raw=%d phase=%s distinct=%d\n",
-                           g_app.vname[0] ? g_app.vname : "-", g_app.pct, g_app.pct_raw,
-                           g_app.phase[0] ? g_app.phase : "-", distinct);
-                    st_dirty_add(&g_app.dirty, 0, ST_H - ST_STATUS_H, ST_W, ST_STATUS_H);
-                }
-            }
+        /* vpm 进度：★ v0.12.20 起**零磁盘**。
+         *   vpm 带 --machine-progress 运行，每个阶段在 stdout 打一行
+         *   `##ST-PROG <phase> <pct> <name>`；st_run_poll 已经把它截走并调了
+         *   st_vpm_progress_feed（上面那次 st_run_poll 调用），这里只负责**打点 + 重画**。
+         *   为什么必须去掉原来的"每 150 ms 读一次 /var/lib/vpm/progress"：
+         *   那是一次真实的 VFS/磁盘访问，与 vpm 自己往同一块盘写包文件并发 ——
+         *   v0.12.19 实测约 1/6 次 install 返回 VP_E_IO(11)（交接单 §3 登记的那个偶发）。
+         *   去掉它之后，商店在整个事务期间**一次盘都不读**，并发窗口从源头消失。 */
+        if (g_app.prog_changed) {
+            g_app.prog_changed = 0;
+            printf("[STORE] progress name=%s pct=%d raw=%d phase=%s distinct=%d\n",
+                   g_app.vname[0] ? g_app.vname : "-", g_app.pct, g_app.pct_raw,
+                   g_app.phase[0] ? g_app.phase : "-", g_app.nprog);
+            st_dirty_add(&g_app.dirty, 0, ST_H - ST_STATUS_H, ST_W, ST_STATUS_H);
         }
 
         /* 输入事件 */

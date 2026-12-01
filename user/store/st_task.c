@@ -20,7 +20,11 @@
  *   install <name>   vpm install（= 点行内"安装"按钮）
  *   remove <name>    vpm remove
  *   open <path>      打开一个包文件（= 双击 .deb）
+
  *   log              切换日志面板
+ *   kwfocus          ★ v0.12.20：把键盘焦点给搜索框（走 st_click，与真点一下同一条路）
+ *   type <word>      ★ v0.12.20：逐字符喂 st_key()（= 键盘打字；与内核 KEY_DOWN 同一入口）
+ *   key <name>       ★ v0.12.20：单个键 —— bs/enter/left/right/esc/down/up，或单个字符
  *   done             结束任务（打收尾行并退出）
  */
 #include "st.h"
@@ -150,11 +154,38 @@ void st_task_tick(struct StApp* a, int dt_ms) {
         printf("[STORE] task close detail=0\n");
     } else if (starts_with(line, "log")) {
         st_ui_layout_log(a);
+    } else if (starts_with(line, "kwfocus")) {
+        /* ★ v0.12.20：把键盘焦点给搜索框 —— 走的是**鼠标点击**同一条路（st_click 外壳），
+         *   所以真点一下搜索框的行为与这条任务行逐字一致。 */
+        (void)st_click(a, ST_SEARCH_X + 60, ST_SEARCH_Y + ST_SEARCH_H / 2);
+        printf("[STORE] task kwfocus=%d\n", a->kwfocus);
+    } else if (starts_with(line, "type")) {
+        /* ★ v0.12.20：逐字符走 st_key() —— 与内核送来的 V64_EV_KEY_DOWN 同一个入口
+         *   （内核 ev64_key_press64 给的 code 就是解码后的字符，见 st_input.c 的键盘段）。
+         *   这条能证明"字符插入/退格/光标/回车搜索"整条链路；
+         *   它**不**证明"真实 PS/2 键 -> 焦点进程"那一段（那段由内核既有测试覆盖）。 */
+        int n = 0, ok = 0;
+        while (arg[n]) { (void)st_key(a, (uint32_t)(unsigned char)arg[n]); n++; ok++; }
+        printf("[STORE] task type chars=%d ok=%d kw=%s caret=%d\n", n, ok, a->m.kw, a->kwcaret);
+    } else if (starts_with(line, "key")) {
+        /* 单个特殊键：bs / enter / left / right / esc / down / up（名字 -> 键码） */
+        uint32_t code = 0;
+        if (starts_with(arg, "bs"))          code = 0x08;
+        else if (starts_with(arg, "enter"))  code = 0x0A;
+        else if (starts_with(arg, "left"))   code = V64_KEY_LEFT;
+        else if (starts_with(arg, "right"))  code = V64_KEY_RIGHT;
+        else if (starts_with(arg, "esc"))    code = V64_KEY_ESC;
+        else if (starts_with(arg, "down"))   code = V64_KEY_DOWN;
+        else if (starts_with(arg, "up"))     code = V64_KEY_UP;
+        else if (arg[0])                     code = (uint32_t)(unsigned char)arg[0];
+        if (code) (void)st_key(a, code);
+        printf("[STORE] task key=%s code=%u kw=%s caret=%d\n", arg, (unsigned)code, a->m.kw, a->kwcaret);
     } else if (starts_with(line, "done")) {
         a->task_done = 1;
         printf("[STORE] task done lines=%d top=%d sel=%d detail=%d\n",
                a->task_line, a->m.top, a->m.sel, a->detail);
         (void)fflush(0);
+
         a->quit = 1;
     } else {
         printf("[STORE] task line=%d cmd=%s unknown\n", a->task_line, line);

@@ -149,6 +149,7 @@ static int sc64_sock_handle_of_fd(uint64_t fd);
 #endif
 #include "input64.h"        // ★ A5 前置：自有 ABI 12 的落点 ev64_poll64（事件队列/焦点/背压）
 #include "fs64.h"           // ★ P4：统一卷分派（stat/access/chmod/chown 按当前卷 + 权限判定）
+#include "flock64.h"        // ★ v0.12.20：文件锁（flock(73) + fcntl 的 F_GETLK/F_SETLK/F_SETLKW）
 #include "drive64.h"        // ★ v0.9.29：合成 /proc/mounts 要盘符/分区号（设备名 /dev/sda2）
 #ifndef VIMTU_INSTALLER_MEDIA
 #include "r3drv64.h"        // ★ v0.9.33：ring3 驱动框架（安装介质内核不带 proc64，整段不编）
@@ -278,6 +279,7 @@ static const int64_t  LX64_EMFILE = 24;
 static const int64_t  LX64_ENOTTY = 25;
 static const int64_t  LX64_ENOSPC = 28;    // ★ v0.9.30：配额表满 / 写不进去
 static const int64_t  LX64_ESPIPE = 29;
+static const int64_t  LX64_ENOLCK = 37;     // ★ v0.12.20：文件锁表满（flock/fcntl 的记录锁）
 static const int64_t  LX64_ENOSYS = 38;
 static const int64_t  LX64_ENOTEMPTY = 39;
 
@@ -1215,10 +1217,77 @@ static int64_t lx64_close64(uint64_t nr, uint64_t fd) {
 
 // ---- 72）fcntl ----（★ 本批：F_GETFL(3) / F_SETFL(4)；状态在 fd64 的 OpenFile64.flags 里，
 //   dup/fork 共享同一份，与 Linux 一致）。语义/错误码的唯一说明见 kernel/fd64.h 的 fd64_fcntl64。
+//   ★ v0.12.20（工程三）：F_GETLK(5) / F_SETLK(6) / F_SETLKW(7) 三条**记录锁**命令落到
+//   kernel/flock64.cpp 的同一张锁表（flock 与它共享）。struct flock 的布局与 Linux x86_64 一致
+//   （32 B：l_type+0 / l_whence+2 / l_start+8 / l_len+16 / l_pid+24）；**只支持整文件锁**
+//   （l_whence=SEEK_SET、l_start=0、l_len=0），其余如实 -ENOSYS 并打 [FLOCK64] deny range。
+static uint64_t lx64_ld64u(const uint8_t* p) {          // 小端读 8 字节（不依赖对齐）
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | (uint64_t)p[i];
+    return v;
+}
+static void lx64_st64u(uint8_t* p, uint64_t v) {         // 小端写 8 字节
+    for (int i = 0; i < 8; i++) { p[i] = (uint8_t)(v & 0xFFu); v >>= 8; }
+}
+static uint32_t lx64_ld32u(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void lx64_st32u(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static int64_t lx64_fcntl_lock64(uint64_t nr, uint64_t fd, int cmd, uint64_t uaddr) {
+    if (!user64_range_ok64(uaddr, FLOCK64_STRUCT_SIZE)) {
+        syscall64_deny64(nr, uaddr);
+        return -LX64_EFAULT;
+    }
+    uint8_t* p = (uint8_t*)(uintptr_t)uaddr;
+    const int16_t type   = (int16_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+    const int16_t whence = (int16_t)((uint32_t)p[2] | ((uint32_t)p[3] << 8));
+    const int64_t start  = (int64_t)lx64_ld64u(p + 8);
+    const int64_t len    = (int64_t)lx64_ld64u(p + 16);
+    // 只支持整文件锁：区间锁明确不实现（见 kernel/flock64.h 的 ②）
+    if (whence != 0 /*SEEK_SET*/ || start != 0 || len != 0) {
+        dbg64_line_begin64();
+        dbg64_str("[FLOCK64] deny why=range whence=");
+        dbg64_dec((uint64_t)(whence < 0 ? 0 : whence));
+        dbg64_str(" start=");
+        dbg64_dec((uint64_t)(start < 0 ? 0 : start));
+        dbg64_str(" len=");
+        dbg64_dec((uint64_t)(len < 0 ? 0 : len));
+        dbg64_nl();
+        dbg64_line_end64();
+        return -LX64_ENOSYS;
+    }
+    if (cmd == FLOCK64_F_GETLK) {
+        int ot = FLOCK64_F_UNLCK, op = 0;
+        const int r = flock64_getlk64((int)fd, (int)type, &ot, &op);
+        if (r < 0) return (int64_t)r;
+        p[0] = (uint8_t)(ot & 0xFF); p[1] = (uint8_t)((ot >> 8) & 0xFF);
+        lx64_st32u(p + 24, (uint32_t)op);
+        return 0;
+    }
+    const int r = flock64_setlk64((int)fd, (int)type, cmd == FLOCK64_F_SETLKW ? 1 : 0);
+    return (int64_t)r;                                  // 冲突 -> -EAGAIN(11)，Linux 同
+}
 static int64_t lx64_fcntl64(uint64_t nr, uint64_t fd, uint64_t cmd, uint64_t arg) {
     if (fd > 2 && fd >= (uint64_t)FD64_MAX) { syscall64_deny64(nr, fd); return -LX64_EBADF; }
+    if (cmd >= (uint64_t)FLOCK64_F_GETLK && cmd <= (uint64_t)FLOCK64_F_SETLKW) {
+        return lx64_fcntl_lock64(nr, fd, (int)cmd, arg);     // ★ 记录锁（不碰 fd64 的 flags 路径）
+    }
     if (fd <= 2 && !fd64_slot_used64((int)fd)) { syscall64_deny64(nr, fd); return -LX64_EBADF; }
     return (int64_t)fd64_fcntl64((int)fd, (int)cmd, arg);        // 负错误码 = -errno（同一口径）
+}
+
+// ---- 73）flock ----（★ v0.12.20：BSD 文件锁，dpkg/apt 保护 /var/lib/dpkg/lock 就是它）
+// op = LOCK_SH(1) / LOCK_EX(2) / LOCK_NB(4) / LOCK_UN(8)。语义与边界见 kernel/flock64.h。
+// 冲突时：带 LOCK_NB -> -EAGAIN(11)；不带 -> 有界阻塞（30 s）后仍是 -EAGAIN，绝不无限挂死。
+static int64_t lx64_flock_64(uint64_t nr, uint64_t fd, uint64_t op) {
+    if (fd >= (uint64_t)FD64_MAX) { syscall64_deny64(nr, fd); return -LX64_EBADF; }
+    const int r = flock64_flock64((int)fd, (int)op);
+    // ★ 只有"fd 本身不对"才打安全 deny；锁被占（-EAGAIN）是**正常语义**，不许污染 deny 日志
+    if (r == -FLOCK64_EBADF) syscall64_deny64(nr, fd);
+    return (int64_t)r;
 }
 
 // ---- 137）statfs / 138）fstatfs ----（★ 本批：Linux 兼容头字段；数据 = **既有**卷统计，同刻）
@@ -3803,7 +3872,8 @@ static int64_t syscall64_linux64(pt_regs64* r) {
     case 61:  return lx64_wait4_64(a1, a2, a3);
     case 62:  return lx64_kill_wrap64(a1, a2);                     // ★ A4-5：真投递（含进程组/自杀）
     case 63:  return lx64_uname64(nr, a1);
-    case 72:  return lx64_fcntl64(nr, a1, a2, a3);                   // ★ 本批：F_GETFL/F_SETFL（初始 fd 标志）
+    case 72:  return lx64_fcntl64(nr, a1, a2, a3);                   // F_GETFL/F_SETFL + ★ v0.12.20 的 F_GETLK/F_SETLK/F_SETLKW
+    case 73:  return lx64_flock_64(nr, a1, a2);                      // ★ v0.12.20：flock(fd, LOCK_SH|EX|NB|UN)
     case 74:  return lx64_fsync64(a1);
     case 76:  return lx64_truncate64(nr, a1, a2);                    // ★ v0.9.26：truncate(path, len)
     case 77:  return lx64_ftruncate64(a1, a2);                       // ★ v0.9.26：ftruncate(fd, len)

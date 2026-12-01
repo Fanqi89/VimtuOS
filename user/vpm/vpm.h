@@ -106,6 +106,7 @@ const char* vp_err_name(int code);          /* "depends" / "conflict" / ... */
 #define VP_FILE_DB_TMP   "/var/lib/vpm/installed.new"
 #define VP_FILE_JOURNAL  "/var/lib/vpm/txn.journal"
 #define VP_FILE_PROGRESS "/var/lib/vpm/progress"
+#define VP_FILE_LOCK     "/var/lib/vpm/lock"        /* ★ v0.12.20：事务锁（flock 独占）*/
 #define VP_DIR_LISTS     "/var/lib/vpm/lists"        /* 每个源一份 <name>.Packages */
 #define VP_DIR_BACKUP    "/var/lib/vpm/backup"       /* 事务备份（覆盖/删除前）
                                                       * 命名：backup/<seq>.<basename> */
@@ -269,6 +270,46 @@ int   vp_dns(const char* host, char* ip_out, int cap, char* err, int errcap);
 /* 时钟（秒；host 用 time()，ring3 用 ABI 或 0 = 未知）*/
 long long vp_now(void);
 void  vp_sleep_ms(int ms);
+
+/* ==================== ★ v0.12.20（工程三）：文件锁 / 进程原语 ====================
+ * 为什么这几条放进 OS 层：ring3 与宿主两个后端**必须**各给一份实现（同一个签名）。
+ *   * ring3：flock 走内核 73 号（kernel/flock64.cpp：按"卷 + 路径"记属主 pid）；
+ *   * 宿主：vp_flock 如实退化为 **no-op 返回 0** —— Windows 上 vpm_host_test 是单进程、
+ *     没有并发读者，在这里假装有跨进程锁只会骗人。跨进程阻塞的**唯一**证据在 ring3 侧
+ *     （`vpm lockprobe` + tests/flock64_test.py）。
+ * 语义（与 Linux 同值）：VP_LOCK_SH=1 / EX=2 / NB=4 / UN=8；成功 0，冲突 -11(EAGAIN)。
+ */
+#define VP_LOCK_SH 1
+#define VP_LOCK_EX 2
+#define VP_LOCK_NB 4
+#define VP_LOCK_UN 8
+int  vp_flock(int fd, int op);
+int  vp_fork(void);                       /* 0 = 子进程；>0 = 子 pid；<0 = -errno */
+int  vp_waitpid(int pid, int* status);    /* 阻塞等一个子进程；返回子 pid 或负错误码 */
+void vp_exit_now(int code);               /* exit_group，不返回 */
+int  vp_getpid(void);
+/* 事务锁：<root>/var/lib/vpm/lock 的 flock（读写锁语义）。
+ *   mode = VP_LOCK_EX（写者：update/install/remove/recover）/ VP_LOCK_SH（读者：list/info/...）；
+ *   nb = 1 = 拿不到立刻返回 -EAGAIN（读者用：绝不冻住应用商店的界面）。
+ * 返回"锁句柄"（ring3 = 打开的 fd；宿主 = 1）。**必须一直持有到干完活** ——
+ *   本内核的 flock 归属 pid，close(fd) 就等于放锁（见 kernel/flock64.h）。
+ * 失败：-11 = 有别人拿着（EX 冲突 / 读者撞上写者）；其它 = -errno。 */
+int  vp_lock_acquire(int mode, int nb);
+void vp_lock_release(int h);
+
+/* ★ v0.12.20：fcntl(72) 的**记录锁**三条命令（与 flock 共用内核那张锁表）。
+ *   cmd：VP_F_GETLK=5 / VP_F_SETLK=6 / VP_F_SETLKW=7（Linux 同值）；type：VP_F_RDLCK=0 /
+ *   VP_F_WRLCK=1 / VP_F_UNLCK=2。**只支持整文件锁**（l_whence=SEEK_SET、start=0、len=0），
+ *   其余内核如实 -ENOSYS(38)。
+ *   F_GETLK 成功时 *out_type / *out_pid 填**冲突方**（无冲突 = UNLCK/0）。
+ *   返回 0 或负错误码；宿主后端是 no-op（*out_type = UNLCK，返回 0）。 */
+#define VP_F_GETLK  5
+#define VP_F_SETLK  6
+#define VP_F_SETLKW 7
+#define VP_F_RDLCK  0
+#define VP_F_WRLCK  1
+#define VP_F_UNLCK  2
+int  vp_fcntl_lock(int fd, int cmd, int type, int* out_type, int* out_pid);
 
 /* ==================== vp_fmt.c：VPM1 包解析 / .deb 解析 ==================== */
 /* 打开一个包文件并校验头部（不解 payload）。成功填 *out（配套 outfiles/outnfiles）。

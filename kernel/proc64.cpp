@@ -153,6 +153,12 @@ extern "C" void drm64_proc_release64(int pid) __attribute__((weak));
 //   只做"打时间戳 + 标记已死"，真正拉起仍在心跳线程里（那里可以读 ELF/碰磁盘）。
 //   安装介质内核不编 r3drv64.cpp —— 弱符号为空，这里自然跳过。
 extern "C" void r3drv64_on_die64(int pid) __attribute__((weak));
+// ★ v0.12.20：文件锁回收（kernel/flock64.cpp）。同一条弱引用纪律：它只进系统内核。
+//   没有这条，一个崩溃/退出的进程会永久占着 /var/lib/vpm 的锁（dpkg 的经典死锁故障）。
+// ★ 链接名必须与 flock64.cpp 的定义一致：flock64.h 里的声明是 **C++ 链接名**（没有 extern "C"
+//   块），所以这里**不能**加 extern "C" —— 加了以后弱引用解析不到（实测：子进程退出后
+//   锁没被放掉，`[FLOCK64] release` 一行都没有，父进程 after-child-exit 拿锁直接 -11）。
+int flock64_proc_release64(int pid) __attribute__((weak));
 // 引导期状态（proc64_init64 探测一次）
 static uint64_t g_boot_cr364   = 0;      // 内核地址空间（引导期页表根）
 static void p64_publish_cred64(Proc64* p);           // ★ P4：凭证发布（定义在 create 之后）
@@ -1179,6 +1185,7 @@ void proc64_destroy64(int pid) {
     // ★ A5：Wayland 组合器的 surface/引用回收（弱引用：没有这个模块时按 nullptr 跳过）
     if (wl64_proc_release64) wl64_proc_release64((int)p->pid);
     if (drm64_proc_release64) drm64_proc_release64((int)p->pid);
+    if (flock64_proc_release64) (void)flock64_proc_release64((int)p->pid);   // ★ v0.12.20：放掉它持有的文件锁
     if (p->pdpt_phys || p->pml4_phys) {
         p64_release_area64(p);
         if (p->pdpt_phys) page_free_64((void*)(uintptr_t)p->pdpt_phys);
@@ -1229,6 +1236,8 @@ static void p64_exit64(Proc64* p, uint32_t code, uint32_t sig) {
     // ★ A5：Wayland 组合器的 surface/引用回收（与上面同一条：弱引用 + 判空）
     if (wl64_proc_release64) wl64_proc_release64((int)p->pid);
     if (drm64_proc_release64) drm64_proc_release64((int)p->pid);
+    // ★ v0.12.20：进程退出 = 放掉它的全部文件锁（flock 的"进程一死锁就没了"）
+    if (flock64_proc_release64) (void)flock64_proc_release64((int)p->pid);
     ev64_reset64(&p->evq);
     p->cr3       = 0;
     p->exit_code = code & 0xFFu;
@@ -1370,13 +1379,15 @@ int proc64_start_elf64(int pid, const char* path) {
 // 整页物理复制（**不做 COW**，取舍见 proc64.h 第 5 条）。
 // 复制顺序：先按父的 PD/PT 结构在子里建出同样的结构，叶子逐页"分配新页 + memcpy 4KB"，
 // 权限位（含 NX）原样照抄。返回 0 = 成功（*out_pages = 复制的页数）。
+// ★ v0.12.20：失败原因码（0 = 成功）。见 proc64_fork64 里的 why= 打点。
+static int g_p64_fork_why64 = 0;
 static int p64_copy_user_area64(const Proc64* src, Proc64* dst, uint32_t* out_pages) {
     uint32_t n = 0;
     if (out_pages) *out_pages = 0;
     const uint64_t* spdpt = p64_phys64(src->pdpt_phys);
     const uint64_t e3 = spdpt[4];
     if (!(e3 & PTE_PRESENT_64)) return 0;                       // 父进程没有用户页：空拷贝
-    if (e3 & 0x80ULL) return -1;
+    if (e3 & 0x80ULL) { g_p64_fork_why64 = 1; return -1; }
     const uint64_t* spd = p64_phys64(p64_page64(e3));
     uint64_t* dpdpt = p64_phys64(dst->pdpt_phys);
     uint64_t* dpd = nullptr;
@@ -1384,7 +1395,7 @@ static int p64_copy_user_area64(const Proc64* src, Proc64* dst, uint32_t* out_pa
     for (int i2 = 0; i2 < 512; i2++) {
         const uint64_t e2 = spd[i2];
         if (!(e2 & PTE_PRESENT_64)) continue;
-        if (e2 & 0x80ULL) return -1;                            // 2MB 大页：不支持（不该出现）
+        if (e2 & 0x80ULL) { g_p64_fork_why64 = 2; return -1; }  // 2MB 大页：不支持（不该出现）
         const uint64_t* spt = p64_phys64(p64_page64(e2));
         uint64_t* dpt = nullptr;
         for (int i1 = 0; i1 < 512; i1++) {
@@ -1399,20 +1410,24 @@ static int p64_copy_user_area64(const Proc64* src, Proc64* dst, uint32_t* out_pa
                 const uint64_t va = USER64_CODE_VA64 + ((uint64_t)i2 << 21) + ((uint64_t)i1 << 12);
                 if (shm64_in_window64(va) || dev64_in_window64(va)) continue;
             }
-            if (n >= PROC64_FORK_MAX_PAGES) return -1;          // 超上限：调用方回滚
+            if (n >= PROC64_FORK_MAX_PAGES) {
+                g_p64_fork_why64 = 3;
+                if (out_pages) *out_pages = n;
+                return -1;                                      // 超上限：调用方回滚
+            }
             void* np = page_alloc_64();
-            if (!np) return -1;
+            if (!np) { g_p64_fork_why64 = 4; if (out_pages) *out_pages = n; return -1; }
             p64_memcpy(np, (const void*)(uintptr_t)p64_page64(e1), PAGE_SIZE_64);
             if (!dpd) {                                         // 需要时才分配里的 PD 页
                 void* npd = page_alloc_64();
-                if (!npd) { page_free_64(np); return -1; }
+                if (!npd) { page_free_64(np); g_p64_fork_why64 = 4; if (out_pages) *out_pages = n; return -1; }
                 p64_zero(npd, PAGE_SIZE_64);
                 dpd = p64_phys64((uint64_t)(uintptr_t)npd);
                 dpdpt[4] = (uint64_t)(uintptr_t)npd | (e3 & 0xFFFULL);
             }
             if (!dpt) {
                 void* npt = page_alloc_64();
-                if (!npt) { page_free_64(np); return -1; }
+                if (!npt) { page_free_64(np); g_p64_fork_why64 = 4; if (out_pages) *out_pages = n; return -1; }
                 p64_zero(npt, PAGE_SIZE_64);
                 dpt = p64_phys64((uint64_t)(uintptr_t)npt);
                 dpd[i2] = (uint64_t)(uintptr_t)npt | (e2 & 0xFFFULL);
@@ -1450,10 +1465,25 @@ int64_t proc64_fork64(pt_regs64* r) {
     shm64_clone_handles64(c, par);
 
     uint32_t pages = 0;
+    g_p64_fork_why64 = 0;
     if (p64_copy_user_area64(par, c, &pages) != 0) {
         p64_exit64(c, 1, 0);                            // 复用退出路径把半成品清干净
         proc64_destroy64(cpid);
-        p64_log2("[PROC64] fork FAILED reason=copy-or-limit parent-name=", par->name);
+        /* ★ v0.12.20：失败原因**必须可分辨**。旧行只说 copy-or-limit，实测一个 fork 失败
+         *   卡了两轮：分不清是"超 256 页上限"还是"页池分配失败"（vpm lockprobe 实测）。
+         *   why：1 = PDPT 是 1GB 大页 / 2 = 出现 2MB 大页 / 3 = 超 PROC64_FORK_MAX_PAGES
+         *        / 4 = page_alloc_64() 拿不到页（页池紧张） */
+        dbg64_line_begin64();
+        dbg64_str("[PROC64] fork FAILED reason=copy-or-limit why=");
+        dbg64_dec((uint64_t)g_p64_fork_why64);
+        dbg64_str(" pages=");
+        dbg64_dec((uint64_t)pages);
+        dbg64_str(" max=");
+        dbg64_dec((uint64_t)PROC64_FORK_MAX_PAGES);
+        dbg64_str(" parent-name=");
+        dbg64_str(par->name);
+        dbg64_nl();
+        dbg64_line_end64();
         return -P64_ENOMEM;
     }
 

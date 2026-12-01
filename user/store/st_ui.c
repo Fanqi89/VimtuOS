@@ -193,6 +193,18 @@ void st_paint_top(struct StApp* a) {
     } else {
         st_text(a, ST_SEARCH_X + 34, ST_SEARCH_Y + 7, "搜索包名 / 摘要…", 14, CO_MUTED);
     }
+    /* ★ v0.12.20：有焦点时画光标 + 焦点框。
+     *   光标 x = 前缀（kw[0..caret)）的像素宽 —— 用 st_text_w 量，不自己算字宽
+     *   （字库是抗锯齿的，字符宽度不等宽）。 */
+    if (a->kwfocus) {
+        char pre[ST_KW_MAX];
+        int n = 0;
+        while (a->m.kw[n] && n < (int)sizeof(pre) - 1 && n < a->kwcaret) { pre[n] = a->m.kw[n]; n++; }
+        pre[n] = 0;
+        const int cx = ST_SEARCH_X + 34 + (n ? st_text_w(a, pre, 14) : 0);
+        st_fill(a, cx + 1, ST_SEARCH_Y + 6, 2, ST_SEARCH_H - 12, CO_ACCENT);
+        st_round_line(a, ST_SEARCH_X, ST_SEARCH_Y, ST_SEARCH_W, ST_SEARCH_H, 8, CO_ACCENT);
+    }
 
     /* 两个按钮 */
     const int logon = a->logopen;

@@ -15,8 +15,10 @@
  *   * vpm 的 stdout 直接就是 out pipe：runner 在 exec 前只 dup2 了 stdout，**vpm 一行都没改**；
  *   * runner 自己只在每条命令结束时写一行内部协议 `##ST-DONE <code>`，
  *     父进程把它截走（不上串口、不进日志），所以对用户来说看到的全是 vpm 自己的输出。
- *   * 进度不走管道：vpm 每个阶段覆盖写 /var/lib/vpm/progress（phase= pct= name=），
- *     商店直接读这个文件 —— 天然跨进程、原子覆盖、不需要额外协议。
+ *   * 进度**也走管道**（★ v0.12.20 起）：runner 给每条 vpm 命令追加 --machine-progress，
+ *     vpm 每个阶段多打一行 `##ST-PROG <phase> <pct> <name>`，父进程截走并喂 st_vpm_progress_feed。
+ *     v0.12.19 是"商店每 150 ms 读一次 /var/lib/vpm/progress"，那是真实的磁盘访问，
+ *     与 vpm 的写盘并发，实测约 1/6 次 install 返回 VP_E_IO(11) —— 那条路已**彻底删除**。
  *
  * 打点（验收脚本按这些串 grep）：
  *   [STORE] runner pid=<n> argv=/bin/vpm
@@ -89,11 +91,17 @@ static void runner_loop(int rfd) {
             printf("##ST-CMD %s %s\n", cmd, arg[0] ? arg : "-");
             (void)fflush(0);
 
-            char* argv[4];
+            /* ★ v0.12.20：固定追加 --machine-progress —— vpm 会把每个阶段额外打一行
+             *   `##ST-PROG <phase> <pct> <name>` 到 stdout（= 我们接着的这条 out pipe）。
+             *   这就是**并发修复的落地**：商店不再去读 /var/lib/vpm/progress，
+             *   一次盘都不用碰，vpm 写盘期间没有任何并发读者（原因见 st_vpm.c 文件头）。 */
+            static char mflag[] = "--machine-progress";
+            char* argv[6];
             argv[0] = (char*)(unsigned long)ST_VPM_PATH;
             argv[1] = cmd;
             int narg = 2;
             if (arg[0]) { argv[2] = arg; narg = 3; }
+            argv[narg++] = mflag;
             argv[narg] = 0;
             static char* envp[1];
             envp[0] = 0;
@@ -200,9 +208,35 @@ int st_run_poll(struct StApp* a, int* code_out) {
                  * ★ 这里一度写成 acc[3]（恒为 'T'），结果每条命令都被自己的 PID 行
                  *   当成 DONE 提前收尾（实测 rc=28/30 = vpm 的 pid，lines=0）。 */
                 const int tagged = (acc[3] == 'T' && acc[4] == '-');
-                const int is_pid = tagged && (acc[5] == 'P');
-                const int is_done = tagged && (acc[5] == 'D');
-                const int is_cmd = tagged && (acc[5] == 'C');
+                /* ★ v0.12.20：`##ST-PROG` 与 `##ST-PID` **前 6 个字符完全相同**（都是 "##ST-P"），
+                 *   必须看第 7 个字符（下标 6）：'I' = PID / 'R' = PROG。
+                 *   v0.12.19 在 ##ST-PID / ##ST-DONE 上踩过同一类坑（当时错用 acc[3]），
+                 *   所以这里把四个标签的判定写成一行一张表的样子，别再用"前缀够像"当判据。 */
+                const int is_pid  = tagged && acc[5] == 'P' && acc[6] == 'I';
+                const int is_prog = tagged && acc[5] == 'P' && acc[6] == 'R';
+                const int is_done = tagged && acc[5] == 'D';
+                const int is_cmd  = tagged && acc[5] == 'C';
+                if (is_prog) {
+                    /* ##ST-PROG <phase> <pct> <name>：vpm 的机器可读进度。
+                     * ★ 这条分支就是"商店不再读 /var/lib/vpm/progress"的落地点：
+                     *   进度跟着 vpm 的 stdout 一起过来，**零磁盘访问**。 */
+                    char ph[24]; int pct = -1; char nm[ST_NAME_MAX];
+                    const char* q = p;
+                    int i = 0;
+                    while (*q && *q != ' ' && i < (int)sizeof(ph) - 1) ph[i++] = *q++;
+                    ph[i] = 0;
+                    while (*q == ' ') q++;
+                    int any2 = 0, vv = 0;
+                    while (*q >= '0' && *q <= '9') { vv = vv * 10 + (*q - '0'); q++; any2 = 1; }
+                    if (any2) pct = vv;
+                    while (*q == ' ') q++;
+                    int j = 0;
+                    while (*q && *q != ' ' && *q != '\n' && j < (int)sizeof(nm) - 1) nm[j++] = *q++;
+                    nm[j] = 0;
+                    (void)st_vpm_progress_feed(a, ph, pct, nm);
+                    lines++;
+                    continue;
+                }
                 int v = 0, any = 0, neg = 0;
                 if (!is_cmd) {
                     if (*p == '-') { neg = 1; p++; }
@@ -290,29 +324,43 @@ void st_vpm_progress_reset(struct StApp* a) {
     for (int i = 0; i < 16; i++) a->prog_seen[i] = -1;
 }
 
-/* 读一次进度并记录到 a（去重 + 单调性由调用方判定）。返回 1 = 有变化。
- * distinct = 已经见过的不同 pct 个数（验收判据要求 >= 3）。 */
-int st_vpm_progress_track(struct StApp* a, int* distinct) {
-    char ph[24];
-    int pct = -1;
-    if (!st_vpm_progress_read(ph, (int)sizeof(ph), &pct)) return 0;
+/* ★ v0.12.20：真正的落点 —— 把一条进度（来自 `##ST-PROG` 管道行）记进 a。
+ *   返回 1 = 有变化（调用方据此重画状态栏并打 [STORE] progress 行）。
+ *   单调性同 v0.12.19：对外 a->pct = 见过的最大值，原值另存 pct_raw 供核对。 */
+int st_vpm_progress_feed(struct StApp* a, const char* phase, int pct, const char* name) {
     int changed = 0;
-    /* ★ pct 对外是**单调不减**的（= 见过的最大值）：vpm 装多包时每个包都从 10 走到 100，
-     *   原样显示会让进度条来回跳。原值另存 pct_raw 并逐条打出来（诚实、可核对）。 */
+    if (phase) {
+        for (int i = 0; phase[i] || a->phase[i]; i++) { if (phase[i] != a->phase[i]) { changed = 1; break; } }
+        for (int i = 0; i < (int)sizeof(a->phase) - 1; i++) {
+            a->phase[i] = phase[i];
+            if (!phase[i]) break;
+        }
+        a->phase[(int)sizeof(a->phase) - 1] = 0;
+    }
+    /* ★ v0.12.20：`##ST-PROG` 行里的 name **故意不用**。
+     *   为什么（实测踩到）：vpm 在 main() 里打 `vp_progress("start", 0, cmd)` —— 那个 name
+     *   是**命令名**（"remove"），于是 a->vname 被覆盖成 "remove"，收尾行变成
+     *   `[STORE] remove done name=remove …`，R15 判据直接红。
+     *   vname 属于"动作"（st_action_install/remove 设的包名），进度只能改 phase/pct。 */
+    (void)name;
     if (pct >= 0) {
         a->pct_raw = pct;
         if (pct > a->pct) { a->pct = pct; changed = 1; }
-    }
-    for (int i = 0; ph[i] || a->phase[i]; i++) { if (ph[i] != a->phase[i]) { changed = 1; break; } }
-    for (int i = 0; i < (int)sizeof(a->phase) - 1; i++) {
-        a->phase[i] = ph[i];
-        if (!ph[i]) break;
-    }
-    if (pct >= 0) {
         int seen = 0;
         for (int i = 0; i < a->nprog && i < 16; i++) if (a->prog_seen[i] == pct) seen = 1;
         if (!seen && a->nprog < 16) a->prog_seen[a->nprog++] = pct;
     }
+    if (changed) a->prog_changed = 1;
+    return changed;
+}
+
+/* 兼容入口：仍可从进度文件读一次（CLI/排障用）。**商店的帧循环不再调用它** ——
+ * 那就是 v0.12.19 那个并发 Bug 的来源（每 150 ms 一次真实磁盘读）。 */
+int st_vpm_progress_track(struct StApp* a, int* distinct) {
+    char ph[24];
+    int pct = -1;
+    if (!st_vpm_progress_read(ph, (int)sizeof(ph), &pct)) return 0;
+    const int changed = st_vpm_progress_feed(a, ph, pct, 0);
     if (distinct) *distinct = a->nprog;
     return changed;
 }
