@@ -4087,6 +4087,10 @@ CAPS = [
 
 
 TESTS = [
+    ("mt64_test.py", "★ v0.12.21 多线程：clone(CLONE_VM|CLONE_THREAD) 真线程 + 真 futex 等待队列 —— "
+                     "两个不同 TID 交替执行 / WAIT-WAKE 成对且 sleepers 归零 / join 由 clear_child_tid "
+                     "唤醒返回 / exit_group 打全组后 [PROC64] exit cr3_released=1 且每线程都被回收 / "
+                     "反向对照（值已变必 EAGAIN、第 33 个线程必被拒）（24 条断言）"),
     ("netping64_test.py", "★ v0.9.39 busybox `ping -c 3`：raw ICMP socket / fd 0 别名 / "
                           "ITIMER_REAL 1 秒节拐 / 3 个不同 seq / 3 发 3 收 0 丢包 / 3 行 64 bytes from"),
     ("power64_test.py", "★ 本批 ACPI 电源管理：开机 ACPI 电源行 / 关机端口 == FADT / SLP_EN=1 / "

@@ -30,10 +30,13 @@ enum Task64State : uint32_t {
     TASK64_DEAD    = 4
 };
 
-// 为什么是 128 且必须与 PROC64_MAX **相等**：进程表按 1 进程 1 任务建模（proc64_create64 建任务，
-// 进程槽位与它的任务槽位一一对应）。任务数少于进程 = 进程建得出来却跑不起来；多于进程 = 多出的
-// 槽永远空着。这个等式由 proc64_selftest64 的 bit3 与 task64 的槽位扫描两处自检钉住。
-static const int      TASK64_MAX         = 128;   // 任务槽（必须 == PROC64_MAX：1 进程 1 任务）
+// 为什么是 128 且必须与 PROC64_MAX **相等**（数值不动，语义已随线程解耦）：
+//   v0.12.21 起 Task64 = **线程**（TID），Proc64 = **进程**（TGID），一个进程可以有多个任务
+//   （clone(CLONE_THREAD) 建出来的兄弟线程），但任务槽与进程槽仍共用同一个容量上限 ——
+//   `proc64_selftest64` 的 bit3（PROC64_MAX == TASK64_MAX）与 task64 的槽位扫描两处自检钉住它。
+//   ★ 这个等式**不再**意味着"1 进程 1 任务"：它只表示两侧的槽位规模一致（进程数上限 = 任务数上限，
+//     线程也占任务槽 —— 所以一个进程的线程越多，能同时存在的进程就越少）。
+static const int      TASK64_MAX         = 128;   // 任务（线程）槽（必须 == PROC64_MAX：两侧容量上限共用）
 static const int      TASK64_NAME_MAX    = 16;
 // ★ v0.7.6：16KB -> 32KB。真缺陷实测：16KB 栈里 SYSCALL 处理器只有
 //   0x2000-0x1000-0xD0 = 0xF30（≈3.9KB）可用，而 execve -> VFS -> 磁盘读链路实测要
@@ -90,6 +93,36 @@ int         task_selftest64();                            // 位掩码自检，0
 //   实现只把目标置为 DEAD 并挂进待回收队列：真正的 kfree 由某个任务的
 //   task_yield64() 完成（不能在中断里动内核堆，见文件头约束 3）。
 int task_kill64(uint32_t id);
+// ==================== ★ 本批：线程/futex 用的任务侧原语 ====================
+// 为什么需要这一组（Task64 = 线程之后才有的语义，别在别处重复实现）：
+//   * futex 的等待者必须"真睡着、可被精确唤醒"，所以有了 block/wake 这一对；
+//   * clear_child_tid 是 clone() 的 ctid 参数与 set_tid_address(218) 的落点 —— 线程退出时
+//     内核把它清零并 FUTEX_WAKE 1（这是 pthread_join 醒来的**唯一**机制）；
+//   * is_thread / want_group_exit 是 exit(60) 与 exit_group(231) 的分野（见 proc64_thread_exit64）；
+//   * mt 是 mt64 的帧块指针（MtFrame64*，内核堆分配；任务回收时由回收路径 kfree）。
+//     ★ 为什么不能用静态帧数组：proc64 的 s_frames/s_cframes 按**进程槽位**索引，
+//       同一进程的第二个线程会覆盖第一个的帧 —— 线程的帧必须每任务一份动态分配。
+// 语义约定（调用方必须知道）：
+//   * task64_block64(idle 上下文之外) 只从**任务上下文**调用；它返回时本任务一定又在上跑。
+//   * deadline_tick 是**上限**（~0ULL = 不限，但仍受调用方给的兜底上限约束）。
+// 打点：本组原语**不**打点（futex/mt64 负责打点），只在拒绝时由调用方打。
+int      task64_block64(uint64_t deadline_tick);            // 0 = 被唤醒；1 = 超时/没有调度器
+int      task64_wake64(uint32_t id);                        // 1 = 真唤醒了一个 SLEEP 任务；0 = 没这条任务/不在睡
+void     task64_sleep_arm64(uint64_t deadline_tick);        // 只置 SLEEP + wake_tick，不 yield（丢失唤醒窗口用）
+uint32_t task64_current_tid64();                            // = task_current_id64() 的薄封装
+void     task64_set_clear_child_tid64(uint64_t va);         // 写当前任务的 clear_child_tid（0 = 没有）
+uint64_t task64_current_clear_child_tid64();                // 读当前任务的 clear_child_tid
+int      task64_current_is_thread64();                      // 1 = 当前任务是 clone 出来的线程
+void     task64_set_thread_flags64(uint32_t is_thread, uint32_t want_group_exit);   // 写当前任务的两个标志
+void     task64_set_want_group_exit64(uint32_t v);          // 只写 want_group_exit（exit/exit_group 用）
+int      task64_current_want_group_exit64();                // 读 want_group_exit（退出门控用）
+void     task64_clear_mt64(uint32_t id);                    // 把 mt 摘走（**不** kfree：调用方做）
+int      task64_bind_mt64(uint32_t id, void* mt);           // 把 mt64 的帧块挂到任务上（建线程时调）
+// 杀**同一个进程的全部任务**（进程销毁 / exit_group / 回收门控用）。
+//   规则与 task_kill64 同源：idle(任务 0)、当前任务、critical、已 DEAD/FREE 一律跳过；
+//   except_tid 非 0 时跳过这条任务（exit_group 传入自己）。返回真的被标记为 DEAD 的个数。
+//   为什么不做成循环调 task_kill64：那需要先枚举"同 proc 的 tid"，而任务表只有本文件认识。
+int      task64_kill_proc64(void* proc, uint32_t except_tid);
 // ==================== 任务统计 / 关键任务（批次 A 后半：从 32 位 task.cpp 搬语义）====================
 // 与 32 位 kernel/task.cpp 的对应关系：
 //   task64_cpu_permille64      <- task_sample_cpu + task_cpu_pct（口径见 task64.cpp 的注释）

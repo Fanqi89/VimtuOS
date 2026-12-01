@@ -29,6 +29,7 @@
 //   这里只需要一个函数符号（定义在 proc64.cpp，那里才有 Proc64 私有结构）。
 void proc64_itimer_tick64();
 #include "vmware64.h"   // ★ v0.9.37：VMware 呈现心跳（kheart 线程按时把整屏标脏）
+#include "futex64.h"    // ★ 本批：任务被回收时摘掉它的 futex 等待槽（否则槽位泄漏）
 
 // ==================== ring3 槽位状态清理钩子（批次 B：缺陷根治）====================
 // usermode64.cpp 的 in_ring3 是**按任务槽位**的位图；ring3 进程被 kill 时不会从
@@ -66,6 +67,13 @@ struct Task64 {
     uint64_t mm_fs_base;     // IA32_FS_BASE（TLS）：进程私有的 FS 基址（0 = 内核默认）
     uint64_t mm_gs_base;     // ★ v0.9.45（W2）IA32_GS_BASE：Windows PE 的 TEB 基址
     uint64_t syscall_kstack; // SYSCALL 入口专用栈顶（= stack_top - 4KB；任务 0 / 无则 0）
+    // ★ 本批（线程 + 真 futex）：线程语义与 futex 等待队列要用的四个字段。
+    //   清零口径：task_init64 的 tz_memset(g_tasks) 与 task_create_ex64 的 tz_memset(t) 已经把它们
+    //   清 0（新槽从 TASK64_FREE 起），create 里再显式写一遍是"不依赖 memset 顺序"的保险。
+    uint64_t clear_child_tid;   // 线程退出时要清零（并 FUTEX_WAKE 1）的用户 VA；0 = 没有（clone ctid / 218）
+    uint32_t is_thread;         // 1 = clone(CLONE_THREAD) 出来的线程（不是进程组长）
+    uint32_t want_group_exit;   // 1 = 本任务按 exit_group(231) 退出（先杀同 proc 兄弟再走门控）
+    void*    mt;                // mt64 的帧块（MtFrame64*，内核堆分配；回收路径 kfree）
     // ★ A3 下半：FPU/xmm 上下文（fxsave64 区，512 字节，必须 16 字节对齐 —— 见文件里
     //   task64_fpu_* 那一整段：为什么必须做、在哪两处保存/恢复、怎么证明互不污染）
     uint8_t  fpu_area[512] __attribute__((aligned(16)));
@@ -432,6 +440,10 @@ static void task_drain_reap() {
         //   （use-after-free），而新任务的帧就在那段内存里：下一次切入它的 iretq 弹到的就是
         //   垃圾 cs/ss（= task_switch_iret64 的 iretq 上 #GP、err 是个不像错误码的选择子）。
         //   它同时修掉"同一个槽被回收两遍"（重复 reap 日志 + g_task_count 双减 + 状态错写）。
+        // ★ 本批：先把这个任务的 futex 等待槽摘掉（**在关中断之前**做：futex64 的表锁是
+        //   自旋锁，若在 IF=0 里等别的 CPU 放锁会把中断关很久）。tid 只当过滤键用，
+        //   tid 单调分配不复用，读racy一点也没有副作用（摘错一个不存在的 tid 是空操作）。
+        futex64_thread_exit64(g_tasks[g_reap_slot[i]].id);
         const uint64_t if_save = dbg64_irq_save64();
         const int slot = g_reap_slot[i];
         Task64* t = &g_tasks[slot];
@@ -453,6 +465,7 @@ static void task_drain_reap() {
                 dbg64_nl();
                 dbg64_line_end64();
             }
+            if (t->mt) { kfree_64(t->mt); t->mt = nullptr; }   // ★ 本批：线程的帧块（mt64 kmalloc 的）
 #ifndef VIMTU_INSTALLER_MEDIA
             if (t->quiet) stress_inc64(&g_stress_reap);   // 压力子任务的回收计数
 #endif
@@ -613,6 +626,12 @@ static int task_create_ex64(const char* name, void (*entry)(void*), void* arg, u
 
     Task64* t = &g_tasks[slot];
     tz_memset(t, 0, sizeof(Task64));
+    // ★ 本批：线程/futex 的四个新字段显式清零（tz_memset 已经清过；这里写明白是为了让
+    //   "新任务不带脏值"这件事**不依赖 memset 的存在**——它们是 clone/退出门控的真值）。
+    t->clear_child_tid = 0;
+    t->is_thread       = 0;                  // 只有 mt64_clone_thread64 出来的任务自己置 1
+    t->want_group_exit = 0;
+    t->mt              = nullptr;
     t->stack_base = (uint64_t)(uintptr_t)stk;
     t->stack_top  = (t->stack_base + TASK64_STACK_BYTES) & ~(uint64_t)0xF;
     t->stack_top -= 8;                       // ★ 进入函数时 rsp % 16 == 8（System V ABI）
@@ -1261,6 +1280,138 @@ int task_kill64(uint32_t id) {
         return 0;
     }
     return -1;
+}
+
+// ==================== ★ 本批：线程 / futex 用的任务侧原语 ====================
+// 为什么单独一段而不是复用 task_sleep64（★ 这是本批最容易写错的地方）：
+//   task_sleep64 的循环里有一条"兜底"：`if (还在睡 && g_ticks64 >= until) state = READY`。
+//   它把"到点了"和"被唤醒"混成一件事 —— futex 的语义要求**被唤醒立即返回 0**、
+//   超时才返回 -ETIMEDOUT，而那条兜底会让"超时判定"永远先于调用方的判定成立。
+//   所以这里单独写一个**只判状态、不改状态**的等待循环：谁把 state 改掉谁负责语义。
+//
+// 为什么用 wake_tick==0 区分"被唤醒"与"超时"：
+//   task64_block64 把 wake_tick 设成 deadline；task_wake_scan 到点只改 state（wake_tick 保持 deadline）；
+//   而 task64_wake64 显式把 wake_tick 清 0。于是循环退出后读 wake_tick 就能把两者分开，
+//   不需要额外的"被唤醒"标志位（也就不会多一个可能不更新的字段）。
+int task64_block64(uint64_t deadline_tick) {
+    if (g_cur < 0) return 1;                       // 没有调度器：不可能真睡，按超时处理（绝不忙等）
+    const int me = g_cur;
+    if (deadline_tick == 0) deadline_tick = 1;     // 0 的意思是"立刻超时"，但心跳扫描要 >= 1
+    Task64* c = &g_tasks[me];
+    c->state     = TASK64_SLEEP;
+    c->wake_tick = deadline_tick;
+    while (g_tasks[me].state == TASK64_SLEEP) {
+        task_yield64();                            // 让出到下一个 tick（内部 sti;hlt + 回收）
+    }
+    // state 已经不是 SLEEP 了：被 task64_wake64 显式唤醒（wake_tick=0）、超时唤醒（wake_tick=deadline）、
+    // 或者被杀（DEAD）。只有第一种算"被唤醒"。
+    return (g_tasks[me].wake_tick == 0) ? 0 : 1;
+}
+
+// 只挂牌不等待：给 futex 的"登记 -> 睡"这段窗口用（见 futex64_wait64 的丢失唤醒说明）。
+//   ★ 调用方必须保证"挂牌"与"出临界区"之间不会有第二个 CPU 的唤醒动作看不到本任务
+//     —— 单核下靠关中断即可（futex64 就是这么用的）。
+void task64_sleep_arm64(uint64_t deadline_tick) {
+    if (g_cur < 0) return;
+    Task64* c = &g_tasks[g_cur];
+    c->state     = TASK64_SLEEP;
+    c->wake_tick = deadline_tick ? deadline_tick : 1;
+}
+
+int task64_wake64(uint32_t id) {
+    for (int i = 0; i < TASK64_MAX; i++) {
+        Task64* t = &g_tasks[i];
+        if (t->state == TASK64_FREE || t->state == TASK64_DEAD) continue;
+        if (t->id != id) continue;
+        if (t->state != TASK64_SLEEP) return 0;    // 醒着/READY：没什么可唤醒的
+        t->state     = TASK64_READY;
+        t->wake_tick = 0;                          // 0 = 这次醒来是"被唤醒"（见 task64_block64 的口径）
+        return 1;
+    }
+    return 0;                                      // 没这条任务
+}
+
+uint32_t task64_current_tid64() { return task_current_id64(); }
+
+void task64_set_clear_child_tid64(uint64_t va) {
+    if (g_cur < 0) return;
+    g_tasks[g_cur].clear_child_tid = va;
+}
+uint64_t task64_current_clear_child_tid64() {
+    if (g_cur < 0) return 0;
+    return g_tasks[g_cur].clear_child_tid;
+}
+int task64_current_is_thread64() {
+    if (g_cur < 0) return 0;
+    return (int)g_tasks[g_cur].is_thread;
+}
+void task64_set_thread_flags64(uint32_t is_thread, uint32_t want_group_exit) {
+    if (g_cur < 0) return;
+    g_tasks[g_cur].is_thread       = is_thread ? 1u : 0u;
+    g_tasks[g_cur].want_group_exit = want_group_exit ? 1u : 0u;
+}
+void task64_set_want_group_exit64(uint32_t v) {
+    if (g_cur < 0) return;
+    g_tasks[g_cur].want_group_exit = v ? 1u : 0u;
+}
+int task64_current_want_group_exit64() {
+    if (g_cur < 0) return 0;
+    return (int)g_tasks[g_cur].want_group_exit;
+}
+void task64_clear_mt64(uint32_t id) {
+    const int slot = task_slot_of_id64(id);
+    if (slot < 0) return;
+    g_tasks[slot].mt = nullptr;                    // **只摘指针**：kfree 由调用方做（见 task64.h）
+}
+int task64_bind_mt64(uint32_t id, void* mt) {
+    const int slot = task_slot_of_id64(id);
+    if (slot < 0) return -1;
+    g_tasks[slot].mt = mt;
+    return 0;
+}
+
+// 杀同一个进程的全部任务（进程销毁 / exit_group）。规则与 task_kill64 同源，多两条：
+//   * 按 **proc 指针**筛（线程解耦后一个进程有多条任务，pid/tgid 不再一一对应）；
+//   * 不杀自己（当前任务由调用方走 task_exit64 的顺序收尾 —— 在这里把自己置 DEAD 会让
+//     调用方之后的任何一次 yield 都切不回来）。
+int task64_kill_proc64(void* proc, uint32_t except_tid) {
+    if (!proc) return 0;
+    int killed = 0;
+    for (int i = 0; i < TASK64_MAX; i++) {
+        Task64* t = &g_tasks[i];
+        if (t->state == TASK64_FREE || t->state == TASK64_DEAD) continue;
+        if (t->proc != proc) continue;
+        if (t->id == 0) continue;                  // idle 不可杀（同 task_kill64 的护栏）
+        if (except_tid && t->id == except_tid) continue;
+        if (i == g_cur) continue;                  // 自己：交给调用方的 task_exit64
+        if (t->critical) {                         // 关键任务：拒绝并留痕（照 task_kill64 的口径）
+            dbg64_line_begin64();
+            dbg64_str("[TASK64] kill denied reason=critical id=");
+            dbg64_dec(t->id);
+            dbg64_str(" name=");
+            dbg64_str(t->name);
+            dbg64_nl();
+            dbg64_line_end64();
+            continue;
+        }
+        // "置 DEAD + 清帧 + 清 ring3 槽 + 挂回收队列"必须一步完成（与 task_kill64 同一条竞态口径）
+        const uint64_t if_save = dbg64_irq_save64();
+        const uint32_t tid     = t->id;
+        t->state = TASK64_DEAD;
+        t->frame = 0;
+        task64_release_ring3_slot64(i);
+        task_queue_reap(i);
+        dbg64_irq_restore64(if_save);
+        dbg64_line_begin64();
+        dbg64_str("[TASK64] kill id=");
+        dbg64_dec(tid);
+        dbg64_str(" name=");
+        dbg64_str(t->name);
+        dbg64_str(" reason=proc-exit\n");
+        dbg64_line_end64();
+        killed++;
+    }
+    return killed;
 }
 
 // ==================== 批次 A 后半：任务统计 / 关键任务 / 强制移除 / 诊断 ====================

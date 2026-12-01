@@ -85,7 +85,7 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 # ★ 唯一真源护栏（v0.5.8 实测踩过）：这里**只能有一个** VIMTUOS_VERSION 定义。曾经因为编辑
 #   插行把旧版本号留在下面，后定义的 0.5.6 覆盖了 0.5.8 —— 内核串、设置页"关于"、ISO 的
 #   /VERSION 全都跟着错，而且构建照样 EXIT=0。下面这条断言让"多写一行"立刻构建失败。
-VIMTUOS_VERSION="0.12.20"   # ★ v0.12.20（工程三第 1 批）：文件锁 flock(73) + fcntl 记录锁；商店并发读盘路径整段删除（进度改走 ##ST-PROG 管道）；商店键盘输入（焦点/光标/退格/中点插入）；vpm 事务 flock 串行化
+VIMTUOS_VERSION="0.12.21"   # ★ v0.12.21（工程三第 2 批）：clone(CLONE_VM|CLONE_THREAD) 真线程 + 真 futex 等待队列（键=(pid,uaddr)、256 项、值已变即 EAGAIN）+ gettid/set_tid_address/clear_child_tid + exit 只退线程 / exit_group 打全组 + 帧块改 kmalloc（不再按进程槽位共用静态帧）+ usermode64 进 ring3 的帧改本任务内核栈 + ELF64_MAX_FILE_BYTES64 对齐 VFS 512 MiB + [BROWSER] render 增加 flex/inline_flex 计数
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，
@@ -138,6 +138,14 @@ SRCS_CORE="$SRCS_CORE kernel/pci64.cpp"
 #   都要问它；安装介质里它自己按 reason=installer-media 整层不启用（不映射、不改门）。
 SRCS_CORE="$SRCS_CORE kernel/kpti64.cpp"
 #
+# ★ 本批（任务/进程解耦 + clone 线程 + 真 futex）：
+#   kernel/mt64.cpp    = clone(CLONE_VM|CLONE_THREAD) **真线程** + 线程退出 + exit_group；
+#   kernel/futex64.cpp = 真 futex 等待队列（FUTEX_WAIT/FUTEX_WAKE，键 = (pid,uaddr)）。
+#   为什么进 **SRCS_CORE**：kernel/syscall64.cpp（也在 CORE 里）对它们是**强引用**（头文件即唯一
+#   真源，不用手写弱声明 —— 手写链接名写错就是静默失效）。两份内核都必须能在链接行里解析到；
+#   安装介质那一份编成 `#ifndef VIMTU_INSTALLER_MEDIA` 的空实现（返回 -ENOSYS / 0），因为那里
+#   没有 task64/proc64/调度器，futex 与线程都无从落地。代价约 6 KiB BSS（futex 表）+ 几百字节代码。
+SRCS_CORE="$SRCS_CORE kernel/mt64.cpp kernel/futex64.cpp"
 #  ★ 驱动线 3：kernel/virtio_gpu64.cpp（现代 virtio-gpu 2D：resource/scanout/TRANSFER_TO_HOST_2D）
 #    进 CORE：**两份内核都要**（kernel/fb.cpp 的"上屏后端选择"引用它 —— 系统内核的桌面与
 #    安装介质的向导画面都走同一条 fb 提交路径；没有 virtio-gpu 设备时它只打一行 not found，
@@ -953,6 +961,7 @@ $LD -m elf_x86_64 -o "$BUILD/kernel64.elf"    kernel/linker64.ld "$BUILD"/rand64
     "$BUILD"/display64.o \
     "$BUILD"/entry64.o "$BUILD"/isr_stubs64.o "$BUILD"/switch64.o "$BUILD"/syscall_entry64.o "$BUILD"/kpti_blob64.o \
     "$BUILD"/flock64.o \
+    "$BUILD"/mt64.o "$BUILD"/futex64.o \
     "$BUILD"/demo64.o "$BUILD"/font_*_z.o "$BUILD"/icon_start_mini.o
 $OBJCOPY -O binary "$BUILD/kernel64.elf" "$BUILD/kernel64.bin"
 
@@ -979,6 +988,7 @@ $LD -m elf_x86_64 -o "$BUILD/kernel64_os.elf" kernel/linker64.ld "$BUILD/os"/ran
     "$BUILD/os"/e1000_64.o "$BUILD/os"/net64.o "$BUILD/os"/netraw64.o "$BUILD/os"/usb64.o "$BUILD/os"/xhci64.o "$BUILD/os"/ehci64.o "$BUILD/os"/hda64.o \
     "$BUILD/os"/smp64.o "$BUILD/os"/ap_trampoline64.o \
     "$BUILD/os"/flock64.o \
+    "$BUILD/os"/mt64.o "$BUILD/os"/futex64.o \
     "$BUILD"/demo64.o "$BUILD/os"/font_*_z.o "$BUILD/os"/icon_start_mini.o \
     "$BUILD/os"/kaisi_png.o
 $OBJCOPY -O binary "$BUILD/kernel64_os.elf" "$BUILD/kernel64_os.bin"
@@ -1820,6 +1830,15 @@ else
     echo "      先跑 bash user/vpm/build_vpm.sh，再 py -3 tools/vpm_build.py 造包 + vpm_repo.py 造索引" >&2
 fi
 
+# ★ v0.12.21：多线程验收程序 /bin/mtprobe（clone(CLONE_VM|CLONE_THREAD) + futex）
+#   与 /bin/vpm、/bin/store 同一条纪律：**内核二进制里一个字节都不加**，只从夹具卷装载
+#   （tests/mt64_test.py 用 tools/mt_pack_win.py 造盘时把 build64/mt/mtprobe.elf 落成
+#   /bin/mtprobe + /etc/mt/task）。必须在链内重编：开头 rm -rf 过 $BUILD，
+#   上一轮留下的 mtprobe.elf 不在了，夹具脚本会直接报"找不到 ELF"。
+echo "==> ★ 多线程探针 /bin/mtprobe（真 clone 线程 + futex 等待队列的用户态验收体）"
+if [ -f user/mt/build_mt.sh ]; then
+    bash user/mt/build_mt.sh || echo "WARN: mtprobe 构建失败 —— 本次没有 build64/mt/mtprobe.elf" >&2
+fi
 # ★ v0.12.19：手搓统一应用商店 GUI（/bin/store）
 #   六个模块 = user/store/st_draw.c / st_json.c / st_model.c / st_vpm.c / st_ui.c /
 #   st_input.c / st_task.c + store_main.c（模块表见 user/store/st.h 头部）。

@@ -48,6 +48,8 @@
 #include "display64.h"  // 运行期显示层：模式清单 + 0x3DA 实测刷新率 + EDID 对比（只进系统内核）
 #include "fd64.h"       // 小 FD 层（终端文件命令 + ring3 open/read/close 的公共底座）
 #include "flock64.h"    // ★ v0.12.20：文件锁（flock/fcntl 记录锁）的自检
+#include "futex64.h"   // ★ 本批：真 futex 等待队列（WAIT/WAKE）的记账自检
+#include "mt64.h"      // ★ 本批：clone 线程 / 线程退出门控的任务侧自检
 #include "syscall64.h"  // int 0x80 系统调用分发（两份内核都链接实现，安装程序不调用）
 #include "app64.h"      // VAP64 可安装应用：安装器 + 启动器（只进系统内核，见 os_boot_path）
 #include "elf64.h"      // ELF64 加载器（自有静态 ELF64 程序 + syscall 指令路径；只进系统内核）
@@ -1406,6 +1408,14 @@ display64_init64();
             //   它只证明"找锁、冲突判定、槽满边界"这三件事；真正的跨进程阻塞由 ring3 夹具
             //   （tests/flock64_test.py + `vpm lockprobe`）证明 —— 两条证据都写在交接单里。
             (void)flock64_selftest64();
+            // ---- ★ 本批（任务/进程解耦 + clone 线程 + 真 futex）：两个新模块的**记账**自检 ----
+            //   为什么放在这里：与 flock64 同一时机（VFS 挂上、调度器已起、ring3 还没开始跑用户程序），
+            //   这时既有任务表也有进程表，但不该有任何等待者 —— 自检只摸"表结构与边界"，
+            //   **不睡、不建任务、不碰用户内存**，所以不会在这里引入任何新的失败模式。
+            //   失败只打点、绝不 PANIC（与既有的 selftest 口径一致：本内核的纪律是"如实标注"）。
+            //   打点：[FUTEX] selftest PASS|FAIL mask=<n> / [MT] selftest PASS|FAIL mask=<n>
+            (void)futex64_selftest64();
+            (void)mt64_selftest64();
         } else {
             // ★ 批次 K：系统卷挂不上（例如"装好但主分区还没格式化"的盘）也**照常枚举盘符** ——
             //   FAT32 只读卷（ESP / U 盘）不依赖 VimtuFS2，文件管理器和终端仍然要能进去看。

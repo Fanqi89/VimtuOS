@@ -305,8 +305,17 @@ py -3 tests/<模块>_test.py              # 单跑一条
   socket/connect/send/recv/select/poll/epoll/getrlimit…`（合计 **110 个标准号**）
 - ✅ 动态加载：`PT_INTERP` + PIE/load bias + 按段分块读盘，musl `ld-musl-x86_64.so.1` 与 glibc
   `ld-linux-x86-64.so.2` 都能被内核装载。
-- ❌ **线程**：`clone` 只支持 fork 语义，`CLONE_VM/CLONE_THREAD` → `-ENOSYS`。futex 有 WAIT/WAKE
-  但是"轮询式等待"（1 ms 重查），**pthread 仍然跑不起来**。
+- ✅ **线程（v0.12.21 起，有边界）**：`clone(CLONE_VM|CLONE_THREAD|…)` 是**真线程** —— 与进程共享同一对
+  PML4（含 KPTI 用户表）、fd 表、cwd、凭证、信号状态；TID = 任务 id，TGID = 进程 pid（`gettid(186)` 已落地）。
+  `futex` 是**真等待队列**（键 = (pid, uaddr)，256 项，`WAIT` 在临界区内重读值 → 值已变立刻 `-EAGAIN`），
+  `set_tid_address`/`clear_child_tid` 有唤醒语义，`exit` 只退当前线程、`exit_group` 打全组。
+  **证据**：`tests/mt64_test.py` 24/24（两个 TID 交替执行 / WAIT-WAKE 成对且 `sleepers=0` / join 靠
+  `clear_child_tid` 返回 / `exit_group killed=2` 后 `[PROC64] exit … cr3_released=1` / 反向对照 `eagain` 与线程上限）。
+- ❌ **没有 pthread**：只提供 4 条裸系统调用与一个手写探针（`/bin/mtprobe`），**没有** libc 线程层、
+  没有 per-thread 信号、没有 `pthread_cancel`/线程局部存储 ABI、没有 TLS 初始化器与栈护栏。
+  futex 只做 `WAIT`/`WAKE`（`REQUEUE`/`CMP_REQUEUE`/`WAIT_BITSET`/PI/robust 仍 `-ENOSYS`）。
+  单进程线程数**硬上限 32**（任务表 128 与进程表共用，第 33 个 `clone` 返回 `-EAGAIN`）。
+  ★ 口径：**"能交替执行 + join 能返回" ≠ "pthread 可用"**。
 - ❌ 服务端 socket：`accept` / `listen` 如实返回 `-EOPNOTSUPP`（只做客户端）。
 - ❌ swap / COW / ASLR：内存不足直接 `-ENOMEM`；`fork` 整页物理复制；映像地址确定。
 - ⚠️ `/proc` 内容不完整、无 pty、无 vDSO、`link` 硬链接 `-EPERM`（VimtuFS2 无硬链接）、
@@ -523,7 +532,8 @@ shortcut directories, a Ring 3 ext4 service, and an app store with its own `.deb
 (ar + xz + zstd + tar all hand-written). Kernel hardening is real too: **KPTI dual page tables, SMEP,
 SMAP and WP**, all verified by serial-console evidence, and SMAP violations degrade instead of panicking.
 
-**Honest gaps** (documented, not hidden): no threads/pthread (no `CLONE_THREAD`), no swap/COW/ASLR, no
+**Honest gaps** (documented, not hidden): no pthread layer (raw `clone(CLONE_THREAD)` + a real futex wait
+queue exist, but no libc thread runtime, no per-thread signals, no TLS ABI initialisers; 32 threads/proc cap), no swap/COW/ASLR, no
 server-side sockets, no SEH/gdi32/PE32 for the Windows loader, no USB hub or hotplug and no `WRITE(10)`
 in the native xHCI driver, no real Wayland wire protocol (compositing is CPU-side; virtio-gpu is 2D-only),
 no wireless, no Secure Boot, no IME, no S3/S4. **VMware SVGA host presentation is a known closed-source

@@ -8,9 +8,11 @@
 //    也写不了只读页，所以先给写权限把内容写进去、清零 .bss，最后按 p_flags 重设叶子权限位
 //    并重载 CR3。否则要么写不进去，要么得绕物理地址写（那就得在每个段里记物理页号）。
 //
-// 2) 为什么把整份文件读进静态缓冲再解析：
-//    只有 96KiB 上限（.bss 不进内核镜像），换来"内容拷贝是纯内存操作"；VFS 的单文件上限
-//    本来是 67584B，够用。超过上限直接拒绝（reason=size），不截断。
+// 2) 大小门限（ELF64_MAX_FILE_BYTES64）的来龙去脉：
+//    早先是"整份文件读进 96 KiB 静态缓冲"（当时 VFS 单文件上限只有 67584B），超过直接拒绝
+//    （reason=size，不截断）。改成按段分块读盘后，这个值**不再是任何缓冲的容量**、只是拒绝门限；
+//    现值 = VFS64_MAX_FILE_BYTES（v6 卷 = 512 MiB，直接引用 + static_assert 钉死，见下面
+//    "门限与 FS 上限钉死" 段）。放宽它只放宽"进门"，不改变窗口/页表的真实能力。
 //
 // 3) 装载区上界 = USER64_STACK_VA64：
 //    主程序装载区固定在 4GiB..4GiB+64KiB，栈固定在 4GiB+64KiB。把"段必须落在
@@ -71,6 +73,13 @@ static uint32_t e_strlen(const char* s) { uint32_t n = 0; if (!s) return 0; whil
 // ★ A3 下半：PT_INTERP 的解释器路径缓冲（Linux 的 realpath 上限远大于此，演示/验收够用）
 #define ELF64_INTERP_PATH_MAX64 96u
 
+// ---- 门限与 FS 上限**钉死**（elf64.h 的 ELF64_MAX_FILE_BYTES64 直接引用 VFS64_MAX_FILE_BYTES）----
+//   为什么还要这条：那一行是宏引用，万一哪天有人把它改回魔数（历史上前身是 96 KiB，后来被抄成
+//   写死的 8 MiB、比 v6 卷的 512 MiB 窄 64 倍），编译期就会失败，而不是等到实机 reason=size。
+//   它**只**约束"拒绝门限 = 文件系统单文件上限"；读盘缓冲仍是 ELF64_READ_CHUNK64（16 KiB）分块。
+static_assert(ELF64_MAX_FILE_BYTES64 == VFS64_MAX_FILE_BYTES,
+              "ELF64_MAX_FILE_BYTES64 must equal VFS64_MAX_FILE_BYTES (single source of truth)");
+
 // ==================== ★ 本批：按段/按块读盘（不再整份文件进内核缓冲）====================
 // 老实现的两条硬上限（都实测撞过）：
 //   * 主程序 96 KiB 读盘缓冲（ELF64_MAX_FILE_BYTES64）-> 425 KB 的静态 musl 程序 reason=size；
@@ -78,8 +87,9 @@ static uint32_t e_strlen(const char* s) { uint32_t n = 0; if (!s) return 0; whil
 //     reason=interp-size。
 // 本批改成"按段读"：ELF 头(64B) + 程序头表(<=896B) 进 .bss 小缓冲；每个 PT_LOAD 的 p_filesz
 // 字节按 ELF64_READ_CHUNK64 块**从文件偏移**直接读进已经映射好的映像页。于是
-//   * 可执行文件/解释器的大小上限 = **文件系统**上限（VFS64_MAX_FILE_BYTES = 8 MiB），
-//     不再是 96 KiB；实测 ≥4 MiB 的映像与 ≥2 MiB 的解释器都能装（见 [ELF64] read 打点）。
+//   * 可执行文件/解释器的大小上限 = **文件系统**上限（VFS64_MAX_FILE_BYTES，v6 卷 = 512 MiB），
+//     不再是 96 KiB、也不是曾经写死的 8 MiB；实测 ≥4 MiB 的映像与 ≥2 MiB 的解释器都能装
+//     （见 [ELF64] read 打点）。门限本身仍 = 该 FS 上限（elf64.h 直接引用 + 下面 static_assert 钉死）。
 //   * .bss 里只剩 1 个 16 KiB 分块缓冲 + 元数据缓冲（比原来的 2×96 KiB 还小）。
 #define ELF64_READ_CHUNK64  16384u
 // ★ v0.12.12 诊断：分段计时（rdtsc 周期）。装载 2.7 MB 实测 17.9 s，必须量出到底花在哪一段：
@@ -95,7 +105,8 @@ static uint64_t g_e64_pages64 = 0;        // 本次装载映射的页数
 static uint32_t g_e64_cmds64 = 0;         // 下发的大块读次数                                    // 单次读盘/拷贝分块
 #define ELF64_PAGE_MAX64    4096u                                     // 权限并集表容量（页）
 #define ELF64_LEGACY_BYTES64 (USER64_STACK_VA64 - USER64_CODE_VA64)    // 老装载区 = 4GiB..4GiB+64KiB
-// 按页收紧权限用的并集表的容量（8 MiB 映像 = 2048 页 + 解释器；取 4096 页 = 64 KiB .bss）
+// 按页收紧权限用的并集表的容量：**这是映像跨度的真实上限**（4096 页 = 16 MiB 跨度 = 64 KiB .bss），
+// 与 ELF64_MAX_FILE_BYTES64（拒绝门限 = FS 上限 512 MiB）无关 —— 文件再大，跨度超了也走 reason=load。
 
 static uint8_t g_e64_hdr64[64];                                       // ELF 头
 static uint8_t g_e64_ph64[ELF64_MAX_PHDR64 * 56u];                    // 程序头表（最多 896 B）
@@ -536,7 +547,9 @@ static Elf64Image64  g_img64;                      // 主程序解析结果（�
 // ★ A3 下半：本次装载的 AT_BASE（0 = 静态）。初始栈与 auxv 打点都读它。
 static uint64_t g_e64_at_base64 = 0;
 // ★ 本批：解释器**不再需要独立的整份文件缓冲**（按段分块读，g_e64_chunk64 就是缓冲）。
-// 权限收紧的按页并集表（★ 本批放大到 ELF64_PAGE_MAX64 页：8 MiB 映像 = 2048 页 + 解释器）
+// 权限收紧的按页并集表（ELF64_PAGE_MAX64 项）。★ 放大门限后要分清两件事：
+//   文件长度门限 = ELF64_MAX_FILE_BYTES64（512 MiB，只跟 FS 上限走）；**映像跨度**的实际上限
+//   是这张表 = 4096 页 = 16 MiB（超出 -> 下面的 `np >= ELF64_PAGE_MAX64` 直接 reason=load）。
 static uint64_t g_e64_page_va64[ELF64_PAGE_MAX64];
 static uint64_t g_e64_page_fl64[ELF64_PAGE_MAX64];
 // 最近一次主程序装载的布局证据（打点用）：mode / base / span
@@ -764,7 +777,8 @@ static uint64_t e64_build_stack_argv64(const char* const* argv, uint32_t argc) {
 // 记账（range）统一记进 g_loaded64：解释器与主程序都要被 unload 回收。
 // ★ 本批：内容来源 **按需**—— blob != nullptr 时从内存 blob 拷（自检/安装期自校验；
 //   blob_len = blob 长度），否则从**盘上按 p_offset + 分块**读（g_e64_chunk64，16 KiB/次）。
-//   所以映像大小不再受"读盘缓冲"限制，只受文件系统（8 MiB）与窗口布局限制。
+//   所以映像大小不再受"读盘缓冲"限制，只受文件系统（v6 = 512 MiB，即 ELF64_MAX_FILE_BYTES64）
+//   与窗口布局（以及 ELF64_PAGE_MAX64 的 16 MiB 跨度）限制。
 static int e64_seg_map_union64(const Elf64Image64* img, const char* path,
                                const uint8_t* blob, uint64_t blob_len) {
     // ---- 0) 冲突检查（一次，整个映像）：只对**不在老装载区**的映像做 ----
@@ -1511,7 +1525,7 @@ static uint32_t e64_st_build(uint8_t* buf, uint64_t vaddr, uint64_t memsz, uint3
 //         bit7 坏 machine 被拒、bit8 段文件范围越界被拒、bit9 入口不在段内被拒、bit10 回收干净
 int elf64_selftest64() {
     // ★ 本批：读盘语义的自述打点（自动验收/诊断用；格式：[ELF64] read mode=… 各字段一行）。
-    //   它把"上限归属"钉成可核对的数字：max_file = 拒绝门限（= FS 上限 8 MiB）、chunk = 分块大小、
+    //   它把"上限归属"钉成可核对的数字：max_file = 拒绝门限（= FS 上限 512 MiB）、chunk = 分块大小、
     //   page_max = 权限并集表容量（页）；"读盘不再整份进缓冲"这条因此可被脚本核对。
     dbg64_line_begin64();
     dbg64_str("[ELF64] read mode=segmented chunk=");

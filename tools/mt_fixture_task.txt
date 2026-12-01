@@ -1,0 +1,31 @@
+# /etc/mt/task —— 多线程验收任务文件（mtprobe 无参数启动时逐行执行）
+#
+# 为什么走文件而不是键盘（v0.12.17 的教训）：1 fps 的界面下同一条命令实测出现过
+# 0/21、7/21、14/21、21/21 四种结果。链路写进文件，验收就只需敲一次 `run /bin/mtprobe`。
+#
+# 断言的**唯一入口**是 tests/mt64_test.py（读串口日志判 15 条左右），这里只放"跑什么"。
+# 顺序有语义：group 必须最后（它 exit_group 打掉整组，后面的行不会再执行）。
+
+# 1) 探针自检（脚本能单独跑这一条）
+selftest
+
+# 2) 判据①：两个线程 + 主线程交替打 [MT] tick（futex 单向门保证串口里 tid 交替）
+order
+
+# 3) 判据②：同一个共享 int 上 WAIT/WAKE 往返 3 轮，sleepers 回到 0
+futex
+
+# 4) 判据③：线程 return -> clear_child_tid 清零 -> 主线程从 ctid 上被唤醒
+join
+
+# 5) 判据⑤-a：值已变 -> FUTEX_WAIT 立刻 -EAGAIN（反向对照）
+eagain
+
+# 6) 判据⑤-b：连起 40 个线程撞 32 上限，必须有一个 clone 返回 -EAGAIN
+limit
+
+# 7) 判据⑥：主线程 exit(60) 只退自己，孤儿线程随后还打 3 行 [MT] orphan tick
+exit
+
+# 8) 判据④：exit_group(231) 打掉整组（之后必须没有该进程的输出，只有内核回收）
+group

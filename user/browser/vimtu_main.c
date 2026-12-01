@@ -492,6 +492,25 @@ static unsigned count_boxes(const struct box *b)
     return n;
 }
 
+/* 按盒子类型计数（v0.12.21）。只读遍历，不改任何状态。
+ * 用来把「CSS 没给出 display:flex」与「flex 建出来了但 layout_flex 算错」分开——
+ * 这两种情况串口表现都是"版面堆叠"，只看 boxes= 总数分不出来。 */
+static unsigned count_boxes_type(const struct box *b, unsigned type)
+{
+    unsigned n = 0;
+
+    while (b != NULL) {
+        if ((unsigned)b->type == type) {
+            n++;
+        }
+        if (b->children != NULL) {
+            n += count_boxes_type(b->children, type);
+        }
+        b = b->next;
+    }
+    return n;
+}
+
 /* ===================================================================== 主流程 */
 
 static const char *DEFAULT_URL = "https://www.bing.com/";
@@ -949,7 +968,15 @@ static int vimtu_main(int argc, char **argv, char **envp)
                 /* html_get_box_tree() 会把 content 硬转成 html_content（上游里没有类型检查），
                  * 所以非 HTML 内容（图片/纯文本）必须先挡住，否则就是野指针遍历。 */
                 if (content_get_type(h) == CONTENT_HTML) {
-                    vimtu_log("[BROWSER] render boxes=%u\n", count_boxes(html_get_box_tree(h)));
+                    /* ★ v0.12.21：同时报 flex 盒子数。上游 box_map 已把 display:flex 映射成
+                     *   BOX_FLEX 且 layout_flex 已链接（objdump 实证），所以「flex=0」只可能是
+                     *   作者 CSS 没在运行期给出 display:flex（CSS 层问题）；「flex>0 但版面仍堆叠」
+                     *   才是 layout_flex 自身的算法问题。这条打点是两者的分界。 */
+                    const struct box *bt = html_get_box_tree(h);
+                    vimtu_log("[BROWSER] render boxes=%u flex=%u inline_flex=%u\n",
+                              count_boxes(bt),
+                              count_boxes_type(bt, BOX_FLEX),
+                              count_boxes_type(bt, BOX_INLINE_FLEX));
                 } else {
                     vimtu_log("[BROWSER] render boxes=0 type=%d\n", (int)content_get_type(h));
                 }

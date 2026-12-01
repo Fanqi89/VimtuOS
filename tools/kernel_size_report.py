@@ -28,7 +28,7 @@
               -> 未来搬 Ring 3 的目标
   * 驱动：ata64/ahci64/nvme64/usb64/xhci64/ehci64/hda64/e1000_64/virtio_gpu64
               -> 未来"模块化 / 用户态驱动"的目标
-  * 核心：mem64/task64/proc64/vfs64/fs64/fd64/elf64/syscall64
+  * 核心：mem64/task64/proc64/mt64/futex64/vfs64/fs64/fd64/elf64/syscall64
               -> 应保留
   * 其它：剩下的全部（内嵌资源、桌面外壳应用、启动/平台层…），并按字节数逐个列出
 
@@ -62,7 +62,7 @@ GUI_OBJS = {"gui64", "panels64", "startmenu64", "locklogin64",
             "explorer64", "theme64", "gfx64", "img64"}
 DRIVER_OBJS = {"ata64", "ahci64", "nvme64", "usb64", "xhci64", "ehci64", "hda64",
                "e1000_64", "virtio_gpu64"}
-CORE_OBJS = {"mem64", "task64", "proc64", "vfs64", "fs64", "fd64", "elf64", "syscall64"}
+CORE_OBJS = {"mem64", "task64", "proc64", "mt64", "futex64", "vfs64", "fs64", "fd64", "elf64", "syscall64"}
 # 其余"桌面外壳应用"（也属于"将来可搬"的候选，但不在任务书点名的 GUI 八个里）
 SHELL_APPS = {"icons64", "desktopops64", "calc64", "mines64", "terminal64",
               "settings64", "taskmgr64", "userdb64", "locklogin64", "session64",

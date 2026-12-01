@@ -149,4 +149,48 @@ long __v64_syscall(long nr, long a1, long a2, long a3, long a4, long a5);
  * 用户程序**不要**拿它算地址（代码是链接期定死的绝对地址），只用来打印/自检。 */
 #define V64_CODE_VA64 0x0000000100000000ul
 
+/* ---------------- ★ 多线程号段（clone 56 / futex 202 / tid 186·218 / group 231）----------------
+ * 为什么在这里再包一层（实现在 user/mt/mt_sys.c，只有 user/mt/ 的 ring3 程序编进去）：
+ *   这几条号全在 **Linux 号段**，参数顺序也是 Linux x86_64 的顺序，直接写 __v64_syscall 不会错；
+ *   但 clone 有 5 个参数（flags/stack/ptid/tls/ctid）—— 调用点一散就一定会有人把顺序写反。
+ *   统一包成 vimtu_ 前缀（不与 libc/glibc 的 clone/futex/gettid 撞名）。
+ * 返回值口径（与内核一致）：负数 = errno（-EAGAIN = -11、-ETIMEDOUT = -110）。
+ *   clone：父线程得到子 tid（>0）；子线程从 stack 参数处开始跑（内核把它的 rsp 换过去）。
+ *   futex：FUTEX_WAIT 返回 0 = 被唤醒 / -EAGAIN = *uaddr 已经不是 val / -ETIMEDOUT = 超时；
+ *          FUTEX_WAKE 返回**实际唤醒数**（>= 0）。 */
+#define V64_LX_GETPID       39
+#define V64_LX_CLONE        56
+#define V64_LX_EXIT         60   /* ★ 只退**当前线程**（不退全组；全组用下面的 231） */
+#define V64_LX_GETTID      186
+#define V64_LX_FUTEX       202
+#define V64_LX_SET_TID     218   /* set_tid_address(int* tidptr) -> 当前 tid */
+#define V64_LX_EXIT_GROUP  231
+
+/* clone 的 flags（= kernel/proc64.h 的 CLONE64_*，Linux x86_64 口径） */
+#define V64_CLONE_VM               0x00000100ul
+#define V64_CLONE_FS               0x00000200ul
+#define V64_CLONE_FILES            0x00000400ul
+#define V64_CLONE_SIGHAND          0x00000800ul
+#define V64_CLONE_THREAD           0x00010000ul
+#define V64_CLONE_SYSVSEM          0x00040000ul
+#define V64_CLONE_SETTLS           0x00080000ul
+#define V64_CLONE_PARENT_SETTID    0x00100000ul
+#define V64_CLONE_CHILD_CLEARTID   0x00200000ul
+#define V64_CLONE_CHILD_SETTID     0x01000000ul
+/* 典型线程创建（glibc 那一套的子集）：共享地址空间/文件/信号处理，私有栈与 TLS；
+ * ptid 与 ctid **给同一个地址** —— 活着时那一格 = 子 tid，线程退出时内核把它清零并 FUTEX_WAKE。 */
+#define V64_CLONE_THREAD_FLAGS  (V64_CLONE_VM | V64_CLONE_FS | V64_CLONE_FILES | \
+                                 V64_CLONE_SIGHAND | V64_CLONE_THREAD | V64_CLONE_SYSVSEM | \
+                                 V64_CLONE_SETTLS | V64_CLONE_PARENT_SETTID | \
+                                 V64_CLONE_CHILD_CLEARTID)
+
+#define V64_FUTEX_WAIT      0
+#define V64_FUTEX_WAKE      1
+
+long vimtu_clone(unsigned long flags, void* stack, int* ptid, void* tls, int* ctid);
+long vimtu_futex(int* uaddr, int op, int val, const void* timeout);
+int  vimtu_gettid(void);
+int  vimtu_set_tid_address(int* tidptr);
+void vimtu_exit_group(int code);
+
 #endif /* VIMTU64_VIMTU64_H */

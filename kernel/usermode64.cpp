@@ -128,9 +128,12 @@ static uint32_t g_user64_in_ring3_mask64[U64_MASK_WORDS64];
 static inline uint32_t* u64_mask_word64(int slot) { return &g_user64_in_ring3_mask64[(uint32_t)slot / 32u]; }
 static inline uint32_t  u64_mask_bit64 (int slot) { return 1u << ((uint32_t)slot % 32u); }
 
-// 进 ring3 用的用户帧（静态：task_switch_iret64 只读它，且进入时 IF=0、立刻被 iretq 消费，
-// 所以多任务共用一块也安全 —— 见下面 user64_enter64 的 cli 说明）。
-static pt_regs64 g_user64_frame64;
+// 进 ring3 用的用户帧**必须放在调用它的那个任务的内核栈上**（v0.12.21 修）：
+//   旧实现是一块静态全局 g_user64_frame64，注释称「iretq 立刻消费所以多任务共用安全」——
+//   不成立：从复制完到 user64_enter64 里的 cli 之间还有 NXE 开关、内核栈设置和一串
+//   串口打印，PIT 抢占能让另一个任务把同一块覆盖掉，结果本任务弹回**别人**的
+//   rip/rsp（两个线程同时第一次进 ring3 时必现）。现在三个入口各自用栈上的
+//   pt_regs64，iretq 消费的是自己那份，天然隔离。
 
 extern "C" uint64_t user64_enter64(uint64_t next_frame);   // 不返回：exit 后从 call 之后继续
 extern "C" void     user64_resume_tramp64();               // 由被改写的 syscall 帧 iretq 落到这里
@@ -811,7 +814,8 @@ static int u64_run_blob_ex64(const void* blob, uint32_t size, const char* name, 
     dbg64_nl();
     dbg64_line_end64();
 
-    u64_build_user_frame64(&g_user64_frame64, USER64_CODE_VA64, user_rsp);
+    pt_regs64 lf;                                          // ★ v0.12.21：帧放本任务内核栈（不再共用全局）
+    u64_build_user_frame64(&lf, USER64_CODE_VA64, user_rsp);
     dbg64_line_begin64();
     dbg64_str("[USER64] enter ring3 entry=");
     dbg64_hex64(USER64_CODE_VA64);
@@ -827,7 +831,7 @@ static int u64_run_blob_ex64(const void* blob, uint32_t size, const char* name, 
     //   返回值 = 用户 exit 的退出码（汇编蹦床把 code 放在 rax 里返回）——不读全局量，
     //   因为 sti 之后本任务可能被抢占、另一个进程的 exit 会覆盖全局量。
     u64_fpu_enable64();                     // ★ A3：ring3 的 SSE（musl 的静态库要用；只开一次）
-    const uint64_t u64_rc = user64_enter64((uint64_t)(uintptr_t)&g_user64_frame64);
+    const uint64_t u64_rc = user64_enter64((uint64_t)(uintptr_t)&lf);
     (void)u64_rc;
     u64_in_ring3_set64(0);
 
@@ -938,7 +942,8 @@ int user64_enter_at64(uint64_t entry, uint64_t user_rsp, const char* name) {
     u64_enable_nxe64();
     u64_set_kernel_stack64();
 
-    u64_build_user_frame64(&g_user64_frame64, entry, user_rsp);
+    pt_regs64 lf;                                          // ★ v0.12.21：帧放本任务内核栈（不再共用全局）
+    u64_build_user_frame64(&lf, entry, user_rsp);
     dbg64_line_begin64();
     dbg64_str("[USER64] enter ring3 entry=");
     dbg64_hex64(entry);
@@ -954,7 +959,7 @@ int user64_enter_at64(uint64_t entry, uint64_t user_rsp, const char* name) {
     u64_in_ring3_set64(1);
     u64_fpu_enable64();                     // ★ A3：ring3 的 SSE（musl 的静态库要用；只开一次）
     // ★ 进入 ring3；exit（int 0x80 或 syscall 指令）后由内核蹦床回到下面这行之后。
-    const uint64_t rc = user64_enter64((uint64_t)(uintptr_t)&g_user64_frame64);
+    const uint64_t rc = user64_enter64((uint64_t)(uintptr_t)&lf);
     u64_in_ring3_set64(0);
 
     const uint32_t code = (uint32_t)(rc & 0xFF);
@@ -1003,20 +1008,23 @@ int user64_enter_frame64(const pt_regs64* frame, const char* name) {
         return -1;
     }
 
-    // 帧原样拷进静态缓冲：iretq 立刻消费它（IF=0 且不返回），多任务共用也安全。
-    g_user64_frame64 = *frame;
-    g_user64_frame64.gs = SEL64_UDATA; g_user64_frame64.fs = SEL64_UDATA;
-    g_user64_frame64.es = SEL64_UDATA; g_user64_frame64.ds = SEL64_UDATA;  // 占位：出口跳过
-    if ((g_user64_frame64.rflags & 0x202ULL) != 0x202ULL) g_user64_frame64.rflags = 0x202;
+    // 帧拷进**本任务内核栈**上的局部变量（v0.12.21 修）：
+    //   旧实现拷进静态全局，注释称「iretq 立刻消费所以共用安全」——错的：复制完到 cli 之间
+    //   还有 NXE/内核栈/一串串口打印，PIT 抢占能让另一个任务把同一块覆盖掉，
+    //   于是本任务弹回**别人**的 rip/rsp（多线程下必现）。
+    pt_regs64 lf = *frame;
+    lf.gs = SEL64_UDATA; lf.fs = SEL64_UDATA;
+    lf.es = SEL64_UDATA; lf.ds = SEL64_UDATA;  // 占位：出口跳过
+    if ((lf.rflags & 0x202ULL) != 0x202ULL) lf.rflags = 0x202;
 
     u64_enable_nxe64();
     u64_set_kernel_stack64();
 
     dbg64_line_begin64();
     dbg64_str("[USER64] enter ring3 entry=");
-    dbg64_hex64(g_user64_frame64.rip);
+    dbg64_hex64(lf.rip);
     dbg64_str(" rsp=");
-    dbg64_hex64(g_user64_frame64.rsp);
+    dbg64_hex64(lf.rsp);
     dbg64_str(" name=");
     dbg64_str(name ? name : "?");
     dbg64_str(" frame=1");
@@ -1027,7 +1035,7 @@ int user64_enter_frame64(const pt_regs64* frame, const char* name) {
     u64_ctx_bind64();
     u64_in_ring3_set64(1);
     u64_fpu_enable64();                     // ★ A3：ring3 的 SSE（musl 的静态库要用；只开一次）
-    const uint64_t rc = user64_enter64((uint64_t)(uintptr_t)&g_user64_frame64);
+    const uint64_t rc = user64_enter64((uint64_t)(uintptr_t)&lf);
     u64_in_ring3_set64(0);
 
     dbg64_line_begin64();

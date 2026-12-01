@@ -69,7 +69,7 @@
 #include "sig64.h"      // ★ A4-5：每进程信号状态（Sig64State64）内嵌在 Proc64 里
 
 // ==================== 规模与状态 ====================
-static const int PROC64_MAX          = 128;   // 进程槽（必须 == TASK64_MAX：1 进程 1 任务；v0.12.x 从 16 扩到 128）
+static const int PROC64_MAX          = 128;   // 进程槽（必须 == TASK64_MAX：任务数量上限由两侧共用 —— 线程也占任务槽；v0.12.x 从 16 扩到 128）
 static const int PROC64_NAME_MAX     = 16;
 static const int PROC64_PATH_MAX     = 32;
 static const int PROC64_CHILDREN_MAX = 8;     // 每个进程最多同时记 8 个子（够演示/够验收）
@@ -130,6 +130,22 @@ void proc64_destroy64(int pid);
 // ==================== 查询 ====================
 int   proc64_current_pid64();                     // 当前进程 pid；-1 = 不在进程上下文
 int   proc64_find64(int pid);                     // 1 = 存在，0 = 不存在
+// ==================== ★ 本批：任务/进程解耦后新增的公开入口 ====================
+// 为什么要这几个（都是"跨编译单元必须看到的东西"，缺一个就是静默失效 —— 见 task64.h 的教训）：
+//   * proc64_current64()：返回**当前进程的不透明句柄**（Proc64 的定义仍只在 proc64.cpp 里）。
+//     mt64.cpp 需要它来判"有没有进程上下文"、以及把"同 proc 的全部任务"交给 task64 去杀。
+//     ★ 必须是 C++ 链接名（本文件里其它 proc64_* 都是 C++ 名字）：调用方（mt64.cpp）包含本头文件，
+//       两边声明一致 -> 名字自然一致；**不要**在这里加 extern "C"（那会与定义处不一致）。
+//   * proc64_current_cr364()：当前进程的页表根。线程建任务时两个线程的 mm_cr3 必须完全相同，
+//     而且必须来自**进程**（不是 KPTI 的用户表），所以只能由本文件给出真值。
+//   * proc64_current_asid64()：futex 的地址空间标识（= pid；0 = 没有进程上下文）。
+//   * proc64_thread_exit64(rc, death_sig)：**退出统一门控**（线程退 / 进程收尾的分岔点）。
+//     语义见 proc64.cpp 的实现注释：others>0 只死这条任务，否则做完整进程回收。
+struct Proc64;                                    // 不透明：布局只有 proc64.cpp 认识
+Proc64*  proc64_current64();
+uint64_t proc64_current_cr364();
+int      proc64_current_asid64();
+void     proc64_thread_exit64(uint32_t rc, uint32_t death_sig);
 // cwd：写进 out（NUL 结尾）并返回 1；没有进程上下文返回 0（调用方按 "/" 处理）。
 // ---- ★ A4-2a：每进程工作目录（chdir(80) / getcwd(79)）+ 子进程 fd 表（内核给外部程序传 fd 用）----
 int   proc64_cwd64(char* out, uint32_t cap);

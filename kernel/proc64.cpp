@@ -229,6 +229,27 @@ static Proc64* p64_current64() {
     return q;
 }
 
+// ==================== ★ 本批：任务/进程解耦的公开入口 ====================
+// 链接名提示：与 proc64.h 的声明**逐字一致**（C++ 名字，不是 extern "C"）——
+//   mt64.cpp 包含同一个头文件，所以两边的名字一定对得上；写错一处就是"静默失效"（调用点是
+//   弱引用/或者干脆链接期才炸），这是本项目 task_slot_current64 踩过的坑。
+Proc64* proc64_current64() { return p64_current64(); }
+
+// 当前进程的页表根（0 = 没有进程上下文）。
+// ★ 为什么不能直接用 proc64_user_cr364()：那个返回的是 KPTI 的**用户表**（PML4[511]=0），
+//   只在 ring3 那一刻装进 CR3；线程的 TCB 要填的是**内核表**（p->cr3），两个线程必须完全一样，
+//   否则 task64_load_cr364 的"值相同就跳过"缓存每次都要重载（还会把内核换页写错）。
+uint64_t proc64_current_cr364() {
+    Proc64* p = p64_current64();
+    return p ? p->cr3 : 0;
+}
+
+// futex 的 asid = pid（pid 单调分配、不复用，够唯一）。0 = 没有进程上下文。
+int proc64_current_asid64() {
+    Proc64* p = p64_current64();
+    return p ? (int)p->pid : 0;
+}
+
 // fd64 的弱引用目标（fd64.cpp 在安装介质内核里也要编，所以那边是 weak 声明 + 判空）
 extern "C" FdTable64* proc64_fdtab_of_current64() {
     Proc64* p = p64_current64();
@@ -1168,8 +1189,20 @@ int proc64_set_cred64(uint32_t uid, uint32_t gid, uint32_t euid, uint32_t egid) 
 void proc64_destroy64(int pid) {
     Proc64* p = p64_find64(pid);
     if (!p) return;
-    if (p->state != PROC64_EXITED) {                    // 还活着：先把它的任务打死（不该发生）
-        if (p->task_id) task_kill64(p->task_id);
+    if (p->state != PROC64_EXITED) {                    // 还活着：先把它的任务全部打死（不该发生）
+        // ★ 本批：线程解耦后一个进程可能有多条任务（兄弟线程）。只杀 p->task_id 会留下孤立的
+        //   兄弟线程 —— 它们继续在**即将被释放的地址空间**上跑（立刻 #PF），而且释放完 Proc64
+        //   结构后它们 TCB 里的 proc 指针还指着这块已被复用的内存。所以按 proc 指针杀**全部**。
+        const int killed = task64_kill_proc64(p, 0);
+        if (killed > 0) {
+            dbg64_line_begin64();
+            dbg64_str("[PROC64] destroy pid=");
+            dbg64_dec((uint64_t)p->pid);
+            dbg64_str(" killed=");
+            dbg64_dec((uint64_t)killed);
+            dbg64_str(" (all threads)\n");
+            dbg64_line_end64();
+        }
     }
     if (p64_cr3_is64(p)) proc64_switch_to_kernel64();   // ★ 只在"正在用它的地址空间"时才切走
     if (p->fdtab) {                                     // ★ 批次 D：关掉这张表里的所有 fd（引用 -1）
@@ -1294,8 +1327,70 @@ extern "C" void proc64_task_entry64(void* arg) {
     dbg64_nl();
     dbg64_line_end64();
     const uint64_t rc = user64_enter_frame64((const pt_regs64*)(uintptr_t)p->frame, p->name);
-    p64_exit64(p, (uint32_t)(rc & 0xFFULL), p->death_sig);   // ★ A4-5：被信号打死时把死因带进退出记录
+    // ★ 本批：**统一退出门控**（原来是无条件 p64_exit64）。
+    //   为什么必须门控：线程解耦后"这条任务退出了"不等于"进程退出了"。组长（主任务）先退出、
+    //   兄弟线程还在跑的时候如果就 p64_exit64，会把它们正在用的地址空间/fd 表全拆掉
+    //   （症状：兄弟线程下一次访存就 #PF，或者 close 掉它正持有的 fd）。
+    //   exit_group(231) 的"先杀兄弟"也**在门控里**收口（见 proc64_thread_exit64 的 want_group_exit
+    //   分支）：组长路径与线程路径（mt64 的 tail）走的是同一个入口，所以只有一处实现。
+    proc64_thread_exit64((uint32_t)(rc & 0xFFULL), p->death_sig);   // ★ A4-5：死因带进退出记录
     task_exit64();                                      // 不返回（任务侧回收交给 task64）
+}
+
+// ==================== ★ 本批：线程/进程退出的统一门控 ====================
+// 语义（一句话）：**最后一个线程退出时**才拆进程，其它情况只死这一条任务。
+//   want_group_exit = 1（exit_group 231）-> 先按 proc 指针杀光除自己以外的全部兄弟；
+//     杀完 others 必然是 0（task64_proc_threads64 不数 DEAD），所以直接落到"完整回收"那一支。
+//   others = 同 proc 还活着的任务数 - 1。不数 DEAD 的意思是："已被杀但还没回收"的兄弟不会
+//     让门控误判成"还有人活着"（否则最后一个线程一退，进程就永远是僵尸、地址空间泄漏）。
+//   others > 0  -> 只打 [MT] thread exit，**不拆任何东西**，直接 task_exit64；
+//   others == 0 -> p64_exit64（原样：flock 释放 / fd close_all / 地址空间回收 / 僵尸记账），
+//                  然后 task_exit64。
+// 为什么 p64_exit64 之后还要 task_exit64：p64_exit64 只收**进程**侧资源（并把状态置 EXITED）；
+//   任务侧的 TCB / 内核栈 / 线程帧块由 task64 的回收路径负责（task_drain_reap）。
+// 为什么"先杀兄弟"只在这里实现一处：组长路径（proc64_task_entry64）、线程路径（mt64 的退出尾巴）、
+//   exit_group 入口（mt64_group_exit64）全都走这个函数 —— 三处各写一遍迟早漂移。
+void proc64_thread_exit64(uint32_t rc, uint32_t death_sig) {
+    Proc64* p = p64_current64();
+    if (!p) { task_exit64(); }                          // 没有进程上下文：按普通任务退出（防御）
+
+    const uint32_t tid = task_current_id_64();
+
+    if (task64_current_want_group_exit64()) {           // exit_group：先杀兄弟
+        const int killed = task64_kill_proc64(p, tid);
+        // ★ v0.12.21：**只有真杀到兄弟**才打 group exit。
+        //   旧写法无条件打，结果单线程进程（信号致死 / 普通 exit_group）也打一条
+        //   `[MT] group exit pid=N killed=0`，把 boot 期的 pid=6/13/20… 全刷进串口，
+        //   既污染判据（`[TASK64] mt64_test` 的 R17/R19 抓到 pid=6 那条）也让人误判。
+        if (killed > 0) {
+            dbg64_line_begin64();
+            dbg64_str("[MT] group exit pid=");
+            dbg64_dec((uint64_t)p->pid);
+            dbg64_str(" killed=");
+            dbg64_dec((uint64_t)killed);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+    }
+
+    int others = task64_proc_threads64(tid) - 1;
+    if (others < 0) others = 0;
+
+    if (others > 0) {                                   // 还有兄弟线程：只死这一条，什么都不拆
+        dbg64_line_begin64();
+        dbg64_str("[MT] thread exit tid=");
+        dbg64_dec((uint64_t)tid);
+        dbg64_str(" proc=");
+        dbg64_dec((uint64_t)p->pid);
+        dbg64_str(" others=");
+        dbg64_dec((uint64_t)others);
+        dbg64_nl();
+        dbg64_line_end64();
+        task_exit64();                                  // 不返回
+    }
+
+    p64_exit64(p, rc, death_sig);                       // 我是最后一个：完整进程收尾
+    task_exit64();                                      // 不返回
 }
 
 // ==================== 装载 ELF 并启动（启动期演示 / execve 都复用）====================
@@ -1991,7 +2086,9 @@ int proc64_sig_die_other64(int pid, uint32_t code, int sig) {
     dbg64_dec((uint64_t)t->task_id);
     dbg64_nl();
     dbg64_line_end64();
-    if (t->task_id) (void)task_kill64(t->task_id);
+    // ★ 本批：一个进程可能有多个线程 —— 只杀 t->task_id 会把兄弟线程留在**即将被释放的地址空间**
+    //   上继续跑（立刻 #PF），所以按 proc 指针杀全部（与 proc64_destroy64 同一条口径）。
+    (void)task64_kill_proc64(t, 0);
     p64_exit64(t, code, (uint32_t)sig);
     return 1;
 }
@@ -2005,6 +2102,10 @@ int proc64_sig_die_current64(int sig, pt_regs64* r) {
     if (!p || !r) return 0;
     if (p->state == PROC64_EXITED) return 1;
     p->death_sig = (sig > 0) ? (uint32_t)sig : 0u;
+    // ★ 本批：致命信号（默认动作 = 终止）= **整组**退出。线程解耦后如果只把当前这条任务的帧
+    //   改回内核，它会走退出门控的"others>0 只死自己"那一支 —— 于是 kill -9 一个多线程进程
+    //   只能杀掉一个线程。置 want_group_exit 让门控先杀兄弟再完整收尾。
+    task64_set_want_group_exit64(1);      // 直接调用（proc64 与 task64 一起链接，不需要判空）
     const uint32_t code = (uint32_t)(128 + p->death_sig);
     dbg64_line_begin64();
     dbg64_str("[SIG64] exit pid=");

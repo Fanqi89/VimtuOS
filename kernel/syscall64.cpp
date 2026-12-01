@@ -54,7 +54,9 @@
 //   35   nanosleep         真：走调度器睡眠（有界 60 秒上限，防挂死）。
 //   37   alarm             **只记录不投递**：记进程的 alarm 秒数，返回上一次的值（不投 SIGALRM）。
 //   39   getpid            真：**进程 pid**（批次 C 起；没有进程上下文时退回任务 id）。
-//   56   clone             **部分**：只支持 flags=0 / SIGCHLD(17) 的 fork 语义；CLONE_VM|THREAD 等 → -ENOSYS。
+//   56   clone             **部分**：clone 支持 CLONE_VM|CLONE_THREAD（**真线程**：只建任务、共享地址空间/
+//                           fd 表/信号状态，见 kernel/mt64.h）；flags=0 / SIGCHLD(17) 仍走 fork 语义；
+//                           其它组合（CLONE_VM 但没有 CLONE_THREAD 等）→ -EINVAL 并打 [MT] clone deny。
 //   57   fork              真：**整页物理复制**（不做 COW，取舍见 kernel/proc64.h 第 5 条）；
 //                           子进程从父的 syscall 下一条指令继续、rax=0；父进程 rax=子 pid。
 //   58   vfork             **等同 fork**（没有"共享地址空间直到 execve"的优化语义，如实注明）。
@@ -86,9 +88,16 @@
 //                           并记进进程（任务切换时保存/恢复）；非规范地址 -EINVAL；
 //                           GET_FS 写回用户指针；SET_GS/GET_GS 等 → -EINVAL。
 //   160  setrlimit         **-EPERM**：没有配额可改（不假装成功）。
-//   218  set_tid_address   真（最小）：返回 0（没有 clear_child_tid 唤醒路径）。
+//   186  gettid            真：**线程 id**（= 任务 id；进程级 getpid(39) 返回 pid）。之前是 -ENOSYS，
+//                           于是 glibc/musl 的 pthread_self()/TLS 初始化拿不到 tid（每线程缓存失效）。
+//   202  futex             **真实现（本批）**：FUTEX_WAIT/FUTEX_WAKE 走**内核等待队列**
+//                           （键 = (pid, uaddr)，见 kernel/futex64.h）；WAIT 返回 0/-EAGAIN/-ETIMEDOUT，
+//                           WAKE 返回**实际唤醒数**。其余 cmd（REQUEUE/PI/WAIT_BITSET…）→ -ENOSYS。
+//   218  set_tid_address   真：ctid 记进当前任务；线程退出时清零 + FUTEX_WAKE 1（pthread_join 的判据）；
+//                           返回**当前 tid**（Linux 语义）。没有调度器时退化成返回 0。
 //   228  clock_gettime     真：PIT tick 造近似值；clockid 0..3；其它 → -EINVAL。
-//   231  exit_group        真：**结束整个进程**（本内核 1 进程 1 任务，等价于 exit 的进程级语义）。
+//   231  exit_group        **真（本批的变化）**：线程/进程语义由退出门控执行 —— 先杀同 proc 的
+//                           兄弟线程，等**最后一个线程**退出时才拆地址空间（见 proc64_thread_exit64）。
 //   257  openat            open 的现代入口：dirfd 忽略（只支持 AT_FDCWD）；相对路径要求以 '/' 开头。
 //   318  getrandom         真（**非密码学安全**）：ticks + TSC + xorshift 伪随机，单次上限 256 字节。
 //   137  statfs            ★ 本批：按路径（走 fs64/vfs64 的存在性+权限判定，同刻卷统计）填 120B 的
@@ -127,8 +136,9 @@
 //     路径只有 "/name"、单文件 <= 67584B、没有权限/子目录树；写是"整文件覆盖 + 立刻落盘"。
 //     O_APPEND 真实现；pipe(22) 真实现（64B 环形缓冲，★ 本批起默认阻塞、F_SETFL O_NONBLOCK 可切）。边界详见 kernel/fd64.h 与
 //     docs/应用层与系统调用说明.md 的 fd 语义表。
-//   * glibc/发行版二进制**没有验证过**：PT_INTERP+动态链接器、完整 TLS/vDSO、真 futex、
-//     clone/线程、socket/网络 ABI、/proc 与 pty、uid/gid 权限模型大多不在这里。
+//   * glibc/发行版二进制**没有端到端验证过**：PT_INTERP+动态链接器、完整 TLS/vDSO、socket/网络 ABI、
+//     /proc 与 pty、uid/gid 权限模型大多不在这里。★ 本批起 **真 futex（等待队列）+ clone 线程**已经有了
+//     （kernel/futex64.h / kernel/mt64.h），所以 pthread 的地基在，但仍没有端到端跑过 pthread 夹具。
 //     这里验证的是"自有静态 ELF64（ld.lld -static -nostdlib）能 load → ring3 → fork/execve/wait4 → exit"。
 //     差距清单见 docs/应用层与系统调用说明.md 的"离 glibc 还差什么"。
 //   * 用户态没有 swapgs/per-CPU gs：SYSCALL 入口**不能**用 gs 取内核数据结构，所以内核栈顶
@@ -255,6 +265,20 @@ int64_t netraw64_link64()                   __attribute__((weak));
 extern "C" void     task_sleep_ms64(uint32_t ms) __attribute__((weak));
 extern "C" uint32_t task_current_id_64() __attribute__((weak));
 extern "C" void     task_yield64() __attribute__((weak));
+
+// ★ 本批：线程/futex 的任务侧原语（同样只在 task64.cpp 里；安装介质内核不链它 -> weak 为 0）。
+//   为什么逐个手写弱声明而不是 include "task64.h"：task64.h 里同一批符号是**强**声明，
+//   两处同时出现会让"安装介质内核没有它"这条约束在链接期直接炸（见本文件既有纪律）。
+//   链接名必须与 task64.h 的声明**逐字一致**（C++ 名字，非 extern "C"）—— 写错就是静默失效。
+void     task64_set_clear_child_tid64(uint64_t va) __attribute__((weak));
+uint32_t task64_current_tid64() __attribute__((weak));
+void     task64_set_want_group_exit64(uint32_t v) __attribute__((weak));
+
+// ★ 本批：两个新模块（kernel/mt64.cpp / kernel/futex64.cpp）。
+//   它们**自带**安装介质空实现（VIMTU_INSTALLER_MEDIA 分支），所以这里可以是强引用：
+//   头文件是唯一真源，链接名不可能写错（这正是上个批次静默失效的教训）。
+#include "mt64.h"        // clone(CLONE_VM|CLONE_THREAD) 线程
+#include "futex64.h"     // 真等待队列（WAIT/WAKE）
 
 static const uint64_t SYSCALL64_WRITE_MAX = 1024;    // int 0x80 write 单次上限（见文件头说明）
 static const uint64_t LX64_WRITE_MAX      = 4096;    // Linux write 单次上限
@@ -1849,12 +1873,26 @@ static int64_t lx64_getppid64() {
 // ---- 57/58/56）fork / vfork / clone ----
 // vfork 在 Linux 里是"共享地址空间直到 execve"的优化；本内核没有 COW，也没必要为演示程序
 // 保留那个语义，所以 vfork **等同 fork**（如实注释，不假装）。
-// clone：只支持 flags=0（或只带 SIGCHLD(17) 的 fork 语义），其余（CLONE_VM/CLONE_THREAD/…）-> -ENOSYS。
 static int64_t lx64_fork64(uint64_t nr, pt_regs64* r) {
     if (!lx64_have_proc64()) { syscall64_enosys_once64(nr); return -LX64_ENOSYS; }
     return proc64_fork64(r);
 }
-static int64_t lx64_clone64(uint64_t nr, pt_regs64* r, uint64_t flags) {
+// clone：**两条路**（★ 本批起的唯一变化，别把线程又塞回 fork）：
+//   * flags 里有 CLONE_THREAD（或 CLONE_VM）-> mt64_clone_thread64：**只建任务**、共享当前进程的
+//     地址空间/fd 表/信号状态（真线程，见 kernel/mt64.h）。参数顺序按 Linux x86_64：
+//     rdi=flags / rsi=stack / rdx=ptid / **r10=ctid** / **r8=tls** —— 注意 syscall64 的 a4/a5
+//     分别就是 r10/r8（见 syscall64_linux64 顶部），所以 ctid 在 a4、tls 在 a5。
+//     ★ 这两个位置写反是**致命**的：ctid 拿到 TLS 基址（一个指针）时，线程退出会往那个地址写 0，
+//       等于把用户内存写坏（第一次读到就成了"TLS 莫名其妙变 0"）。所以这里按 Linux 的真实顺序传。
+//   * flags=0 / SIGCHLD(17)（无 VM/THREAD）-> 原来的 fork 语义（整页复制）。其它组合 → -ENOSYS。
+static const uint64_t LX64_CLONE_VM64     = 0x00000100ULL;
+static const uint64_t LX64_CLONE_THREAD64 = 0x00010000ULL;
+static int64_t lx64_clone64(uint64_t nr, pt_regs64* r, uint64_t flags, uint64_t stack,
+                            uint64_t ptid, uint64_t ctid, uint64_t tls) {
+    if (flags & (LX64_CLONE_THREAD64 | LX64_CLONE_VM64)) {
+        if (!lx64_have_proc64()) { syscall64_enosys_once64(nr); return -LX64_ENOSYS; }
+        return mt64_clone_thread64(r, flags, stack, ptid, tls, ctid);
+    }
     if (flags != 0 && flags != 17u) return -LX64_ENOSYS;
     return lx64_fork64(nr, r);
 }
@@ -2798,48 +2836,29 @@ static int64_t lx64_epoll_wait_64(uint64_t nr, uint64_t ep, uint64_t ev_va, uint
 }
 
 // ---- 202）futex(uaddr, op, val, timeout, uaddr2, val3) ----
+// ★ 本批：**整段重写**（原来 1ms 轮询 + WAKE 什么都不做，只 `return val` 假装成功）。
+//   现在：内核等待队列（kernel/futex64.h）。这一层只做三件事 ——
+//     1) 参数/指针校验（用户指针、cmd 白名单），失败按既有口径打 [SYSCALL] deny + 具体 -errno；
+//     2) cmd & 0x7F 分派：0 = WAIT、1 = WAKE，其余如实 -ENOSYS（不假装支持 REQUEUE/PI）；
+//     3) 把结果原样返回（WAKE 的返回值 = **实际唤醒数**，调用方据此决定要不要重试）。
+//   ★ 删掉了原来的 1ms 轮询循环：WAIT 现在真睡在队列上，被 WAKE 精确唤醒，
+//     CPU 不再为每个等待者每秒空转 1000 次。
+// 错误码口径自证：两套常量必须一致（futex 模块只认识自己的 FUTEX64_*，syscall 层用 LX64_*）。
+static_assert(LX64_ETIMEDOUT64 == (int64_t)FUTEX64_ETIMEDOUT, "futex 超时错误码必须同号");
+static_assert(LX64_EAGAIN == (int64_t)FUTEX64_EAGAIN, "futex 竞态错误码必须同号");
 static int64_t lx64_futex64(uint64_t nr, uint64_t uaddr, uint64_t op, uint64_t val,
                             uint64_t timeout_va, uint64_t uaddr2, uint64_t val3) {
     (void)uaddr2; (void)val3;
     const uint32_t cmd = (uint32_t)(op & 0x7Fu);
+    if (uaddr == 0) { syscall64_deny64(nr, uaddr); return -LX64_EINVAL; }
     if (!user64_range_ok64(uaddr, 4)) { syscall64_deny64(nr, uaddr); return -LX64_EFAULT; }
-    volatile int32_t* a = (volatile int32_t*)(uintptr_t)uaddr;
     if (cmd == 0) {                                      // FUTEX_WAIT
-        if (*a != (int32_t)val) return -LX64_EAGAIN;
-        uint64_t ms = 0xFFFFFFFFull;
-        if (timeout_va) {
-            if (!user64_range_ok64(timeout_va, 16)) { syscall64_deny64(nr, timeout_va); return -LX64_EFAULT; }
-            const uint8_t* p = (const uint8_t*)(uintptr_t)timeout_va;
-            uint64_t sec = 0, nsec = 0;
-            for (int i = 0; i < 8; i++) { sec |= (uint64_t)p[i] << (8 * i); nsec |= (uint64_t)p[8 + i] << (8 * i); }
-            ms = sec * 1000u + nsec / 1000000u;
-            if (ms > 600000u) ms = 600000u;
-        }
-        const uint64_t t0 = g_ticks64;
-        for (;;) {
-            if (*a != (int32_t)val) return 0;            // 值变了：被"唤醒"
-            if (ms != 0xFFFFFFFFull) {
-                const uint64_t el = (g_ticks64 - t0) * 1000u / PIT_HZ_64;
-                if (el >= ms) return -LX64_ETIMEDOUT64;
-            }
-            if (ms == 0) return -LX64_ETIMEDOUT64;
-            lx64_sleep_1ms64();
-        }
+        return futex64_wait64(uaddr, (int32_t)val, timeout_va);
     }
     if (cmd == 1) {                                      // FUTEX_WAKE
-        static int budget = 8;
-        if (budget > 0) {
-            budget--;
-            dbg64_line_begin64();
-            dbg64_str("[SYSCALL] futex WAKE n=");
-            dbg64_dec(val);
-            dbg64_str(" (polling waiters: 它们看到值变化后自己退出等待)");
-            dbg64_nl();
-            dbg64_line_end64();
-        }
-        return (int64_t)val;
+        return futex64_wake64(uaddr, (int32_t)val);
     }
-    return -LX64_ENOSYS;
+    return -LX64_ENOSYS;                                 // REQUEUE/PI/WAIT_BITSET…：如实不支持
 }
 
 // 安装介质内核不链 proc64.cpp（没有进程表），这里用**弱引用**：缺了就当不支持，
@@ -3840,7 +3859,7 @@ static int64_t syscall64_linux64(pt_regs64* r) {
     case 35:  return lx64_nanosleep64(nr, a1, a2);
     case 7:   return lx64_poll64(nr, a1, a2, a3);                  // ★ v0.7.1：poll(fds,nfds,ms)
     case 23:  return lx64_select64(nr, a1, a2, a3, a4, a5);        // ★ v0.7.1：select（nfds<=64）
-    case 202: return lx64_futex64(nr, a1, a2, a3, a4, a5, a6);     // ★ v0.7.1：futex（轮询式等待）
+    case 202: return lx64_futex64(nr, a1, a2, a3, a4, a5, a6);     // ★ 本批：真等待队列（WAIT/WAKE）
     case 232: return lx64_epoll_wait_64(nr, a1, a2, a3, a4);      // ★ v0.7.3：epoll_wait
     case 233: return lx64_epoll_ctl_64(nr, a1, a2, a3, a4);       // ★ v0.7.3：epoll_ctl(ADD/DEL/MOD)
     case 291: return lx64_epoll_create1_64(nr, a1);              // ★ v0.7.3：epoll_create1
@@ -3865,7 +3884,9 @@ static int64_t syscall64_linux64(pt_regs64* r) {
     case 37:  return lx64_alarm64(a1);                              // 只记录，不投递 SIGALRM
     case 38:  return lx64_setitimer64(nr, a1, a2, a3);           // ★ v0.9.39：setitimer(ITIMER_REAL) -> SIGALRM
     case 39:  return lx64_getpid64();
-    case 56:  return lx64_clone64(nr, r, a1);                        // 只支持 flags=0/SIGCHLD
+    // clone(flags, stack, ptid, ctid, tls)：a1=flags a2=stack a3=ptid a4=r10=**ctid** a5=r8=**tls**
+    //   ★ 线路由见 lx64_clone64 的注释：有 CLONE_THREAD|CLONE_VM 走**真线程**（mt64），否则 fork。
+    case 56:  return lx64_clone64(nr, r, a1, a2, a3, a4, a5);
     case 57:  return lx64_fork64(nr, r);
     case 58:  return lx64_fork64(nr, r);                             // vfork：等同 fork（如实，见函数注释）
     case 59:  return lx64_execve64(r, a1, a2, a3);
@@ -3914,7 +3935,17 @@ static int64_t syscall64_linux64(pt_regs64* r) {
         if (!user64_range_ok64(a2, a3)) { syscall64_deny64(nr, a2); return -LX64_EFAULT; }
         return lx64_getdents64((int)a1, (void*)(uintptr_t)a2, a3);
     }
-    case 218: return 0;                                             // set_tid_address（没有 clear_child_tid 唤醒）
+    // 186）gettid：**线程 id**（不是 pid）。★ 之前这个号整个缺席 -> 掉进 default 打
+    //   `[SYSCALL] enosys nr=186`，于是 glibc/musl 的 pthread_self()/TLS 初始化拿不到 tid
+    //   （每线程缓存永远指向同一个值）。没有调度器时退回 0（与 getpid 的降级口径一致）。
+    case 186: return task_current_id_64 ? (int64_t)task_current_id_64() : 0;
+    // 218）set_tid_address(ctid)：把 ctid 记进**当前任务**并返回当前 tid（Linux 语义）。
+    //   线程退出时由 mt64 清零这个地址并 FUTEX_WAKE 1 —— 这是 pthread_join 醒来的唯一机制。
+    //   没有 task64（安装介质内核）时两个 weaken 符号都是 0：只返回 0，不改任何状态（如实降级）。
+    case 218: {
+        if (task64_set_clear_child_tid64) task64_set_clear_child_tid64(a1);
+        return task64_current_tid64 ? (int64_t)task64_current_tid64() : 0;
+    }
     case 228: return lx64_clock_gettime64(nr, a1, a2);
     case 257: return lx64_open64(nr, a2, a3);                       // openat(dirfd, path, flags, mode)
     case 318: return lx64_getrandom64(nr, a1, a2, a3);               // 伪随机（非密码学安全，如实标注）
@@ -3998,6 +4029,12 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
         lx64_fs_pending_flush64();          // ★ A3 下半：补写竞态窗口里没落地的 ARCH_SET_FS
         if (nr == 60 || nr == 231) {                       // exit / exit_group
             syscall64_log_insn64(nr, a1, a2, a3, 0);
+            // ★ 本批：线程/进程的分野就记在这一位上（**不在这里拆任何东西**）。
+            //   exit(60)       -> want_group_exit = 0：只死这一条任务；
+            //   exit_group(231)-> want_group_exit = 1：trampoline 侧先杀同 proc 的兄弟线程。
+            //   真正的收尾在 proc64_thread_exit64 的那个门控里（最后一个线程才拆地址空间 / fd 表），
+            //   而 trampoline 回到哪条路径由 user64_exit_to_kernel64 的返回值决定（原语不动）。
+            if (task64_set_want_group_exit64) task64_set_want_group_exit64(nr == 231 ? 1u : 0u);
             if (user64_exit_to_kernel64(r, a1)) {
                 g_syscall64_exit_to_kernel64 = 1;          // 入口看到它就 jmp ring0 蹦床（别 sysret）
                 return;

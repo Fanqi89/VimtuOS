@@ -48,4 +48,15 @@ int     wait4(int pid, int* status, int options, void* rusage);
 void*   mmap(void* addr, size_t len, int prot, int flags, int fd, long off);
 /* ---- 终端 ioctl（Linux 号段 16）：TCGETS/TCSETS（raw 模式）、TIOCGWINSZ ---- */
 int     ioctl(int fd, unsigned long req, void* arg);
+/* ---- ★ 多线程（clone 56 / futex 202 / gettid 186 / set_tid_address 218 / exit_group 231）----
+ * 这 5 条全在 Linux 号段，统一包成 vimtu_ 前缀（不与 libc 的 clone/futex/gettid 撞名）。
+ * 实现在 user/mt/mt_sys.c（只有编 user/mt/ 的程序会带上它）；号段宏与 clone 的 flags 在
+ * <vimtu64.h> 里。返回值：负数 = errno（-EAGAIN = -11、-ETIMEDOUT = -110）。
+ * ★ 注意 exit 的口径：**exit(60) 只退当前线程**，退整组要用 exit_group(231)。 */
+long vimtu_clone(unsigned long flags, void* stack, int* ptid, void* tls, int* ctid);
+long vimtu_futex(int* uaddr, int op, int val, const void* timeout);
+int  vimtu_gettid(void);
+int  vimtu_set_tid_address(int* tidptr);
+void vimtu_exit_group(int code);
+
 #endif /* VIMTU64_UNISTD_H */
