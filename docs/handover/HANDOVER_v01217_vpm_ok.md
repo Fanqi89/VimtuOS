@@ -1,6 +1,6 @@
 # HANDOVER v01217→v0.12.18：vpm 实机验收通过（工程一完成）· 下一战：手搓应用商店 GUI
 
-> 版本：`VIMTUOS_VERSION="0.12.18"`（已发布：tag `__TAG__` / Release `__REL__`）
+> 版本：`VIMTUOS_VERSION="0.12.18"`（已发布：tag `2ba0476c` / Release `464313736`）
 > 日期：2026-12-01
 > 上游：[HANDOVER_vpm_engineering1.md](HANDOVER_vpm_engineering1.md)（工程一实现过程）、
 > [HANDOVER_v01217_browser_ok.md](HANDOVER_v01217_browser_ok.md)（上一版封存单）
@@ -17,19 +17,19 @@ Select-String build64.sh -Pattern '^VIMTUOS_VERSION'     # 0.12.18
 (Get-Item vimtu64-64.iso).Length                         # 98,260,992
 (Get-Item vimtu64-64.img).Length                         # 47,487,488
 (Get-Item build64\vpm\vpm.elf).Length                    # 148,736
-git rev-parse v0.12.18                                   # __TAG__
+git rev-parse v0.12.18                                   # 2ba0476c
 py -3 tests\vpm_host_test.py                             # 79/79 PASS（约 10 s）
 py -3 tests\vpm64_test.py                                # 14/14 PASS（约 5 min，需 QEMU）
 py -3 tools\vpm_build.py --self-test                     # 117/117
 py -3 tools\vpm_repo.py  --self-test                     # 97/97
 ```
 
-发布产物（GitHub Release `__REL__`）：
+发布产物（GitHub Release `464313736`）：
 
 | 附件 | 大小 | sha256 |
 |---|---|---|
-| `vimtu64-64.iso` | 98,260,992 B | `__ISOSHA__` |
-| `vimtu64-64.img` | 47,487,488 B | `__IMGSHA__` |
+| `vimtu64-64.iso` | 98,260,992 B | `61a7ac3bea016d842c3d9ab70c36ed60a92b1190341ea33b1bd2e9805d57e4ac` |
+| `vimtu64-64.img` | 47,487,488 B | `d126d5d03c34903ca3eaed8aa6d40b26b767bc9256639c43e75e8d427e4ba437` |
 
 （旧版 v0.12.17 的附件 id/size/digest/updated_at 与发布前快照**全等**，一字未动。）
 
