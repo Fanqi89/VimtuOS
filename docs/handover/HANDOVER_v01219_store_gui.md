@@ -23,12 +23,12 @@ py -3 tests\vpm_host_test.py                                    # 79/79 PASS（�
 py -3 tests\vpm_host_test.py 之前先跑 bash user/vpm/build_vpm.sh --host
 ```
 
-发布产物（GitHub Release，tag `v0.12.19`）：
+发布产物（GitHub Release `464497913`，tag `v0.12.19` = `130450d6` → commit `d534452d`）：
 
 | 附件 | 大小 | sha256 |
 |---|---|---|
-| `vimtu64-64.iso` | 见 Release 正文 | 见 Release 正文 |
-| `vimtu64-64.img` | 见 Release 正文 | 见 Release 正文 |
+| `vimtu64-64.iso` | 98,668,544 B | `c350e137e48b80dd132d50fa99e67479ae5fe2c3a54a286ed4b8222b17743c3e` |
+| `vimtu64-64.img` | 47,893,504 B | `646d884621a3d6ed88fdf3fefb147e9ee2bfa7ad579a51649f9c63ad328882ac` |
 
 （旧版 v0.12.18 的附件 id/size/digest/updated_at 与发布前快照**全等**，一字未动。）
 
