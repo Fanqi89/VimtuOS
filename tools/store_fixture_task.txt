@@ -1,0 +1,43 @@
+wait 1200
+
+refresh
+
+cats
+
+scroll 6
+
+clickrow 1
+
+close
+
+search greet
+
+clear
+
+install greet-app
+
+wait 6000
+
+refresh
+
+remove greet-app
+
+wait 2500
+
+remove libgreet
+
+wait 2500
+
+remove libcore
+
+wait 4000
+
+refresh
+
+open /opt/vpm/repo/greet-app_2.0.0_vimtu64.vpm
+
+open /opt/store/deb/vpkg-debdemo.deb
+
+wait 1500
+
+done

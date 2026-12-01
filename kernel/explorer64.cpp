@@ -1317,7 +1317,7 @@ static const char* exp_assoc_name(int a) {
 // 独立的图片查看器。现在判据是**扩展名优先**（不再靠内容嗅探猜），逐条对应：
 //
 //   ① .exe                                     -> /bin/peload <path>（PE 装载器）
-//   ② .deb                                     -> /bin/vpkg（★ v0.12.13：旧商店 GUI /bin/store 已下线）
+//   ② .deb                                     -> /bin/store <path>（★ v0.12.19：GUI 应用商店，进「包详情 + 确认安装」）
 //   ③ .png .jpg .jpeg .bmp                      -> /bin/viewer <path>（图片查看器）
 //   ④ .txt .md .c .cpp .py .sh .json .log       -> 只读文本预览（本系统的文本编辑器）
 //   ⑤ .o .obj .a .so .bin .elf .dll .sys .img .iso .ttf .ttc
@@ -2679,17 +2679,18 @@ static void exp_open_item(int i) {
                 exp_msg(gui64_tr("PE loader is not available", "PE 装载器不可用"));
                 return;
             case EXP_RT_DEB:
-                // ★ v0.12.13：旧应用商店（/bin/store GUI）已按用户要求删除，所以 .deb 不再
-                //   拉起那个 GUI；改为拉起**仍在的**命令行包管理器 /bin/vpkg（它不带 argv 时
-                //   打印用法，本身就是一条可诊断的失败路径，不会静默）。
-                //   提示里把真正能用的命令写清楚 —— 不假装"已经装上了"。
-                pid = exp_route_spawn64("deb", "/bin/vpkg", (const char*)0);
+                // ★ v0.12.19：双击 .deb 改为拉起**新的 GUI 应用商店** /bin/store，把被双击文件的
+                //   全路径当 argv[1] 传进去（与上面 EXP_RT_IMAGE 的 /bin/viewer 同一条用法）。
+                //   商店见到 argv[1]=文件路径就走「包详情 + 确认安装」模式（v0.12.13 下线的旧商店
+                //   由这一版的新商店取代）。命令行包管理器仍是 /bin/vpkg —— 不带 argv 时打印用法，
+                //   适合在终端里直接用（dpkg -i <路径> / vpkg install <名字>）。
+                pid = exp_route_spawn64("deb", "/bin/store", full);
                 if (pid > 0) {
-                    exp_msg(gui64_tr("Package manager opened (install a local .deb with: dpkg -i <path>)",
-                                     "已打开包管理器（本地 .deb 用 dpkg -i <路径> 安装）"));
+                    exp_msg(gui64_tr("App store opened - review the package, then install from there",
+                                     "已打开应用商店（先看包详情，确认后再安装）"));
                     return;
                 }
-                exp_msg(gui64_tr("Package manager is not available", "包管理器不可用"));
+                exp_msg(gui64_tr("App store is not available", "应用商店不可用"));
                 return;
             case EXP_RT_TEXT:
                 exp_open_preview(full, d->name);       // 文本/代码：允许用文本编辑器打开

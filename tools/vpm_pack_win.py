@@ -28,6 +28,16 @@
           --fresh-vol N --vpm ... --repo ... --system build64/system.img \\
           --http-source http://10.0.2.2:8765/native --writable-roots
 
+GUI 应用商店（/bin/store）的三参数（只加不改，与 --vpm/--task 同构；都进 files 表走逐字节回读自检）：
+    --store <elf>              装成 /bin/store（0755）
+    --store-task <file>        装成 /etc/store/task（0644；商店无参数时逐行执行）
+    --src <host:vol:mode>      一般化装文件，**可重复**（mode 为八进制串）
+       例：--src build64/wm.elf:/lib/wm.elf:0755
+           --src build/font_simhei.ttf:/Fonts-open/NotoSansSC-Regular.ttf:0644
+           --src build64/store/repo/vpkg-debdemo.deb:/opt/store/deb/vpkg-debdemo.deb:0644
+       ★ 卷内路径仍按 tcc_pack_win.alias_vol_path 落位（/lib/ -> /usr/lib/、/Fonts/ ->
+         /System/fonts/ …，与内核 vfs64 的别名表一致），打印里给的是**调用方写的路径**。
+
 退出码：0 = 成功（含回读自检）；1 = 自检失败；2 = 参数/输入问题。
 """
 import argparse
@@ -45,6 +55,8 @@ PART_MAIN_LBA = 32584
 VPM_VOL = "/bin/vpm"
 SOURCES_VOL = "/etc/vpm/sources.list"
 REPO_VOL = "/opt/vpm/repo"
+STORE_VOL = "/bin/store"
+STORE_TASK_VOL = "/etc/store/task"
 STATE_DIRS = ["/var/lib/vpm", "/var/lib/vpm/lists", "/var/lib/vpm/backup", "/var/lib/vpm/cache"]
 
 SOURCES_DEFAULT = (
@@ -154,6 +166,14 @@ def main():
     ap.add_argument("--fresh-vol", type=int, default=0, help="从零格式化 N 扇区的卷")
     ap.add_argument("--task", default=None,
                     help="夹具：把这份文件装成 /etc/vpm/task（vpm 无参数时逐行执行 = 零键盘验收）")
+    # ---- ★ GUI 应用商店 /bin/store（与 --vpm 完全同构的夹具入口）----
+    ap.add_argument("--store", default=None,
+                    help="GUI 应用商店 ELF（装成 /bin/store，0755；user/store/*.c 的产物）")
+    ap.add_argument("--store-task", default=None,
+                    help="夹具：把这份文件装成 /etc/store/task（商店无参数时逐行执行 = 零键盘验收）")
+    ap.add_argument("--src", action="append", default=[], metavar="HOST:VOL:MODE",
+                    help="夹具：额外装一个文件 hostpath:volpath:mode，可重复；"
+                         "mode 是八进制串（如 0755/0644）—— 用于 /lib/wm.elf、字库、测试用 .deb 等")
     args = ap.parse_args()
 
     files = {}
@@ -195,6 +215,53 @@ def main():
         tb = open(args.task, "rb").read()
         files["/etc/vpm/task"] = (tb, 0o644)
         print("    %-24s = %d B（夹具：无参数时逐行执行）" % ("/etc/vpm/task", len(tb)))
+
+    # ---- ★ GUI 应用商店：/bin/store /etc/store/task（与 --vpm / --task 完全同构）----
+    if args.store:
+        if not os.path.isfile(args.store):
+            sys.stderr.write("--store 文件不存在：%s\n" % args.store)
+            return 2
+        sb = open(args.store, "rb").read()
+        if sb[:4] != b"\x7fELF":
+            sys.stderr.write("--store 不是 ELF：%s\n" % args.store)
+            return 2
+        files[STORE_VOL] = (sb, 0o755)
+        print("    %-24s = %d B（GUI 应用商店，ring3 静态 ELF64 0755）" % (STORE_VOL, len(sb)))
+
+    if args.store_task:
+        if not os.path.isfile(args.store_task):
+            sys.stderr.write("--store-task 文件不存在：%s\n" % args.store_task)
+            return 2
+        stb = open(args.store_task, "rb").read()
+        files[STORE_TASK_VOL] = (stb, 0o644)
+        print("    %-24s = %d B（夹具：商店无参数时逐行执行）" % (STORE_TASK_VOL, len(stb)))
+
+    # ---- ★ --src：一般化装文件（hostpath:volpath:mode，可重复）----
+    #   mode 是八进制串；卷内路径必须以 / 开头（这里不做任何"猜"：格式不对就退出码 2）。
+    #   ★ 卷内路径仍会走 tcc_pack_win 的 alias_vol_path（/lib/ -> /usr/lib/、/Fonts/ ->
+    #     /System/fonts/、/bin/ -> /usr/bin/ ...），与内核 vfs64 的别名表逐项一致 ——
+    #     所以装 "/lib/wm.elf" 在盘上是 /usr/lib/wm.elf，而内核/用户态按 /lib/wm.elf 照样打得开。
+    #     verify_vol 用的是同一个别名规则，逐字节回读自检因此仍然对得上。
+    for spec in args.src:
+        parts = spec.rsplit(":", 2)
+        if len(parts) != 3:
+            sys.stderr.write("--src 格式应为 hostpath:volpath:mode：%s\n" % spec)
+            return 2
+        host, volpath, mode_s = parts
+        if not volpath.startswith("/"):
+            sys.stderr.write("--src 的卷内路径必须以 / 开头：%s\n" % spec)
+            return 2
+        try:
+            mode = int(mode_s, 8)
+        except ValueError:
+            sys.stderr.write("--src 的 mode 必须是八进制串（如 0755/0644）：%s\n" % spec)
+            return 2
+        if not os.path.isfile(host):
+            sys.stderr.write("--src 的宿主文件不存在：%s\n" % host)
+            return 2
+        data = open(host, "rb").read()
+        files[volpath] = (data, mode)
+        print("    %-24s = %d B（--src %s，mode %04o）" % (volpath, len(data), host, mode))
     # ---- 卷：装进已有卷（构建期）或从零格式化（夹具）----
     if args.fresh_vol > 0 and args.fixture_img:
         vol = TP.VolumeEdit(args.fresh_vol)

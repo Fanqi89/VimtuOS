@@ -9,6 +9,7 @@
 > 目的：让一个**零上下文**的会话，只读一份文件就能接着干，且不重做已完成的事、不踩已踩过的坑。
 
 ## 1. 交接单列表（最新在最上）
+- **2026-12-01 · v0.12.19 手搓统一应用商店 GUI（工程二完成）** —— [docs/handover/HANDOVER_v01219_store_gui.md](docs/handover/HANDOVER_v01219_store_gui.md)：`/bin/store` 六个手搓模块（绘制/JSON/模型/vpm runner/布局/输入 + 任务文件）落地；**实机 28/28**（一条 `run /bin/store` 驱动 /etc/store/task：update → 分类 → 点行 → 搜索 → 装 greet-app 带 2 依赖 → 逆序卸 3 包 → 打开 .vpm/.deb 进详情）+ **像素 21/21**（screendump + 宿主侧 PPM 统计）；局部重绘 blith 560/530/508/478、`partial=27 full=1`；双击 `.deb` → `/bin/store <path>`、`.exe` 仍直通 `/bin/peload`；内核补了一格 `int 0x80 write` 的 fd 语义（dup2 重定向成立）。**下一轮最高优先级：工程三 apt 底层（flock / clone+futex / dpkg 脚本 + pty）**。
 - **2026-12-01 · v0.12.18 vpm 实机验收通过（工程一完成）** —— [docs/handover/HANDOVER_v01217_vpm_ok.md](docs/handover/HANDOVER_v01217_vpm_ok.md)：原生包管理器 vpm 落地（VPM1 包格式 / dpkg 语义 vercmp + 依赖闭包 + Kahn 拓扑排序 / 严格读+原子写状态库 / journal 事务回滚+崩溃恢复 / 多源 sources.list / ring3 HTTP）；**实机 14/14**（一条 `run /bin/vpm` 驱动 /etc/vpm/task：update 双源 → 装三层依赖链 → verify 6 文件 → 反向依赖拒绝 → 逆序卸载全清），宿主侧 79/79；**下一轮最高优先级：手搓应用商店 GUI（工程二）**。
 - **2026-11-30 · v0.12.17 封存单** —— [docs/handover/HANDOVER_v01217_browser_ok.md](docs/handover/HANDOVER_v01217_browser_ok.md)：含 TCP 窗口缩放/延迟 ACK 实测、带图网页 8/8 验收证据、**下一阶段任务（原生 vpm 包管理器 + 统一应用商店，随后 clone/futex）** 与踩坑清单。
 - **2026-11-30 · v0.12.17 图片渲染全绿** —— [docs/handover/HANDOVER_v01217_web_ok.md](docs/handover/HANDOVER_v01217_web_ok.md)：图片不显示从来不是渲染链的错，是 HTML 正文被 TCP 窗口贴边卡断；窗口修好后 `[PLOT] bitmap` 0→8、三张 PNG 各 5000+ 像素命中、**首次 8/8 全绿**（零键盘）；bing 正文 200,539 B 完整收齐。

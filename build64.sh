@@ -85,7 +85,7 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 # ★ 唯一真源护栏（v0.5.8 实测踩过）：这里**只能有一个** VIMTUOS_VERSION 定义。曾经因为编辑
 #   插行把旧版本号留在下面，后定义的 0.5.6 覆盖了 0.5.8 —— 内核串、设置页"关于"、ISO 的
 #   /VERSION 全都跟着错，而且构建照样 EXIT=0。下面这条断言让"多写一行"立刻构建失败。
-VIMTUOS_VERSION="0.12.18"   # ★ v0.12.18：原生包管理器 vpm（依赖闭包+拓扑排序 / 状态库 / 事务回滚 / 多源 sources.list / HTTP 源）；实机 tests/vpm64_test.py 14/14
+VIMTUOS_VERSION="0.12.19"   # ★ v0.12.19：手搓统一应用商店 GUI（/bin/store：分类侧栏 + vpm list --json 数据 + 实时进度条 + 脏矩形局部重绘 + 双击 .deb 进包详情确认安装）；.exe 仍直通 /bin/peload 不经过商店
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，
@@ -1811,6 +1811,29 @@ if [ -f "$BUILD/vpm/vpm.elf" ] && [ -f "$BUILD/vpmrepo/Packages" ]; then
 else
     echo "WARN: 缺 build64/vpm/vpm.elf 或 build64/vpmrepo/Packages —— 本次没有 /bin/vpm" >&2
     echo "      先跑 bash user/vpm/build_vpm.sh，再 py -3 tools/vpm_build.py 造包 + vpm_repo.py 造索引" >&2
+fi
+
+# ★ v0.12.19：手搓统一应用商店 GUI（/bin/store）
+#   六个模块 = user/store/st_draw.c / st_json.c / st_model.c / st_vpm.c / st_ui.c /
+#   st_input.c / st_task.c + store_main.c（模块表见 user/store/st.h 头部）。
+#   与 /bin/vpm、/bin/vpkg 同一条纪律：**内核二进制里一个字节都不加**，只从系统卷装载。
+#   必须在构建链内重编 —— build64.sh 开头 rm -rf 过 $BUILD，上一轮的 store.elf 不在了。
+#   ★ .exe 绝不经过商店：kernel/explorer64.cpp 的 EXP_RT_PE 分支直通 /bin/peload（本版明确保留）。
+echo "==> ★ 应用商店 GUI：/bin/store（顶栏/侧栏/列表/状态栏 + 脏矩形局部重绘 + vpm runner）"
+if [ -f user/store/build_store.sh ]; then
+    bash user/store/build_store.sh || echo "WARN: 商店构建失败 —— 本次不会有 /bin/store" >&2
+fi
+if [ -f "$BUILD/store/store.elf" ] && [ -f "$BUILD/vpm/vpm.elf" ] && [ -f "$BUILD/vpmrepo/Packages" ]; then
+    # ★ 必须带 --system/--disk：卷链的"最后一个 packer 负责重拼 sysdisk.img"，
+    #   payload_embed_win.py 之后就从 sysdisk.img 里把卷抠出来写进 system.img。
+    #   漏了这两个参数 = 商店只在 storeguivol.img 里、发货盘上根本没有 /bin/store
+    #   （v0.12.19 第一跑就是这么踩到的：sysdisk 的卷扇区数还是上一版的大小）。
+    "$PY" tools/vpm_pack_win.py --vol-in "$BUILD/browservol.img" --vol-out "$BUILD/storeguivol.img" \
+          --vpm "$BUILD/vpm/vpm.elf" --repo "$BUILD/vpmrepo" --store "$BUILD/store/store.elf" \
+          --system "$BUILD/system.img" --disk "$BUILD/sysdisk.img" || exit 1
+    cp "$BUILD/storeguivol.img" "$BUILD/browservol.img"
+else
+    echo "WARN: 缺 build64/store/store.elf（或 vpm 产物）—— 本次没有 /bin/store" >&2
 fi
 
 "$PY" tools/payload_embed_win.py --disk "$BUILD/sysdisk.img" --system "$BUILD/system.img" \

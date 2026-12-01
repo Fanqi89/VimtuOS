@@ -1,0 +1,162 @@
+/* st_task.c - ★ v0.12.19：/etc/store/task —— 把验收链路**写成文件**，键盘只敲一条命令
+ *
+ * 为什么要这个东西（不是"测试专用旁路"）：
+ *   v0.12.17 的教训：1 fps 的界面下，同一条 21 字符命令实测出现过 0/21、7/21、14/21、
+ *   21/21 四种结果（QEMU sendkey 会丢键）。所以验收链路必须"能落成文件就落成文件"。
+ *   v0.12.18 的 vpm 就是这么验的（/etc/vpm/task + `run /bin/vpm` 12 个字符）。
+ *
+ * 但**它不是旁路**：下面每一行最终都调 st_input.c 里同一个函数
+ * （st_click / st_scroll / st_action_*），鼠标真点下去走的是同一段代码 ——
+ * 所以 [STORE] click / scroll / install 打点在两条路上逐字相同。
+ *
+ * 文件格式（一行一条，# 开头是注释，空行跳过）：
+ *   wait <ms>        等一会儿
+ *   refresh          跑 vpm list --json（= 点"刷新索引"）
+ *   cats             打印分类计数
+ *   scroll <n>       滚 n 行（= 滚轮）
+ *   clickrow <idx>   点第 idx 行的正文区（= 左键点行）
+ *   search <kw>      搜索（= 搜索框输入）
+ *   clear            清空搜索
+ *   install <name>   vpm install（= 点行内"安装"按钮）
+ *   remove <name>    vpm remove
+ *   open <path>      打开一个包文件（= 双击 .deb）
+ *   log              切换日志面板
+ *   done             结束任务（打收尾行并退出）
+ */
+#include "st.h"
+#include <unistd.h>
+
+#define ST_TASK_PATH "/etc/store/task"
+#define ST_TASK_MAX  3072
+
+static char g_task[ST_TASK_MAX];
+static int g_task_len;
+static int g_cur;
+
+static int starts_with(const char* s, const char* p) {
+    while (*p) { if (*s != *p) return 0; s++; p++; }
+    return 1;
+}
+
+static int atoi_simple(const char* s) {
+    int v = 0, neg = 0;
+    if (!s) return 0;
+    while (*s == ' ') s++;
+    if (*s == '-') { neg = 1; s++; }
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    return neg ? -v : v;
+}
+
+/* 取下一条非空非注释行，并把行首空白吃掉 */
+static int task_next_line(char* out, int cap) {
+    while (g_cur < g_task_len) {
+        int o = 0;
+        while (g_cur < g_task_len && g_task[g_cur] != '\n') {
+            if (o < cap - 1) out[o++] = g_task[g_cur];
+            g_cur++;
+        }
+        if (g_cur < g_task_len) g_cur++;
+        while (o > 0 && (out[o - 1] == '\r' || out[o - 1] == ' ' || out[o - 1] == '\t')) o--;
+        out[o] = 0;
+        int s = 0;
+        while (out[s] == ' ' || out[s] == '\t') s++;
+        if (!out[s] || out[s] == '#') continue;
+        if (s) {
+            int i = 0;
+            while (out[s + i]) { out[i] = out[s + i]; i++; }
+            out[i] = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void st_task_load(struct StApp* a) {
+    a->task_on = 0;
+    a->task_line = 0;
+    a->task_wait_ms = 0;
+    a->task_done = 0;
+    g_task_len = 0;
+    g_cur = 0;
+
+    const int fd = open(ST_TASK_PATH, O_RDONLY);
+    if (fd < 0) return;
+    const ssize_t n = read(fd, g_task, ST_TASK_MAX - 1);
+    (void)close(fd);
+    if (n <= 0) return;
+    g_task[n] = 0;
+    g_task_len = (int)n;
+    a->task_on = 1;
+    printf("[STORE] task start path=%s bytes=%d\n", ST_TASK_PATH, (int)n);
+    (void)fflush(0);
+}
+
+/* 每帧调一次（dt_ms = 这一帧过去了多少毫秒） */
+void st_task_tick(struct StApp* a, int dt_ms) {
+    if (!a->task_on || a->task_done) return;
+    if (a->task_wait_ms > 0) {
+        a->task_wait_ms -= dt_ms;
+        if (a->task_wait_ms > 0) return;
+        a->task_wait_ms = 0;
+    }
+    if (a->vcmd != ST_CMD_NONE) return;      /* 有 vpm 命令在跑就等它（任务是有序的） */
+
+    char line[128];
+    if (!task_next_line(line, (int)sizeof(line))) {
+        printf("[STORE] task end lines=%d\n", a->task_line);
+        a->task_done = 1;
+        return;
+    }
+    a->task_line++;
+
+    int i = 0;
+    while (line[i] && line[i] != ' ') i++;
+    char* arg = (line[i] == ' ') ? (line + i + 1) : (char*)"";
+    if (line[i] == ' ') line[i] = 0;
+    while (*arg == ' ') arg++;
+
+    printf("[STORE] task line=%d cmd=%s arg=%s\n", a->task_line, line, arg[0] ? arg : "-");
+
+    if (starts_with(line, "wait")) {
+        const int ms = atoi_simple(arg);
+        a->task_wait_ms = (ms > 0) ? ms : 0;
+    } else if (starts_with(line, "refresh")) {
+        (void)st_action_refresh(a);
+    } else if (starts_with(line, "cats")) {
+        printf("[STORE] cats all=%d installed=%d upgradable=%d native=%d linux=%d windows=%d\n",
+               a->m.cnt[ST_CAT_ALL], a->m.cnt[ST_CAT_INST], a->m.cnt[ST_CAT_UPG],
+               a->m.cnt[ST_CAT_NATIVE], a->m.cnt[ST_CAT_LINUX], a->m.cnt[ST_CAT_WINDOWS]);
+    } else if (starts_with(line, "scroll")) {
+        (void)st_scroll(a, atoi_simple(arg));
+    } else if (starts_with(line, "search")) {
+        (void)st_action_search(a, arg);
+    } else if (starts_with(line, "clear")) {
+        (void)st_action_search(a, "");
+    } else if (starts_with(line, "clickrow")) {
+        const int idx = atoi_simple(arg);
+        int x, y, w, h;
+        st_row_rect(a, idx, &x, &y, &w, &h);
+        (void)st_click(a, x + 30, y + h / 2);      /* 点在正文区（避开右侧按钮） */
+    } else if (starts_with(line, "install")) {
+        if (arg[0]) (void)st_action_install(a, arg);
+        else printf("[STORE] task FAILED cmd=install reason=no-arg\n");
+    } else if (starts_with(line, "remove")) {
+        if (arg[0]) (void)st_action_remove(a, arg);
+        else printf("[STORE] task FAILED cmd=remove reason=no-arg\n");
+    } else if (starts_with(line, "open")) {
+        (void)st_action_open(a, arg);
+    } else if (starts_with(line, "close")) {
+        if (a->detail) { a->detail = 0; st_dirty_add(&a->dirty, ST_LIST_X, ST_LIST_Y, ST_LIST_W, ST_LIST_H); }
+        printf("[STORE] task close detail=0\n");
+    } else if (starts_with(line, "log")) {
+        st_ui_layout_log(a);
+    } else if (starts_with(line, "done")) {
+        a->task_done = 1;
+        printf("[STORE] task done lines=%d top=%d sel=%d detail=%d\n",
+               a->task_line, a->m.top, a->m.sel, a->detail);
+        (void)fflush(0);
+        a->quit = 1;
+    } else {
+        printf("[STORE] task line=%d cmd=%s unknown\n", a->task_line, line);
+    }
+}

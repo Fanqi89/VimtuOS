@@ -80,12 +80,32 @@ $CC $CFLAGS_COMMON $CFLAGS_NOSSE -Os -c user/store/vpkg.c -o "$OBJ/vpkg.o"
 $LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/store/vpkg64.ld \
     -o "$BUILD/vpkg.elf" $OBJ/vpkg.o $VS_OBJS $LIB_OBJS
 
-# ---- ② /bin/store（GUI 商店）—— ★ v0.12.13：**已下线，不再编译**（用户要求删除旧应用商店）。
-#   历史：这里编 store.c（走 /bin/wm 合成器 + font64）并装到 /bin/store。用户明确要求
-#   "删除旧的应用商店，不需要再做一个"，所以整条产出线摘除；包管理能力保留在 /bin/vpkg
-#   （以及由它派生的 /usr/bin/dpkg、/usr/bin/apt），GUI 商店不再存在。
-#   仍然编译 wl.o：下一段的 demo_gui.elf 要用它。
+# ---- ② /bin/store（GUI 应用商店）—— ★ v0.12.19：**重新上线，手搓重写版**
+#   历史：v0.12.13 按用户要求把旧 store.c（551 行）整条摘除；v0.12.19 用户重新要求
+#   "手搓一个现代化的统一应用商店 GUI"，于是这一批是**新写的六个模块**
+#   （user/store/st_*.c + store_main.c，见 st.h 头部的模块表），不是老代码回魂：
+#     * UI 不 link vpm 引擎：只 fork/exec /bin/vpm + 读它写的进度文件（st_vpm.c）；
+#     * 纯 CPU 渲染 + 脏矩形局部重绘（st_draw.c / st_ui.c 的 st_flush）；
+#     * 链接脚本换 user/store/store_gui64.ld（大映像基址；64 KiB 窗口放不下 stb_truetype）。
+#   ★ font64.c **必须开 SSE**（stb_truetype 是浮点代码，其余文件一律 -mno-sse*）。
+$CC $CFLAGS_COMMON -msse -msse2 -Os -c user/lib/font64.c -o "$OBJ/font64.c.o"
 $CC $CFLAGS_COMMON $CFLAGS_NOSSE -Os -c user/lib/wl.c -o "$OBJ/wl.o"
+STORE_SRC="user/store/st_draw.c user/store/st_json.c user/store/st_model.c \
+ user/store/st_vpm.c user/store/st_ui.c user/store/st_input.c user/store/st_task.c \
+ user/store/store_main.c"
+STORE_OBJS=""
+for f in $STORE_SRC; do
+    o="$OBJ/st-$(basename "$f").o"
+    $CC $CFLAGS_COMMON $CFLAGS_NOSSE -Os -c "$f" -o "$o"
+    STORE_OBJS="$STORE_OBJS $o"
+done
+$LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/store/store_gui64.ld \
+    -o "$BUILD/store.elf" $STORE_OBJS $OBJ/wl.o $OBJ/font64.c.o $LIB_OBJS
+# 构建期硬断言：大映像窗口 / 静态 ET_EXEC / 无 PT_DYNAMIC / 没有任何一页同时 W 与 X / 文件上限 8 MiB
+#   （判据真源 = tools/vpm_check_elf.py；build_store.sh:144 那条"96 KiB"是旧装载器时代的过期断言，
+#    只对 64 KiB 装载区的小程序成立，这里不套用到 store.elf 上）
+PYBIN="${PY:-py -3}"      # 与末尾自检同一口径（下面是它第一次被用到）
+$PYBIN tools/vpm_check_elf.py "$BUILD/store.elf"
 
 # ---- ③④ 示例包载荷（.vap64 的 payload；ELF 且 <= 32768 B）----
 $CC $CFLAGS_COMMON $CFLAGS_NOSSE -c user/store/demo_cli.c -o "$OBJ/demo_cli.o"

@@ -455,13 +455,32 @@ static void syscall64_screen_puts64(const char* s, uint64_t n) {
 
 // ==================== 入口 1）int 0x80：write(fd, buf, len) ====================
 static int64_t syscall64_write64(uint64_t nr, uint64_t fd, uint64_t buf, uint64_t len) {
-    if (fd != 1) { syscall64_deny64(nr, fd); return -1; }            // 只支持 stdout
+    // ★ v0.12.19：**fd 目标不再硬编成 stdout**。
+    //   旧行为只有 `if (fd != 1) deny` —— 于是 ring3 往管道/文件写一定失败，
+    //   "dup2 把 stdout 接到管道再读它" 这种最普通的做法在这台 OS 上根本不成立。
+    //   实测（v0.12.19 商店第一跑）：runner 提交命令 100% 失败，日志是
+    //     [STORE] runner pid=27 ... nonblock=0
+    //     [STORE] FAILED stage=submit cmd=list        <- 写管道被这里 deny 掉
+    //   新行为（判据是"这个 fd 到底是控制台还是别的"）：
+    //     * fd == 1 且 fd 表里没有这个槽位（最常见：谁也没 open 过）  -> 老路径（串口 + 屏幕）
+    //     * fd == 1 且槽位是 tty（显式 open 过 /dev/console）        -> 老路径
+    //     * 其它（管道 / 文件 / 被 dup2 到 1 的管道）                -> 走 fd 表（fd64_write64）
+    //   read(7)/close(8)/open(6) 本来就是走 fd 表的，这里只是把 write 补齐 ——
+    //   与工程三（dpkg/apt 要抓子进程输出）同一条基础能力。
     if (len == 0 || len > SYSCALL64_WRITE_MAX) { syscall64_deny64(nr, len); return -1; }
     if (!user64_range_ok64(buf, len)) { syscall64_deny64(nr, buf); return -1; }
 
-    // ★ v0.12.0（SMAP）：先把用户缓冲拷进内核 bounce，输出这一侧只碰内核内存。
-    //   bounce 同 g_lx_writebuf64（= 4096 B）> SYSCALL64_WRITE_MAX（1024）。
+    const int ifd = (int)fd;
+    const int in_tab = (fd64_slot_used64 != 0) && fd64_slot_used64(ifd);
+    const int to_console = (fd == 1) && (!in_tab || ((fd64_slot_is_tty64 != 0) && fd64_slot_is_tty64(ifd)));
+
+    // ★ v0.12.0（SMAP）：先把用户缓冲拷进内核 bounce，两条路径都只碰内核内存。
     lx64_copy_from_user64(g_lx_writebuf64, buf, len);
+    if (!to_console) {
+        const int n = fd64_write64(ifd, g_lx_writebuf64, (int)len);
+        if (n < 0) { syscall64_deny64(nr, fd); return -1; }
+        return (int64_t)n;
+    }
     const char* p = (const char*)g_lx_writebuf64;
     syscall64_serial_linewise64(p, len);                             // ★ v0.9.5：按行原子（原来逐字符裸写）
     syscall64_screen_puts64(p, len);
