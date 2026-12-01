@@ -1,0 +1,64 @@
+{
+  "_comment": "vpm 发行仓库的 spec（tools/vpm_build.py 用它造 .vpm）。三层依赖链：libcore -> libgreet -> greet-app。这是 /opt/vpm/repo 里随系统发出的那几份包 —— 用户不联网也能 `vpm install greet-app` 跑通一条完整依赖链。",
+  "packages": [
+    {
+      "name": "libcore",
+      "version": "1.0.0",
+      "arch": "vimtu64",
+      "type": "native",
+      "section": "libs",
+      "summary": "Core runtime for vpm demo packages",
+      "description": "示例底层包：被 libgreet 依赖，用来证明 vpm 会先装依赖再装上层。装完 /usr/share/libcore/README 可读。",
+      "depends": [],
+      "conflicts": [],
+      "provides": ["libcore-abi"],
+      "replaces": [],
+      "files": [
+        {"path": "usr/share/libcore/README", "mode": "0644",
+         "content": "libcore 1.0.0 - vpm 依赖链最底层\n这个文件由 /bin/vpm 从 .vpm 包里解出来的。\n"},
+        {"path": "usr/share/libcore/data.txt", "mode": "0644",
+         "content": "core-data-v1\n中文也在这里：字节必须原样落地。\n"}
+      ]
+    },
+    {
+      "name": "libgreet",
+      "version": "1.0.0",
+      "arch": "vimtu64",
+      "type": "native",
+      "section": "libs",
+      "summary": "Greeter library (depends libcore >= 1.0)",
+      "description": "示例中间层：依赖 libcore (>= 1.0)，自身被 greet-app 依赖。",
+      "depends": ["libcore (>= 1.0)"],
+      "conflicts": [],
+      "provides": [],
+      "replaces": [],
+      "manifest": {"display": "Greeter", "exec": "/bin/greet", "icon": "terminal"},
+      "files": [
+        {"path": "bin/greet", "mode": "0755",
+         "content": "#!/bin/sh\necho greet from libgreet 1.0.0\n"},
+        {"path": "usr/share/libgreet/hello.txt", "mode": "0644",
+         "content": "你好，VimtuOS —— 这句是 UTF-8，用来验字节保真。\n"}
+      ]
+    },
+    {
+      "name": "greet-app",
+      "version": "2.0.0",
+      "arch": "vimtu64",
+      "type": "native",
+      "section": "utils",
+      "summary": "Top-level demo app (depends libgreet + libcore)",
+      "description": "示例顶层包：`vpm install greet-app` 一条命令应把 libcore / libgreet / greet-app 三个包按依赖顺序装齐。",
+      "depends": ["libgreet (>= 1.0)", "libcore"],
+      "conflicts": [],
+      "provides": [],
+      "replaces": [],
+      "manifest": {"display": "Greet App", "exec": "/bin/greet-app", "icon": "terminal"},
+      "files": [
+        {"path": "bin/greet-app", "mode": "0755",
+         "content": "#!/bin/sh\necho greet-app 2.0.0 (deps: libgreet, libcore)\n"},
+        {"path": "usr/share/greet-app/readme.txt", "mode": "0644",
+         "content": "greet-app 2.0.0\n装它的正确姿势：vpm install greet-app\n它会自动装 libgreet 与 libcore。\n"}
+      ]
+    }
+  ]
+}

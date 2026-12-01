@@ -1,0 +1,36 @@
+# 实机验收任务（/etc/vpm/task）—— vpm 无参数启动时逐行执行
+#
+# 为什么走文件而不是键盘（v0.12.17 的教训）：1 fps 的界面下一条 21 字符的命令实测出现过
+# 0/21、7/21、14/21、21/21 四种结果。能落成文件的东西就落文件，于是验收只需要敲一次
+# `run /bin/vpm`（12 字符），整条链路写在这里、可见、可复查。
+#
+# 断言全部在 tests/vpm64_test.py 里，靠串口日志判：
+#   [VPM] task start …           任务开始
+#   [VPM] update ok sources=2 …  两个源（file:// 本地 + http:// 宿主 HTTP 服务器）都拉到索引
+#   [VPM] resolve plan=3 order=libcore,libgreet,greet-app
+#   [VPM] install ok … ×3        三个包按依赖顺序装齐
+#   [VPM] verify done files=6 bad=0
+#   [VPM] remove FAILED … reverse-deps    删被依赖的包必须被拒
+#   [VPM] task done lines=N ok=M fail=K
+
+# 1) 拉两个源的索引（本地 file:///opt/vpm/repo + 宿主 HTTP 服务器）
+update
+
+# 2) 一条命令装齐三层依赖链
+install greet-app
+
+# 3) 状态与校验
+list
+verify
+
+# 4) 反向依赖必须被拒（greet-app/libgreet 还依赖 libcore）
+#    行首 '?' = 这一条**预期失败**（vpm 的规则：显式声明，不是偷偷放过）
+?remove libcore
+
+# 5) 按依赖逆序卸载，最后必须全清
+remove greet-app
+remove libgreet
+remove libcore
+
+# 6) 再来一次 list：应该一条 installed 都没有
+list

@@ -85,7 +85,7 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 # ★ 唯一真源护栏（v0.5.8 实测踩过）：这里**只能有一个** VIMTUOS_VERSION 定义。曾经因为编辑
 #   插行把旧版本号留在下面，后定义的 0.5.6 覆盖了 0.5.8 —— 内核串、设置页"关于"、ISO 的
 #   /VERSION 全都跟着错，而且构建照样 EXIT=0。下面这条断言让"多写一行"立刻构建失败。
-VIMTUOS_VERSION="0.12.17"   # ★ v0.12.17：窗口扩容+WS+延迟ACK（窗口贴边消除）+ 零键盘首页 /etc/browser.home
+VIMTUOS_VERSION="0.12.18"   # ★ v0.12.18：原生包管理器 vpm（依赖闭包+拓扑排序 / 状态库 / 事务回滚 / 多源 sources.list / HTTP 源）；实机 tests/vpm64_test.py 14/14
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，
@@ -1779,7 +1779,40 @@ if [ "$BROWSER_OK" = "1" ] && [ -f "$BROWSER_VOL_IN" ]; then
 else
     echo "WARN: 浏览器装卷跳过（browser.elf 或输入卷缺失）—— 沿用 $BROWSER_VOL_IN"
     [ -f "$BROWSER_VOL_IN" ] && cp "$BROWSER_VOL_IN" "$BUILD/browservol.img"
+
 fi
+# ==================== ★ vpm：原生包管理器装卷（工程一）====================
+# 位置：**浏览器装卷之后、payload_embed 之前** —— 卷链是"每个 packer 读上一块卷、写下一块"，
+#   最后一个写的才算数；payload_embed_win.py 拿最终那块卷去拼 sysdisk.img。
+# 装什么：/bin/vpm + /etc/vpm/sources.list + /opt/vpm/repo/{Packages,*.vpm}
+#         + /var/lib/vpm/{lists,backup,cache}
+# 一个字节都不进内核（与 /bin/vpkg / /bin/browser 同一条纪律）。
+# 先编 /bin/vpm + 造仓库：**必须在这里做**，因为 build64.sh 开头 rm -rf 过 $BUILD，
+# 上一轮留下的 build64/vpm/vpm.elf 与 build64/vpmrepo 都不在了。
+if [ -f user/vpm/build_vpm.sh ]; then
+    bash user/vpm/build_vpm.sh || echo "WARN: vpm 构建失败 —— 本次不会有 /bin/vpm" >&2
+fi
+if [ -f "$BUILD/vpm/vpm.elf" ]; then
+    "$PY" tools/vpm_build.py --spec tools/vpm_shipped_spec.json --out "$BUILD/vpmrepo" \
+        || echo "WARN: vpm_build.py 失败" >&2
+    if [ -f "$BUILD/vpmrepo/Packages" ] || ls "$BUILD/vpmrepo"/*.vpm >/dev/null 2>&1; then
+        "$PY" tools/vpm_repo.py --dir "$BUILD/vpmrepo" --type native --name local \
+              --out "$BUILD/vpmrepo/Packages" || echo "WARN: vpm_repo.py 失败" >&2
+    fi
+fi
+echo "==> ★ vpm：原生包管理器（依赖树 / 状态库 / 事务回滚 / 多源 / HTTP）"
+if [ -f "$BUILD/vpm/vpm.elf" ] && [ -f "$BUILD/vpmrepo/Packages" ]; then
+    VPM_VOL_IN="$BUILD/browservol.img"
+    [ -f "$VPM_VOL_IN" ] || VPM_VOL_IN="$BUILD/storevol.img"
+    "$PY" tools/vpm_pack_win.py --vol-in "$VPM_VOL_IN" --vol-out "$BUILD/vpmvol.img" \
+          --vpm "$BUILD/vpm/vpm.elf" --repo "$BUILD/vpmrepo" || exit 1
+    # 后续步骤继续用 browservol.img 这个名字（内容已经是 vpm 卷了）
+    cp "$BUILD/vpmvol.img" "$BUILD/browservol.img"
+else
+    echo "WARN: 缺 build64/vpm/vpm.elf 或 build64/vpmrepo/Packages —— 本次没有 /bin/vpm" >&2
+    echo "      先跑 bash user/vpm/build_vpm.sh，再 py -3 tools/vpm_build.py 造包 + vpm_repo.py 造索引" >&2
+fi
+
 "$PY" tools/payload_embed_win.py --disk "$BUILD/sysdisk.img" --system "$BUILD/system.img" \
 --parts-lba "$((RAW_LBA + RAW_SECTORS))" --out-sectors "$BUILD/sys_sectors.txt"
 SYS_SECTORS=$(cat "$BUILD/sys_sectors.txt")
