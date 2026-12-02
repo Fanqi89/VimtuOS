@@ -315,6 +315,10 @@ static const int64_t  LX64_ESPIPE = 29;
 static const int64_t  LX64_ENOLCK = 37;     // ★ v0.12.20：文件锁表满（flock/fcntl 的记录锁）
 static const int64_t  LX64_ENOSYS = 38;
 static const int64_t  LX64_ENOTEMPTY = 39;
+// ★ v0.13.1（B1）：软链接展开层数超限。VFS 层返回 -VFS64_ELOOP(=40)，本文件的"负错误码 = -errno 同一口径"
+//   会把它直接透传给用户态 —— 这里加常量是为了让**对外承诺的错误码表**（下面那条 static_assert）也覆盖它，
+//   避免"内核能返回 -40，但文档/测试的口径里没有 40"这种漂移。
+static const int64_t  LX64_ELOOP = 40;
 
 // ★ A4-4b：132）utime 的显式时间路径要用的错误码（与 Linux 取值一致）
 static const int64_t  LX64_EIO   = 5;    // 写盘失败 / 旧卷没有 mtime 字段
@@ -327,7 +331,7 @@ static const int64_t  LX64_ENODEV = 19;  // 没有这个驱动槽 / 没有这个
 // 这里用 static_assert 钉住取值 —— 顺带消掉 -Wextra 的"未被引用"告警（本文件要求零告警）。
 static_assert(LX64_ESRCH == 3 && LX64_ECHILD == 10 && LX64_EAGAIN == 11 && LX64_EMFILE == 24 &&
               LX64_ESPIPE == 29 && LX64_ENOTEMPTY == 39 && LX64_EEXIST == 17 && LX64_ENOTDIR == 20 &&
-              LX64_EISDIR == 21 && LX64_ERANGE == 34, "LX64_* 错误码表（= -errno）");
+              LX64_EISDIR == 21 && LX64_ERANGE == 34 && LX64_ELOOP == 40, "LX64_* 错误码表（= -errno）");
 
 // 批次 C：有"当前进程"（且隔离模式开着）时，brk/mmap/mprotect/munmap 走每进程实现；
 // 否则退回原来的共享窗口实现（UEFI/固件页表 -> 共享地址空间模式，行为与批次 B 完全一致）。

@@ -1862,6 +1862,18 @@ else
     echo "WARN: 缺 build64/store/store.elf（或 vpm 产物）—— 本次没有 /bin/store" >&2
 fi
 
+# ★ v0.13.1（B1）：FHS 基础软链接（/bin /sbin /lib /lib64）
+#   位置纪律：**必须排在所有 _pack_win.py 之后**。卷没有 dirent 表（目录 = "parent 相同的 inode 线性扫描"），
+#   若先建 link 再让某个 packer 去 mkdirs("/bin") / put("/bin/…")，`tcc_pack_win.mkdirs` 的撞名保护会直接
+#   RuntimeError（宁可构建失败，也不静默造出重名 inode 把 link 遮住）。
+#   工具内部做**独立回读自证**（从卷字节重新解析每条 link 的 type/size/target），任一不符即 exit 1 —— 同
+#   `vpm_check_elf.py` 的硬断言风格：不许"写进去了就当成功"。
+#   附注（如实）：/bin 与 /lib 这两个名字在 kPathAlias 里还有前缀项，运行时 `/bin/x` 会**先**被别名改写成
+#   `/usr/bin/x`（三层兜底第 1 层优先），所以这两个 link 目前是"地表/给外部工具与撤别名后用的"；
+#   /sbin 与 /lib64 **不在**别名表里，它们的 link 才是运行时真的走 `path_resolve_raw` 中间段展开的路径。
+echo "==> FHS 基础软链接（v0.13.1 B1：/bin /sbin /lib /lib64）"
+"$PY" tools/fhs_links_win.py --disk "$BUILD/sysdisk.img" || exit 1
+
 "$PY" tools/payload_embed_win.py --disk "$BUILD/sysdisk.img" --system "$BUILD/system.img" \
 --parts-lba "$((RAW_LBA + RAW_SECTORS))" --out-sectors "$BUILD/sys_sectors.txt"
 SYS_SECTORS=$(cat "$BUILD/sys_sectors.txt")

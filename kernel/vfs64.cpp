@@ -629,6 +629,38 @@ static void log_op_fail(const char* op, const char* why) {
     dbg64_line_end64();
 }
 
+// ★ 中间段软链接展开的打点（**解析热路径**：每次 open/stat 都会过）。
+//   只在**真的展开了一次 link** 时才打；预算与权限拒绝打点（g_perm_denies / VFS64_PERM_LOG_MAX）
+//   是同一套思路：整次启动最多 VFS64_LINK_LOG_MAX 行，超了静默（不做无节流的旁路打印）。
+static const uint32_t VFS64_LINK_LOG_MAX = 128u;
+static uint32_t g_link_follow_logs = 0;
+// [VFS64] link follow seg=<段名> depth=<层数> target=<目标> ok=1
+static void log_link_follow64(const char* seg, uint32_t depth, const char* tgt) {
+    if (g_link_follow_logs >= VFS64_LINK_LOG_MAX) return;
+    g_link_follow_logs++;
+    dbg64_line_begin64();
+    dbg64_str("[VFS64] link follow seg=");
+    dbg64_str(seg ? seg : "-");
+    dbg64_str(" depth=");
+    dbg64_dec(depth);
+    dbg64_str(" target=");
+    dbg64_str(tgt ? tgt : "-");
+    dbg64_str(" ok=1");
+    dbg64_nl();
+    dbg64_line_end64();
+}
+// [VFS64] eloop path=<path>（软链接展开层数超限；路径截前 40 B，与 log_path_bad 同口径）
+static void log_eloop64(const char* path) {
+    char b[41];
+    uint32_t i = 0;
+    if (path) { for (; path[i] && i < 40u; i++) b[i] = path[i]; }
+    b[i] = 0;
+    dbg64_line_begin64();
+    dbg64_str("[VFS64] eloop path=");
+    dbg64_str(b);
+    dbg64_nl();
+    dbg64_line_end64();
+}
 static bool inode_load(uint32_t idx, uint8_t* out);          // 前置声明（perm_check_idx64 要用）
 // ==================== ★ P4：凭证（credentials）+ 权限判定 ====================
 // 为什么是"全局一份"而不是给每个 API 加参数：
@@ -3626,9 +3658,15 @@ static int path_resolve_raw(const char* path, bool want_parent,
     uint32_t total = 0;
     while (path[total] != 0) total++;
     if (total > VFS64_PATH_MAX) { log_path_bad("too long", path); return -1; }
-
+    // ★ 栈预算（内核栈 32 KiB，且这是解析热路径）：这三块**在函数开头声明一次**，for(;;) 里只复用；
+    //   绝不在循环内声明 —— 每次"重启解析"都会再叠一层，深链/多层链接会直接把内核栈吃掉。
+    char newp[VFS64_PATH_MAX + 1];                      // 展开后的整条路径（重启后 path 指向它）
+    char tail[VFS64_PATH_MAX + 1];                      // 本段之后的尾巴快照（防 path==newp 时自覆盖）
+    char tgt[VFS64_PATH_MAX + 1];                       // 当前中间段 link 的目标字节
     uint32_t cur = 0;                                   // 根目录
     uint32_t depth = 0;
+    uint32_t link_expand = 0;                           // 本函数内已展开的中间段链接层数（上限 8）
+    bool saw_dotdot = false;                            // 路径里出现过 ".."（跨重启保持：宁严不松）
     const char* p = path;
     for (;;) {
         while (*p == '/') p++;                          // 冗余分隔符等价于一个
@@ -3652,6 +3690,7 @@ static int path_resolve_raw(const char* path, bool want_parent,
 
         if (n == 1 && seg[0] == '.') continue;           // "." = 自己
         if (n == 2 && seg[0] == '.' && seg[1] == '.') {  // ".." = 父目录（根的父亲是根）
+            saw_dotdot = true;                          // 只用于"相对目标不展开"的判定（见下面的展开块）
             uint8_t ino[VFS64_INODE_BYTES_MAX];
             if (!inode_load(cur, ino)) return -1;
             const uint32_t par = rd32(ino + VFS_I_PARENT);
@@ -3674,6 +3713,68 @@ static int path_resolve_raw(const char* path, bool want_parent,
             }
             log_path_bad("component not found", path);
             return -1;
+        }
+        // ★ 中间段软链接展开（原来只有 path_resolve_once64 跟**最后一级**）。
+        //   为什么必须有：卷里的目录级链接（/bin -> /usr/bin）让 "/bin/x" 这类路径整条走不通 ——
+        //   cur 被直接置成 link inode，下一段的 find_child 必然找不到（"component not found"）。
+        //   分工：最后一段仍由 once64 的循环负责，这里只管 !at_end。
+        //   * want_parent==true 时中间段**也要展开**（否则 "/bin/newfile" 的父目录解析拿到的是
+        //     link inode，创建必然失败）；而"最后一段不存在 -> 返回 1 把父目录 + 名字交回去"那条
+        //     分支原样保留（它只对 at_end 生效，最后一个目录级别名仍是"交回 link 自己"）。
+        if (!at_end) {
+            uint8_t lino[VFS64_INODE_BYTES_MAX];
+            if (!inode_load(idx, lino)) return -1;
+            if (lino[VFS_I_TYPE] == VFS64_TYPE_LINK) {
+                if (++link_expand > 8u) {                   // 成环（/a -> /a）与深链都兜在这里
+                    log_eloop64(path);
+                    return -VFS64_ELOOP;
+                }
+                // 取目标：与 once64 逐条同口径（size + D0 首块 + 坏长度/坏块一律判死）
+                const uint32_t ln = rd32(lino + VFS_I_SIZE);
+                const uint32_t b0 = rd32(lino + VFS_I_D0);
+                if (ln == 0 || ln > 511u || ln > VFS64_PATH_MAX ||
+                    !blk_ok_data(b0) || !blk_read(b0, g_sec)) return -1;
+                for (uint32_t k = 0; k < ln; k++) tgt[k] = (char)g_sec[k];
+                tgt[ln] = 0;
+                // ★ 尾巴快照：path 可能已经指向 newp（上一轮展开的结果），边读边写会自覆盖。
+                //   p 指在本段之后的第一个字符 —— 先把 [p, end) 抄进 tail，再按 tail 拼。
+                uint32_t tl = 0;
+                while (p[tl] != 0 && tl < VFS64_PATH_MAX) { tail[tl] = p[tl]; tl++; }
+                if (p[tl] != 0) { log_path_bad("expand too long", path); return -1; }
+                tail[tl] = 0;
+                uint32_t o = 0;
+                if (tgt[0] != '/') {                        // 相对目标：相对 link 所在目录
+                    // ★ 有意的最小实现：相对目标 + 路径里出现过 ".." -> 直接失败，不猜。
+                    //   原因：".." 让 cur 上移而路径字面前缀不变，prefix（本段之前的字面字节）就不再
+                    //   等于 link 所在目录的真实路径，拼出来的是错的 —— 宁可直接 -1 也不静默解析错。
+                    //   我们的目标链接全是绝对路径（/bin -> /usr/bin 这类），此限制不挡真实用法。
+                    if (saw_dotdot) { log_path_bad("dotdot link unsupported", path); return -1; }
+                    const uint32_t seg_start = (uint32_t)(p - path) - n;   // 本段在 path 里的起点
+                    for (uint32_t k = 0; k < seg_start; k++) newp[o++] = path[k];  // 前缀（同下标同字节，自覆盖无害）
+                    if (!(o > 0 && newp[o - 1] == '/')) {
+                        if (o >= VFS64_PATH_MAX) { log_path_bad("expand too long", path); return -1; }
+                        newp[o++] = '/';
+                    }
+                }
+                for (uint32_t k = 0; k < ln; k++) {         // 绝对目标：整条替换前缀
+                    if (o >= VFS64_PATH_MAX) { log_path_bad("expand too long", path); return -1; }
+                    newp[o++] = tgt[k];
+                }
+                for (uint32_t k = 0; k < tl; k++) {         // 再拼回尾巴（不许静默截断）
+                    if (o >= VFS64_PATH_MAX) { log_path_bad("expand too long", path); return -1; }
+                    newp[o++] = tail[k];
+                }
+                newp[o] = 0;
+                log_link_follow64(seg, link_expand, tgt);   // 只在真展开时打（热路径预算见该函数）
+                // 重启解析：从根重走。**每次重启都会重新过一遍 perm_check_idx64(..., "traverse", ...)，
+                // 多查一次 x 只会更严、不会放行不该放行的**（cur=0 是根，非 root 照样被根的 x 挡住）。
+                cur = 0;
+                depth = 0;
+                path = newp;            // newp 是本函数帧内缓冲，活到本函数返回 -> path 不会悬垂
+                p = path;
+                continue;
+            }
+            // 不是 link：保持原行为，落到下面的 cur = idx;
         }
         cur = idx;
     }

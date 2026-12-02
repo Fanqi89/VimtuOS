@@ -113,6 +113,7 @@ VFS_INODE_BLOCKS = (VFS_MAX_INODES + VFS_INODES_PER_BLK - 1) // VFS_INODES_PER_B
 
 S_IFDIR = 0o040000
 S_IFREG = 0o100000
+S_IFLNK = 0o120000                                     # ★ v0.13.1：软链接（与内核 VFS64_S_IFLNK 同值）
 KIND_DIR = 2
 KIND_ELF = 4
 KIND_TEXT = 5
@@ -402,6 +403,31 @@ class Volume:
         ino = self.next_ino
         self.next_ino += 1
         self._mk_inode(ino, 2, 0, {}, parent, uid, gid, S_IFDIR | mode, KIND_DIR, name)
+        return ino
+
+    def symlink(self, name, target, parent=0, uid=0, gid=0):
+        """建软链接（type=3）：目标字节存在 direct[0] 那一个块里，size=目标字节数。
+
+        ★ 格式的**权威定义**在 kernel/vfs64.cpp 的 vfs64_symlink64()（v0.7.0 起已实现）：
+          type = 3；size = 目标字符串**字节数**（1..511）；direct[0] = 存目标的那个数据块
+          （块内前 size 字节，其余为 0）；ind/dind/tind 全 0；mode = S_IFLNK | 0777。
+          为什么不落成"普通文件"：内核 readlink 只认 type=3（vfs64_readlink64 的第一条就是
+          `ino[VFS_I_TYPE] != VFS64_TYPE_LINK -> -1`），路径解析也按 type=3 才跟随。
+        """
+        tb = target.encode("utf-8")
+        # 511 = **单个数据块**（512 B）能放下的最大目标长度（内核 vfs64_symlink64 的
+        # `tlen > 511u -> -1` 同口径）；0 长度的链接在内核里也是非法的。
+        if len(tb) == 0 or len(tb) > SECTOR - 1:
+            raise ValueError("软链接目标必须是 1..511 字节（单个数据块的上限）：%r 是 %d 字节"
+                             % (target, len(tb)))
+        blk = self._alloc_blk()
+        off = self._blk_off(blk)
+        self.buf[off:off + SECTOR] = b"\0" * SECTOR      # 其余字节留 0（同内核 zero_bytes(sec)）
+        self.buf[off:off + len(tb)] = tb
+        ino = self.next_ino
+        self.next_ino += 1
+        self._mk_inode(ino, 3, len(tb), {"direct": [blk]}, parent, uid, gid,
+                       S_IFLNK | 0o777, KIND_TEXT, name)
         return ino
 
     def write_file(self, name, data, parent=0, uid=0, gid=0, mode=0o644, kind=None):
@@ -740,8 +766,18 @@ def build_volume(shell_bytes, hello_text, total_sectors):
     return vol.finish()
 
 
-def _vol_file_map(vol_bytes):
-    """把整卷解析成 {路径: (size, crc32)} —— 收口自证用（前后必须逐项一致）。"""
+def _vol_entries_map(vol_bytes, types):
+    """把整卷按"路径"整理成 {完整路径: 值}，只收 `types` 里的 inode 类型。
+
+      * types=(1,) -> {路径: (size, crc32)}        —— 文件内容映射（_vol_file_map）
+      * types=(3,) -> {路径: 目标字节}              —— 软链接清单（_vol_link_map）
+
+    ★ v0.13.1：软链接是**并列的第二份清单**，不混进文件内容映射。为什么不能混：
+      link 的 size 是**目标字符串长度**、内容只有 1 个块，当成普通文件去 read_file 虽然也能
+      读出目标字节，但语义不同（内核 readlink 不跟随、link 的块数恒 1）。混在一起会让
+      "文件 CRC"这一栏无法解释，也使"收口把 link 目标搬到了别的块号"这种真损坏
+      **看起来像文件内容变了**（难以定位）。
+    """
     total = struct.unpack_from("<I", vol_bytes, 20)[0]
     ino = struct.unpack_from("<I", vol_bytes, 36)[0]
     inodes = struct.unpack_from("<I", vol_bytes, 40)[0]
@@ -798,7 +834,8 @@ def _vol_file_map(vol_bytes):
     out = {}
     for i in range(inodes):
         r = rec(i)
-        if r[0] != 1:
+        typ = r[0]
+        if typ not in types:
             continue
         chain = []
         cur = i
@@ -815,9 +852,38 @@ def _vol_file_map(vol_bytes):
                 break
         if not ok:
             continue
+        path = "/" + "/".join(reversed(chain))
+        if typ == 3:
+            # 目标字节 = direct[0] 指向的那**一个**块的**前 size 字节**（与 readlink 同口径）。
+            # 坏链（size 越界 / 块号越界）不抛错：记成 None，收口前后必须同样坏。
+            size = struct.unpack_from("<I", r, 4)[0]
+            blk = struct.unpack_from("<I", r, 8)[0]
+            if size == 0 or size > SECTOR - 1 or blk == 0 or blk >= total:
+                out[path] = None
+            else:
+                out[path] = vol_bytes[blk * SECTOR:blk * SECTOR + size]
+            continue
         body = read_file(r)
-        out["/" + "/".join(reversed(chain))] = (len(body), _crc32(body))
+        out[path] = (len(body), _crc32(body))
     return out
+
+
+def _vol_file_map(vol_bytes):
+    """整卷的**文件**清单 {路径: (size, crc32)} —— 收口自证用（前后必须逐项一致）。
+
+    ★ v0.13.1：返回值形状**保持是 dict**（tests/install_flow_test.py:355-366 直接
+      set()/[]/.get() 用它）；软链接走下面**并列的** _vol_link_map()，两份清单分开比。
+    """
+    return _vol_entries_map(vol_bytes, (1,))
+
+
+def _vol_link_map(vol_bytes):
+    """整卷的**软链接**清单 {路径: 目标字节}（type=3）—— 与文件清单并列、互不混用。
+
+    为什么收口要做这一条自证：_remap_to() 会重写 inode 的 direct[0]，链接目标被搬到
+    错块号/错内容是真损坏，必须和"文件字节"一样拦下来。
+    """
+    return _vol_entries_map(vol_bytes, (3,))
 
 
 def compact_volume(vol_bytes, align=VOL_ALIGN_SECTORS, verify=True):
@@ -825,19 +891,24 @@ def compact_volume(vol_bytes, align=VOL_ALIGN_SECTORS, verify=True):
 
     返回 (新卷字节, 收口前扇区数, 收口后扇区数)。verify=True 时做**逐文件 CRC 自证**：
     收口前后每个文件的字节必须完全一致，否则抛错（绝不让静默损坏过关）。
+    ★ v0.13.1：软链接（type=3）的**目标字节**也在自证范围内 —— 收口/重排会重写 direct[0]，
+      链接目标被搬错块号是"真损坏"，必须在这里拦下来（两份清单分开比，互不混用）。
     """
     total = struct.unpack_from("<I", vol_bytes, 20)[0]
     v = Volume(total)
     v.load(vol_bytes)
-    before = _vol_file_map(vol_bytes) if verify else None
+    before = (_vol_file_map(vol_bytes), _vol_link_map(vol_bytes)) if verify else None
     v.trim(align)
     out = v.finish()
     if verify:
-        after = _vol_file_map(out)
+        after = (_vol_file_map(out), _vol_link_map(out))
         if before != after:
-            diff = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
-            raise ValueError("卷收口自证失败：%d 个文件的字节不再一致（例：%s）"
-                             % (len(diff), diff[:5]))
+            bf, bl = before
+            af, al = after
+            diff = sorted(k for k in set(bf) | set(af) if bf.get(k) != af.get(k))
+            ldiff = sorted(k for k in set(bl) | set(al) if bl.get(k) != al.get(k))
+            raise ValueError("卷收口自证失败：%d 个文件 / %d 个软链接的字节不再一致（例：%s %s）"
+                             % (len(diff), len(ldiff), diff[:5], ldiff[:5]))
     return out, total, v.total
 
 

@@ -92,6 +92,72 @@
 
 ## §3 阶段一方案：FHS 根目录重构
 
+### 3.0 三生态地盘（本方案的宪法：Windows / Linux / 自家原生 三界共存）
+
+**终极愿景**：这不是"一个模仿 Linux 的系统"，而是**同一个根目录下三个生态各有明确地盘、互不侵占、互相可调用**的系统。
+
+| 生态 | 可执行 | 库 | 数据 / 配置 | 专属地盘 |
+|---|---|---|---|---|
+| **Linux**（ELF / `.deb`） | `/usr/bin`（经 `/bin` 软链接）、`/usr/sbin` | `/usr/lib`（经 `/lib`） | `/etc`、`/var/lib`、`/var/cache`、`/usr/share` | 全部按 FHS 原样 —— 这是"零改造就能跑 Linux 软件"的前提 |
+| **Windows**（PE / `.exe`） | `/opt/windows/bin`（PE 启动器 shim） | `/opt/windows/lib`（兼容层 DLL 垫片） | `/opt/windows/registry/`（hive）、`/opt/windows/drive_c/`（`C:\`）、`/var/lib/windows`（用户级可变数据） | **整个 `/opt/windows`** |
+| **自家原生**（Vimtu 原生 ABI / `.vap` / `.vpm`） | `/usr/bin`（自家 ring3 与 Linux ELF 同为 ELF，可同目录）+ `/opt/vimtu/bin` | `/usr/lib/vimtu`（`libvimtu.so`、`ldvimtu.so`） | `/opt/vimtu/{apps,data,runtime}`、`/var/lib/vpm`（原生包状态）、`/usr/share/vimtu`（图标/字体/主题/资源） | **`/opt/vimtu` + `/usr/lib/vimtu` + `/usr/share/vimtu`** |
+
+**三条铁律**
+
+1. **`/usr` 是公共领土，不是任何一家的私产**：三个生态的库与资源各占 `/usr/lib/<ns>`、`/usr/share/<ns>` 命名空间，
+   但 **`/usr/bin` 只放"内核能直接 exec 的本机 ELF"**（Linux ELF 与自家 ring3 ELF）。
+   ★ PE 文件**永远不进 `/usr/bin`** —— 它不能被内核 exec，放进去只会让人误以为能跑。
+2. **`/opt/<生态>` 是"带自己世界观的生态"**：`/opt/windows` 内部按 Windows 的世界观组织
+   （`drive_c/windows/system32`、`Program Files`、注册表 hive），**内部不强行套 FHS** —— 否则兼容层每读一个路径都要翻译一次。
+   `/opt/vimtu` 同理，按原生生态自己的组织走。
+3. **写数据进 `/var`，配置进 `/etc`**：PE 兼容层的**用户级**可变数据归 `/var/lib/windows`（已装程序清单、prefix 元数据），
+   `/opt/windows` 只放**随系统发布、只读**的兼容层本体（等同 FHS 对 `/opt` 的 "static" 要求）。
+
+**跨生态查找顺序（"三界互通"的实现）**
+
+```
+shell 输入一个裸名字 foo
+ ① /usr/bin/foo            （Linux ELF 或自家 ring3 ELF → 内核直接 exec）
+ ② /opt/vimtu/bin/foo      （自家原生工具）
+ ③ /opt/windows/bin/foo    （PE 启动器：它自己知道怎么用 PE 层打开 foo.exe）
+ ④ 都不是 → command not found（不猜扩展名，不做隐式 .exe 联想）
+
+双击 / 显式打开一个文件
+ .exe / .dll   → /opt/windows/bin/pe-launch    （今天既有行为：/bin/peload 经别名）
+ .deb          → /bin/vpm（Linux 生态包） / /bin/store（GUI）
+ .vpm          → /bin/vpm（自家原生包）        ← 今天已有
+ .vap / ELF    → 直接 exec
+```
+
+**`C:\` / `Z:\` 映射规则（PE 兼容层唯一的路径翻译点，必须写死在一处）**
+
+```
+C:\            → /opt/windows/drive_c
+C:\Windows     → /opt/windows/drive_c/windows
+Z:\            → /                     （整个根；只读优先，写操作重定向到 /var/lib/windows/redirect）
+%APPDATA%      → /var/lib/windows/users/<uid>/AppData
+%TEMP%         → /tmp
+```
+
+**为什么这样切（避免将来返工）**
+
+- 若把 PE 兼容层塞进 `/usr/lib/windows` 或 `/usr/share/windows`：大量安装程序**硬编码** `C:\Windows`、`%ProgramFiles%`，
+  它们会开始往系统目录写，而 `/usr` 在 FHS 语义里是**只读**的 → 迟早要再搬一次。
+- 若把自家应用继续散落在 `/usr/bin` 与根级私有目录（今天的 `/mpy`、`/Pictures`、`/pexcorpus` 就是这样）：
+  Linux 的 `dpkg -S` / `apt-file` 会把它们当"无主文件"报冲突 → 收到 `/opt/vimtu` 与 `/usr/share/vimtu` 才能让 Linux 生态的包管理干净。
+- **`/opt/windows` 与 `/opt/vimtu` 都不进别名表** → 别名表保持只有少数前缀（`/bin` `/lib` `/sbin` `/icons` `/Fonts` …），不会被生态边界污染。
+
+**三生态在批次里的落位**
+
+| 批 | 与三生态的关系 |
+|---|---|
+| **B1（本批）** | 只打 `/bin /sbin /lib /lib64` 四个 link —— 这是**Linux 生态的大门**，也是三界共存地基的第一块砖。**不建任何 `/opt/*`，不动现有目录。** |
+| B2 | 私有目录迁 `/usr/share/vimtu`（自家生态资源归位） |
+| B3–B5 | `/System`、`/apps` 归位；FHS 补齐（`/var/log`、`/usr/local`、`/opt` 结构） |
+| **B6（新增）** | **建 `/opt/windows` + `/opt/vimtu` 骨架**（`drive_c/windows/system32`、`registry/`、`Program Files`、`users`），`peload` 的路径翻译收进一个函数，打点 `[PE] map C:\ -> /opt/windows/drive_c ok=1` |
+| **B7（新增）** | `/etc/passwd`+`shadow`+`group` 双写 + XDG 八件套 → **Linux 生态的账号大门**（原 B5，因 sha512crypt 落地而顺延） |
+
+---
 ### 3.1 目标树（迁移后）
 
 ```
@@ -121,7 +187,15 @@
 ├── tmp        已有
 ├── home       已有（每个用户在其下，XDG 八件套）
 ├── root       已有（root 家目录 0700）
-├── opt        已有
+├── opt                        ← 生态专属领土（见 §3.0）
+│   ├── vimtu/                       自家原生生态
+│   │   ├── bin/  apps/  data/  runtime/
+│   └── windows/                     Windows 生态（PE 兼容层本体，只读）
+│       ├── bin/                     PE 启动器 shim
+│       ├── lib/                     兼容层 DLL 垫片
+│       ├── drive_c/                 C:\ → {windows/,Program Files/,users/}
+│       └── registry/                注册表 hive
+├── var/lib/windows            PE 兼容层的用户级可变数据（不进 /opt，见铁律 3）
 ├── dev  proc  sys        合成路径，只在根建空目录占位（让 ls / 合规）
 ├── boot run srv media mnt  空目录占位（引导不走 FS，见 §0-A）
 └── System -> /usr/share/vimtu  （兼容软链接，给老代码兜底）
@@ -218,19 +292,27 @@ vimtu:x:1000:
 * `gid = uid`（沿用现有 `userdb64.cpp:141-143` 的语义），`/etc/group` 里每个 uid 配一个同名组。
 * 权限：`passwd 0644 root:root`、`shadow 0600 root:root`、`group 0644 root:root`（用现有 `vfs64` 的 chmod/chown）。
 
-### 4.3 ★ 诚实边界：`$vimtu$` 不是 crypt(3)
+### 4.3 密码哈希：**已裁决 —— 实现 sha512crypt（`$6$`）**
 
 现在的密码是 `SHA-256 × 1000`。真实 Linux 的 `su`/`login`/PAM 用 `crypt(3)` 校验，
-读到 `$vimtu$` 前缀会**当成"未知算法/锁定"**，登录失败。
+读到 `$vimtu$` 这种自定义前缀会**当成"未知算法/锁定"**，登录失败 —— 那等于"Linux 生态的账号大门是关着的"。
 
-因此本方案给两档，**推荐先 A 后 B**：
+**用户已裁决：必须有标准 `$6$`，多写几百行也要拿下。** 于是本项从"可选加分"升为**必做**：
 
-| 档 | 内容 | 成本 | 结果 |
-|---|---|---|---|
-| **A（本轮）** | 格式 100% 合规 + 哈希写 `$vimtu$1$<iter>$<salt>$<hash>`；文档里明确写"crypt(3) 未实现，Linux 的 su/login 校验不了" | 小 | `/etc/passwd` 可被 `ls -l`/`getpwnam` 正确读出用户名与家目录；密码校验仍走内核自己的链路 |
-| **B（追加，建议紧随）** | 实现 `sha512crypt`（`$6$`）：sha512 + crypt base64 + 规范迭代；同时支持读入 | 中（约 250–350 行：`sha512_64` + `crypt_b64` + `$6$` 编解码） | `su`/`login`/PAM 真能校验 → **这才是"无缝兼容"** |
+| 项 | 决定 |
+|---|---|
+| 算法 | `sha512crypt`（`$6$`），即 `crypt(3)` 的 SHA-512 变体：`$6$<salt>$<hash>` |
+| 规范要点 | salt ≤ 16 字符（`[./0-9A-Za-z]`）；迭代 **5000 轮**（Drepper 原规范）；再用 `crypt` 变体 base64（`./0-9A-Za-z`）编码 86 字符 |
+| 兼容目标 | glibc `crypt(3)` / busybox `cryptpw` / PAM `pam_unix` 都能直接校验通过 |
+| 与现有链路的关系 | **内核登录仍走 `users.db` 的 SHA-256×1000**（不动，风险最低）；`$6$` 哈希作为**同一密码的第二份表示**写进 `/etc/shadow`。两套哈希从同一个明文派生，改密码时一起重写 |
+| 读入方向 | 也支持**从 `$6$` 校验**（给将来的 `su`/`login` 用）：`crypt(3)` 校验函数与内核现有 `userdb64_check_password64` 并存，由调用方选路子 |
+| 落地位置 | 新增 `kernel/sha512_64.h`（纯函数、无堆、无 libc）+ `kernel/crypt_sha512_64.cpp`（`$6$` 编码/解码/校验），配 `tests/sha512crypt_test.py`（**宿主侧用外部实现独立算同一组向量比对**，不许只自证自） |
 
-**不允许做的事**：把 `$vimtu$` 写成 `$6$` 冒充 sha512crypt。那会让 Linux 工具"校验失败"却看不出原因 —— 比不做更坏。
+**不允许做的事**：把 `$vimtu$` 直接写成 `$6$` 冒充 sha512crypt。那会让 Linux 工具"校验失败"却看不出原因 —— 比不做更坏。
+正确做法是**真的把 sha512crypt 算对**，并用外部实现（Python `crypt` 模块 / `openssl passwd -6`）做交叉验证。
+
+**风险提示（如实）**：`sha512crypt` 5000 轮在裸机内核里是纯 CPU 活。先给基准打点（`[CRYPT] sha512 rounds=5000 ms=N`），
+若单次超过约 200 ms，就加"每进程只算一次并缓存"的门，**不要**让锁屏每帧去算。
 
 ### 4.4 gid：从"隐式等于 uid"改成"显式字段"
 
@@ -348,9 +430,10 @@ userdb64_notify_changed64("rename")   ← 打点 + 5 个缓存失效
 | **B2** | 无别名覆盖的私有目录（`/mpy /pexcorpus /Pictures /opt/vpm/repo`）迁移 + link 兜底 | 中 | 这些目录错了也只影响单个应用，**不会挡住开机** |
 | **B3** | `/System` → `/usr/share/vimtu` + 别名表改成单一常量源 | 中 | 视觉相关，出错立刻看得见（壁纸/字体/图标） |
 | **B4** | `/apps` → `/usr/share/applications` + 开机 `stat` 先行 | 小 | 与 B3 同类但更小 |
-| **B5** | `passwd/shadow/group` 双写 + OOBE + XDG 八件套（运行期+构建期）+ `/proc` uid 收口 | 中 | 与目录重构**解耦**，可并行 |
-| **B6** | 用户名热更新通知机制 + 5 缓存失效 + `rename64_test` | 小 | 依赖 B5 的同步器，逻辑最简单 |
-| （可选） | `sha512crypt`（`$6$`）真 crypt(3) 兼容 | 中 | B5 之后随时可加 |
+| **B5** | FHS 补齐：`/var/log /var/cache /var/tmp /usr/local /boot /run /srv /media /mnt /dev /proc /sys` 空目录占位 + `/etc/os-release` | 小 | 纯加法，零风险；让 `ls /` 立刻合规 |
+| **B6** | **三生态地盘（见 §3.0）**：建 `/opt/windows` 骨架（`drive_c/windows/system32`、`Program Files`、`users`、`registry/`）+ `/opt/vimtu` 骨架；`peload` 的 `C:\`/`Z:\` 映射收进**单一函数** + 打点 `[PE] map C:\ -> /opt/windows/drive_c ok=1` | 中 | 与目录重构解耦；越早定地盘，以后越少返工 |
+| **B7** | `sha512crypt($6$)`（**必做**，§4.3）+ `passwd/shadow/group` 双写 + OOBE + XDG 八件套（运行期+构建期）+ `/proc` uid 收口 | 大 | Linux 生态的账号大门；先算对哈希再上双写，顺序不能反 |
+| **B8** | 用户名热更新通知机制 + 5 缓存失效 + `rename64_test` | 小 | 依赖 B7 的同步器，逻辑最简单 |
 
 **总纪律**：每批都整跑 `build64.sh` + 全量回归；每批独立写交接单；**判据与被测目标解耦**（串口自报不算数时要有宿主侧回读）。
 

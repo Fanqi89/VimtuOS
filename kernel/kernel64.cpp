@@ -769,6 +769,48 @@ static uint32_t sys_lba_or_main_64(int drive) {
     return (g_sys_drive64 >= 0 && g_sys_lba64) ? g_sys_lba64 : app64_main_part_lba64(drive);
 }
 
+// ★ v0.13.1（B1）：FHS 基础软链接的**运行时**自检。
+//   为什么必须放在内核里跑，而不是靠用户态敲一条命令取证：
+//     `/lib64` 与 `/sbin` **不在** kPathAlias 里，所以 `/lib64/wm.elf` 这条路径的**中间段**
+//     必须由 path_resolve_raw 真的把 link 展开成 `/usr/lib` 才能命中 —— 这是 B1 新能力唯一的
+//     可观测运行时证据；用 shell 敲命令还得点击/键盘，不如开机自检干净、可复现。
+//   同时反向验证"三层兜底第 1 层仍然优先"：`/bin/vpm` 走的是别名（/bin/ → /usr/bin/），
+//     它的 stat 也必须成功 —— 免得我们为了加 link 而把别名层弄坏。
+//   判据（tests/fhs64_test.py 按这一行 grep，格式勿改）：
+//     [FHS] selftest link=/lib64 target=/usr/lib readlink=1 midstat=1 aliasstat=1 ok=1
+//   无卷（夹具盘 / 无盘启动）时只打一行 skipped，**不打 FAIL**，避免污染别的测试的成功判据。
+static void fhs64_selftest64() {
+    Vfs64Info64 root_inf;
+    if (vfs64_stat64("/", &root_inf) != 0) {
+        dbg64_str("[FHS] selftest skipped (no system volume)\n");
+        return;
+    }
+    // ① readlink("/lib64")：必须返回 link 的目标（proves 盘上真有 type=3 的 link）
+    char tgt[64];
+    const int rl = vfs64_readlink64("/lib64", tgt, (int)sizeof(tgt) - 1);
+    if (rl > 0) tgt[rl] = 0; else tgt[0] = 0;
+    // ② stat("/lib64/wm.elf")：**中间段**是 link，走 path_resolve_raw 的新展开路径
+    Vfs64Info64 mid_inf;
+    const int mid_st = vfs64_stat64("/lib64/wm.elf", &mid_inf);
+    // ③ stat("/bin/vpm")：走别名（第 1 层兜底），确认别名没被 link 能力破坏
+    Vfs64Info64 alias_inf;
+    const int alias_st = vfs64_stat64("/bin/vpm", &alias_inf);
+    const int have_link = (rl > 0) ? 1 : 0;
+    dbg64_line_begin64();
+    dbg64_str("[FHS] selftest link=/lib64 target=");
+    dbg64_str(have_link ? tgt : "-");
+    dbg64_str(" readlink=");
+    dbg64_dec((uint64_t)have_link);
+    dbg64_str(" midstat=");
+    dbg64_dec((uint64_t)(mid_st == 0 ? 1 : 0));
+    dbg64_str(" aliasstat=");
+    dbg64_dec((uint64_t)(alias_st == 0 ? 1 : 0));
+    dbg64_str(" ok=");
+    // 通过 = link 存在 + 中间段能一路走到底（别名那条另算，它由别的测试覆盖）
+    dbg64_dec((uint64_t)((have_link && mid_st == 0) ? 1 : 0));
+    dbg64_nl();
+    dbg64_line_end64();
+}
 static void sig64_demo64(const char* path) {
     if (!user64_available64()) return;
     if (vfs64_mount_system64(sys_drive_or0_64(), sys_lba_or_main_64(sys_drive_or0_64())) != 0) {
@@ -1107,6 +1149,9 @@ display64_init64();
         //   malloc 竞技场），必须把代码页映射成可写（见 kernel/usermode64.cpp 的说明）。
         k64_run_raw_demo64("/bin/hello_c.bin", "hello_c", 1);
         k64_run_raw_demo64("/bin/libctest_c.bin", "libctest_c", 1);
+        // ★ v0.13.1（B1）：FHS 自检**不在这里**——实测这里卷还没挂（上面三次 demo 读的是构建期
+        //   原始区字节，不是卷），会打出 `[FHS] selftest skipped (no system volume)`。
+        //   真正的调用点挪到 vfs64_mount_system64() 成功之后（见下面 `if (mounted)` 分支）。
         // ---- ★ A1/A2：用户态绘图演示（ring3 自己把画面画到屏幕上；内核只映射显存 + 提交区域）----
         //   位置：紧跟 demo64（同一个"用户窗口可用"分支）；顺序上在 app64/elf64/proc64 演示之前，
         //   这样启动期的像素证据（tests/fbmap64_test.py）落在屏幕还没被别的阶段重画的时候。
@@ -1256,6 +1301,12 @@ display64_init64();
             vfs64_slots_dump64();                                // ★ 多卷：卷槽表（每槽 drive/起始 LBA/容量）
             drive64_dump64();
             (void)drive64_selftest64();
+            // ★ v0.13.1（B1）：FHS 基础软链接的**运行时**自检 —— 必须在这里（挂载成功之后）。
+            //   实测教训：放在 ring3 demo 之后是**错的**，那时卷还没挂（demo 读的是构建期原始区字节），
+            //   于是自检只会打 `[FHS] selftest skipped (no system volume)` —— 判据永远 FAIL 却看不出原因。
+            //   `/lib64` 不在 kPathAlias 里，所以 `stat(/lib64/wm.elf)` 只能靠中间段链接展开命中，
+            //   这就是 B1 新能力的唯一运行时证据；`stat(/bin/vpm)` 反向确认别名层没被破坏。
+            fhs64_selftest64();
             // ★ v0.9.29：预算 32 -> 64（实测缺陷：装好的盘根下多了 /efi、/apps 之后，32 项会在
             //   kaisi.png 处截断，fs_tree_test 阶段 4 就看不到 /apps 及其子文件 —— 判据要看的是
             //   **目录树本身**，不是打印预算。64 项覆盖整树；超出仍会打 truncated 标记，不静默丢）。

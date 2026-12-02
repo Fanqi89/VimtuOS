@@ -60,6 +60,11 @@ VFS_I_TYPE = 0
 VFS_I_NAMELEN = 1
 VFS_I_NAME = 40
 VFS_NAME_MAX = 31                     # kernel/vfs64.h 的 VFS64_NAME_MAX（v3/v4）
+VFS_I_D0 = 8                          # 直接块 0（软链接的目标块就挂在这里）
+VFS64_TYPE_FILE = 1                   # kernel/vfs64.cpp 的 VFS64_TYPE_FILE
+VFS64_TYPE_DIR = 2                    # VFS64_TYPE_DIR
+VFS64_TYPE_LINK = 3                   # ★ v0.13.1：VFS64_TYPE_LINK（软链接，v0.7.0 起内核已实现）
+VFS64_LINK_MAX = 511                  # 软链接目标上限 = 单个数据块 512 B - 1（同 vfs64_symlink64）
 
 
 def _load_shellvol():
@@ -237,8 +242,47 @@ class VolumeEdit(Volume2):
             cur = hit
         return cur
 
+    def find_child_any(self, parent, name):
+        """在 parent 下找**任何类型**（1/2/3）的同名项：返回 (inode 号, inode 记录) 或 None。
+
+        ★ v0.13.1 撞名保护的基础：真正的 dirent 表不存在（目录 = parent 相同的 inode 线性扫描），
+          所以"同名"除了真目录/真文件，还可能是 type=3 软链接 —— 而 find_dir()/mkdirs() 只认
+          type==2，会把 link 当成"目录不存在"。
+        """
+        for i in range(self.inodes):
+            rec = self.inode_rec(i)
+            if rec[0] not in (VFS64_TYPE_FILE, VFS64_TYPE_DIR, VFS64_TYPE_LINK):
+                continue                       # 空槽/残留槽（_rec_name 会返回 None，这里先省一次解码）
+            if struct.unpack_from("<I", rec, VFS_I_PARENT)[0] != parent:
+                continue
+            if _rec_name(rec) == name:
+                return i, rec
+        return None
+
+    def _collision_msg(self, path, cur, part, ino, rec):
+        """撞名时的报错文案（带 path / 名字 / 撞的类型 / link 指向哪里）。
+
+        为什么宁可构建失败也不静默造重名：卷没有 dirent 表，find_child 命中谁取决于 inode 顺序，
+        "静默新建一个同名目录"只会把同名项藏起来 —— 运行时 `ls /bin` 看到哪个都是碰运气。
+        """
+        typ = rec[VFS_I_TYPE]
+        tname = {VFS64_TYPE_FILE: "type=1(文件)", VFS64_TYPE_DIR: "type=2(目录)",
+                 VFS64_TYPE_LINK: "type=3(软链接)"}.get(typ, "type=%d" % typ)
+        extra = ""
+        if typ == VFS64_TYPE_LINK:
+            tgt = rec_link_target(bytes(self.buf), rec)
+            extra = "（该软链接指向 %r）" % tgt
+        return ("卷内撞名，拒绝继续：path=%s 在目录 inode %d 下已有同名项 %r（inode %d，%s）%s；"
+                "本工具不会新建同名目录把它遮住"
+                % (path, cur, part, ino, tname, extra))
+
     def mkdirs(self, path, mode=0o755):
-        """逐级建目录（已存在就复用）；返回最后一级目录的 inode。"""
+        """逐级建目录（已存在就复用）；返回最后一级目录的 inode。
+
+        ★ v0.13.1：**撞名保护**。"要新建这一级"之前先扫一遍"parent == cur 且同名"的槽：
+          命中的是 type=3（软链接）或 type=1（文件）时抛 RuntimeError —— 因为那不是目录，
+          而新建一个同名目录会让两者并存（找不到 / 找错，取决于 inode 顺序）。
+        """
         path = alias_vol_path(path)      # ★ v0.6.0 落点映射
         cur = self.find_dir("/")
         if cur is None:
@@ -255,6 +299,10 @@ class VolumeEdit(Volume2):
                     nxt = i
                     break
             if nxt is None:
+                # ★ 撞名保护：先看有没有**非目录**的同名项（link / 文件）
+                hit = self.find_child_any(cur, part)
+                if hit is not None:
+                    raise RuntimeError(self._collision_msg(path, cur, part, hit[0], hit[1]))
                 ino = self._free_inode()
                 self.next_ino = ino
                 self.mkdir(part, parent=cur, mode=mode)
@@ -281,6 +329,37 @@ class VolumeEdit(Volume2):
         self.write_file(parts[-1], data, parent=d, mode=mode, kind=kind)
         return ino
 
+    # ==================== ★ v0.13.1：软链接（type=3）====================
+    def symlink(self, path, target, mode=0o777, no_alias=False):
+        """在**已存在的卷**里建软链接 path -> target（type=3）；返回新 inode 号。
+
+        磁盘表示见 kernel/vfs64.cpp:5328-5394（vfs64_symlink64）：type=3、size=目标字节数、
+        目标字节在 direct[0] 那一块的**前 size 字节**、mode = S_IFLNK | 0777。
+        ★ `mode` 形参目前**不生效**（只为将来收窄权限留口子）：内核的 vfs64_symlink64 恒写
+          S_IFLNK | 0777（再 & ~umask），宿主侧照抄同一口径才不会出现"两边写出来的卷不一样"。
+
+        语义（与内核一致）：path 必须**不存在**（EEXIST 口径）；父目录必须存在（或可建）。
+        ★ v0.13.1 撞名保护：同名项是 type=1/2/3 时一律 RuntimeError —— 真文件/真目录绝不能被
+          链接遮住，已有的链接也绝不静默改写目标（要改必须先删）。
+        ★ `no_alias=True`：**不做** v0.6.0 的落点映射，按字面路径建链接。为什么需要它：
+          VOL_ALIAS 里有前缀项 ("/bin/", "/usr/bin/")，而 alias_vol_path("/bin") 会返回
+          "/usr/bin"（末尾 '/' 被 rstrip）—— 于是"在 /bin 建链接"变成了"在已有的 /usr/bin
+          目录上建链接"，撞名保护会如实报错。FHS 链接（/bin、/lib …）要的就是**字面**路径。
+        """
+        if not no_alias:
+            path = alias_vol_path(path)      # ★ v0.6.0 落点映射（/lib -> /usr/lib 等）
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            raise ValueError("symlink 的路径不能是根：%r" % path)
+        d = self.mkdirs("/".join(parts[:-1]))     # 父目录不存在 -> 建（撞名 -> RuntimeError）
+        hit = self.find_child_any(d, parts[-1])
+        if hit is not None:
+            raise RuntimeError(self._collision_msg(path, d, parts[-1], hit[0], hit[1]))
+        ino = self._free_inode()
+        self.next_ino = ino
+        super().symlink(parts[-1], target, parent=d)
+        return ino
+
 
 # ---------------------------------------------------------------------------
 # 回读自检：**独立**按卷格式把文件读回来（直接块 -> ind -> dind 三级都走一遍）
@@ -294,10 +373,11 @@ def _inode_rec(vol, ino):
 def _rec_name(rec):
     """从一条 inode 记录里安全取名字：不是有效项就返回 None（调用方跳过）。
     三条过滤（顺序 = 从便宜到贵，也正好覆盖实测到的三种残留形态）：
-      * `type ∉ {1,2}`：空槽/垃圾槽 —— 实测被删槽里是 0xC8（未清零的内核栈）；
+      * `type ∉ {1,2,3}`：空槽/垃圾槽 —— 实测被删槽里是 0xC8（未清零的内核栈）；
+        3 = 软链接（v0.13.1 起放行，此前被当垃圾槽丢弃）；
       * `namelen` 0 或 > 31：越界/垃圾 —— 实测 0x34 = 52；
       * 名字含非 ASCII 字节：残渣 —— 实测 `\\xbd&/\\x80...`（老代码就在这行崩）。"""
-    if rec[VFS_I_TYPE] not in (1, 2):
+    if rec[VFS_I_TYPE] not in (VFS64_TYPE_FILE, VFS64_TYPE_DIR, VFS64_TYPE_LINK):
         return None
     n = rec[VFS_I_NAMELEN]
     if n == 0 or n > VFS_NAME_MAX or VFS_I_NAME + n > len(rec):
@@ -388,6 +468,34 @@ def _read_file(vol, rec, total):
             raise ValueError("块号越界：%d" % b)
         data += vol[b * SECTOR:(b + 1) * SECTOR]
     return bytes(data[:size])
+
+
+# ==================== ★ v0.13.1：软链接（type=3）的独立回读 ====================
+def rec_link_target(vol, rec):
+    """从一条 inode 记录里取**软链接目标**（不跟随、不解引用）；不是合法 link 返回 None。
+
+    格式的权威定义在 kernel/vfs64.cpp:5328-5394（vfs64_symlink64）与 :5397（vfs64_readlink64）：
+      type = VFS64_TYPE_LINK(3)；size = 目标字符串**字节数**（1..511）；
+      目标字节在 **direct[0] 指向的那一个数据块**的**前 size 字节**里（其余为 0）。
+    vol 是**整卷字节**（与 _inode_rec/_read_file 同一口径）；块范围校验照 _read_file：
+    `b >= total` 非法。这里再收一条 `b < data_start`（指向位图/inode 表的块号必然不是数据块）。
+    """
+    if not rec or len(rec) < VFS_INODE_BYTES:
+        return None
+    if rec[VFS_I_TYPE] != VFS64_TYPE_LINK:
+        return None
+    size = struct.unpack_from("<I", rec, VFS_I_SIZE)[0]
+    if size == 0 or size > VFS64_LINK_MAX:
+        return None
+    blk = struct.unpack_from("<I", rec, VFS_I_D0)[0]
+    total = struct.unpack_from("<I", vol, 20)[0]
+    data_start = struct.unpack_from("<I", vol, 48)[0]
+    if blk < data_start or blk >= total:
+        return None
+    raw = vol[blk * SECTOR:blk * SECTOR + size]
+    if len(raw) < size:
+        return None
+    return raw.decode("utf-8", "replace")
 
 
 def _verify_one(vol, path, want, total, inodes):

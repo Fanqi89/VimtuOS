@@ -318,6 +318,7 @@ int vfs64_snapshot_mount64(uint32_t id);      // 返回卷槽号（只读）；-
 #define VFS64_EACCES           13            // -EACCES：权限不足（VFS 层的"权限错"）
 #define VFS64_EISDIR           21            // -EISDIR：拿目录当文件（truncate 用）
 #define VFS64_EPERM            1             // -EPERM：chown 等"只有 root 能做"的操作
+#define VFS64_ELOOP            40            // -ELOOP：软链接展开层数超限（与 Linux 同值）
 
 // 一次调用期间"调用方身份"（不落盘；只影响 DAC 判定）
 struct Vfs64Cred64 {
