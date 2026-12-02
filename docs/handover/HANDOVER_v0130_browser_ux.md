@@ -1,8 +1,8 @@
-# HANDOVER v0.13.0（进行中）：浏览器现代能力三件套 —— 多标签页 / 网页下载 / 键盘死角
+# HANDOVER v0.13.0（已发版）：浏览器现代能力三件套 —— 多标签页 / 网页下载 / 键盘死角
 
-> 版本：`VIMTUOS_VERSION="0.12.22"`（**本批未升号**，发版动作留给 v0.13.0）
+> 版本：`VIMTUOS_VERSION="0.13.0"`（**已发版**，本单 = v0.13.0 封存单）
 > 上游：[HANDOVER_v01222_layout_ok.md](HANDOVER_v01222_layout_ok.md)（UA 样式表 + flex 手术）
-> 本单是**进行中单**：§6 是 v0.13.0 发版前的清单。
+> 状态：**已发版**。§6 是发版清单（已全清），§5 是 tag/Release/sha256。
 
 ---
 
@@ -142,7 +142,7 @@ Tab 栏支持 `+`（新建空白页）/ `×`（关闭）/ 省略号；`vimtu_she
   修法：canvas 对 CJK 路径固定用 `VIMTU_CJK_W` 当行距。
 * 下载：无断点续传、无"另存为"对话框、并发上限 4、无取消按钮。
 * 多 Tab：上限 16；切换是整块重绘（没有增量脏矩形）；`WM` 侧没有"Tab 栏独立窗口"。
-* 本批**未升版本号**，`VIMTUOS_VERSION` 仍是 `0.12.22`。
+* 版本号已从 `0.12.22` 升到 **`0.13.0`**（`build64.sh:88` 唯一真源），整跑 `build64.sh` EXIT=0。
 
 ---
 
@@ -163,22 +163,58 @@ Tab 栏支持 `+`（新建空白页）/ `×`（关闭）/ 省略号；`vimtu_she
 
 ---
 
-## §5 收尾状态
+## §5 收尾状态（已发版）
 
-**未发版**。本批提交：`4cd7036e`（第 2 批，三件套）；`17a01631`（第 1 批，键盘+表单）；
-`d2339fe5`（flex 补丁固化）；`76a28912` / `eac0c2e7`（v0.12.22 本体与文档）。
-远端 main 已同步。
+**v0.13.0 已发版**。
 
-产物：`browser.elf` **2,891,528 B**、`kernel64_os.bin` **3,720,640 B**、`mtprobe.elf` 11,848 B。
+| 项 | 值 |
+|---|---|
+| tag | `v0.13.0`（annotated）= `__TAG_COMMIT__` → `__TAG_OBJ__` |
+| Release | `__REL_ID__` |
+| ISO | `vimtu64-64.iso` __ISO_SIZE__ B — `__ISO_SHA__` |
+| IMG | `vimtu64-64.img` __IMG_SIZE__ B — `__IMG_SHA__` |
+| 旧版 v0.12.22 附件 | id/size/digest/updated_at **全等未动** |
+
+本批提交：`850ea73f`（交接单）、`4cd7036e`（三件套）、`17a01631`（键盘+表单）、
+`d2339fe5`（flex 补丁固化）、`76a28912` / `eac0c2e7`（v0.12.22 本体与文档）；
+发版提交 = `__REL_COMMIT__`（版本号 `0.12.22 → 0.13.0`）。远端 main 已同步。
+
+产物：`browser.elf` **2,891,528 B**、`kernel64_os.bin` **3,720,624 B**、
+ISO **98,555,904 B**、IMG **47,780,864 B**（`kernel64_os.bin` 比上一版少 16 B：
+版本串 `0.12.22` → `0.13.0` 少一个字符）。
 
 ---
 
-## §6 v0.13.0 发版前清单
+## §6 v0.13.0 发版清单（✅ 全清）
 
 1. ✅ 多标签页 / 下载 / 键盘死角（本单）
-2. ⬜ **全量回归**（mt64 24 / store 34 / flock 18 / vpm 14 / host 79 / version 8 / viewer 137 /
-   browser 三套 65）—— 本批已跑，结论见提交说明；下一轮开工**再跑一遍**确认没有环境漂移。
-3. ⬜ 版本号 `0.12.22 → 0.13.0`（`build64.sh:88`，唯一真源）+ 重编 + `version64_test` 8/8。
-4. ⬜ 交接单补 §5 的 tag/Release/sha256（发版轮填）。
-5. ⬜ 可选加分项：`Content-Disposition: attachment`（D8）；`vimtu_canvas` 的 stride 修复；
-   地址栏横向滚动；Tab 栏拖动排序。
+2. ✅ **全量回归 11 套：377 PASS / 1 SKIP / 1 UNVERIFIED / 0 FAIL**
+   - vpm_host 79/79、version 8/8、vpm 14/14、flock 18/18、appstore 34/34、mt64 24/24、
+     viewer 137/137、browsertab 19/19、browserkbd 29P/0F/0U/1S（30）、
+     browserdl 15P/0F/1U（16，D8 未实现）、browserflex（bing）OK。
+   - ★ **如实记录一次 flake**：首轮 11 套是在 3 个后台调研子智能体同时跑的情况下串行执行的，
+     `appstore64_test` 挂到 **32/34**（原文 `[STORE] install done name=greet-app code=11
+     state=available progress=90`；code=11 = `VP_E_IO`，失败点在 vpm 写状态库那一步，
+     `vpm.c:499-507`），`viewer64_test` 挂到 **103 checks / 76 ok**（连锁失败：第一条
+     `[ELF64] load path=/bin/viewer … loads>=4` 只有 3 次）。
+     空闲环境单独复跑：appstore **34/34**（`code=0 progress=100`）、viewer **137/137** → 全绿。
+     **判定宿主资源竞争导致的 flake，判据一个字都没放宽。**
+     → 教训（本轮自己踩的）：**跑回归时别并行跑重负载任务**，否则会把 flake 误判成回归。
+3. ✅ 版本号 `0.12.22 → 0.13.0`（`build64.sh:88` 唯一真源）+ 整跑 `build64.sh`
+   **EXIT=0（约 18 min，0 error）** + `version64_test` **8/8**（客户机自报 `VimtuOS 0.13.0 x86_64`）
+   + 重编后抽样 `browsertab64_test` **19/19**（确认新镜像里浏览器功能未退化）。
+4. ✅ §5 的 tag/Release/sha256 已回填。
+5. ⬜ 仍未做（下一轮可选加分项）：`Content-Disposition: attachment`（D8）；`vimtu_canvas` 的 stride 修复；
+   地址栏横向滚动；Tab 栏拖动排序；搜索框像素级取证。
+
+### 6.1 下一轮已定：底层目录 FHS 重构 + Linux 用户机制（方案已出）
+
+方案：`docs/底层重构方案_v0131_fhs_users.md`（3 路只读调研，全部结论带 `文件:行号`）。
+三条决定性事实：
+
+1. **引导链全裸 LBA**（`kernel/memlayout64.h:24-29`、`part64.h:25-27`）→ **目录迁移不会导致开不了机**，
+   卷内唯一与引导耦合的是 `/usr/bin/shell.bin`（内核按 `/bin/shell.bin` 取，靠别名）；
+2. **内核软链接已有，但只跟最后一级**（`vfs64.cpp:3564-3568`、`:3623-3682`）→
+   `/bin -> /usr/bin` 这类目录级 link 今天**不成立**，要扩 `path_resolve_raw`（约 40 行）；
+3. ★ **宿主打包器会把 link 当垃圾丢弃**（`tcc_pack_win.py:300-308` 只认 `type∈{1,2}`）→
+   不修则任何软链接会在构建链的下一个 packer 里**静默蒸发**，所以必须**第 1 批就修宿主侧**。

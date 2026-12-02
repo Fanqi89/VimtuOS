@@ -85,7 +85,7 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 # ★ 唯一真源护栏（v0.5.8 实测踩过）：这里**只能有一个** VIMTUOS_VERSION 定义。曾经因为编辑
 #   插行把旧版本号留在下面，后定义的 0.5.6 覆盖了 0.5.8 —— 内核串、设置页"关于"、ISO 的
 #   /VERSION 全都跟着错，而且构建照样 EXIT=0。下面这条断言让"多写一行"立刻构建失败。
-VIMTUOS_VERSION="0.12.22"   # ★ v0.12.22：多线程残余边界收口（强杀记账 proc_noted / 2 s 有界栈回收 stack reclaim / task_kill64 协作式安全点 / task_yield64 安全点）+ NetSurf layout_flex.c 手术（按 CSS Flexbox §4/§4.5/§9.2/§9.4/§9.7 修 6 处：显式 basis 不被 available 截断、content-based 自动最小尺寸、列方向写回 target_main_size、line->cross_size 兜底、flex 子项类型 fallback 取代 assert(0)、available_width 夹到容器宽）+ [BROWSER] render 增加 extents 定量判据
+VIMTUOS_VERSION="0.13.0"   # ★ v0.13.0：浏览器现代能力三件套（多标签页 / 网页下载 / 键盘死角）+ 内核补 Home/End 键码（KBD_KEY_HOME 0xF6 / KBD_KEY_END 0xF5）+ 地址栏 caret 语义 + Tab 进网页首个输入框 + user/wm 键盘路由收口（只认内核焦点）+ 建卷时预置 /home/vimtu 与 /home/vimtu/Downloads（uid=1000，此前卷里根本没有 /home，浏览器下载必失败）
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，
