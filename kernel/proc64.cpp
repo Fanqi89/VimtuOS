@@ -1379,6 +1379,41 @@ static int p64_exit_pending64(const Proc64* p) {
     return 1;
 }
 
+// ==================== ★ 本批（①）：强杀也要在进程上记账 ====================
+// 为什么需要它（真缺陷，唯一后果是"进程永远不 EXITED"）：
+//   task64 的强杀路径（task64_kill_proc_force64 / task64_force_dead64 的 2 秒超时支）把任务
+//   置 DEAD，但**没有人**置 p->exit_pending。而兜底收尾 proc64_finish_pending_exits64 的判据
+//   正是 exit_pending —— 于是"最后一个活任务被强杀"之后：task64_proc_live64 归零（DEAD 不算
+//   活任务），判据却不成立；进程停在非 EXITED，wait4 永远等不到，Proc64 槽泄漏。
+//   典型受害者 = **纯 ring3 自旋、不调任何系统调用的线程**：它永远走不到安全点，kill_req
+//   2 秒后只能强杀，于是整条进程跟着卡死。
+//   proc64_destroy64 / proc64_sig_die_other64 走强杀时也会记一笔（它们紧接着就 p64_exit64 /
+//   p64_zero 抹槽，记了无害 —— 好处是两条路的语义完全一致，不用记两套规则）。
+// 语义（与 proc64_thread_exit64 的 others>0 分支同一口径，别在这里另发明一套）：
+//   * 只记活槽：FREE / EXITED / pid<=0 一律忽略（槽会复用，判错就是动别人的进程）；
+//   * 退出码/死因：group_exit=1 时**复用发起者记下的值**（绝不覆盖）；否则只认第一条记录
+//     （exit_code = code，death_sig = SIGKILL 9 —— 强杀的唯一口径，与
+//      proc64_sig_die_current64 的 `code = 128 + death_sig` 同源）；
+//   * 幂等门 = exit_pending：同一个进程被多条任务强杀时只记一次；
+//   * **不**在这里置 p->group_exit：置 1 会让 thread_exit 的"以发起者为准"覆盖掉普通强杀的码。
+// 返回 1 = 这次真的记了（= 调用方"记账成功"的证据，task64 把它打成 proc_noted=1）；
+//      0 = 没记（空槽 / 已收尾 / 已经记过）。
+// 上下文：task64 的**任务上下文**（维护节拍 / 销毁路径），可能在一小段关中断里被调用 ——
+//   本函数只写字段：不分配、不拿锁、不打点（串口输出留给调用方 / 留给收尾那行 [PROC64] exit）。
+int proc64_note_exit_pending64(void* proc, uint32_t code) {
+    Proc64* p = (Proc64*)proc;
+    if (!p) return 0;
+    if (p->state == PROC64_FREE || p->state == PROC64_EXITED) return 0;   // 空槽 / 已收尾
+    if (p->pid <= 0) return 0;
+    if (p->exit_pending) return 0;                       // 幂等门：已经记过（多条任务强杀同一进程）
+    if (!p->group_exit) {                                // 组退出：以发起者记下的码/死因为准
+        p->exit_code = code & 0xFFu;
+        p->death_sig = (uint32_t)SIG64_KILL;
+    }
+    p->exit_pending = 1;
+    return 1;
+}
+
 // ==================== ★ 本批：协作式终止的**兜底收尾** ====================
 // 为什么需要（真缺陷，1 红 1 绿）：clone 线程 + exit_group 走协作式终止（kill_req）时，兄弟线程
 //   可能已经收到 kill_req、但还没走到安全点、还没置 DEAD —— task64_proc_threads64 仍把它们算作

@@ -165,6 +165,18 @@ int  proc64_reap_orphans64(void);
 //   挂接点 = task64.cpp 的 task64_maintenance64（task_drain_reap 每 64 次 ≈ 256 ms 一拍）。
 int  proc64_finish_pending_exits64(void);
 
+// ==================== ★ 本批（①）：强杀也要在进程上记账 ====================
+// 为什么需要它（真缺陷）：强杀（task64_kill_proc_force64 / task64_force_dead64 的超时支）把任务
+//   置 DEAD 时**没有**任何人置 p->exit_pending —— 而上面那条兜底收尾的判据正是它。于是
+//   "最后一个活任务被强杀"之后进程停在非 EXITED：wait4 永远等不到、Proc64 槽泄漏。
+//   典型受害者 = 纯 ring3 自旋、不调系统调用的线程（永远到不了安全点，只能被强杀）。
+// 语义：只记活槽（FREE/EXITED/pid<=0 忽略）；group_exit=1 时复用发起者记下的退出码/死因
+//   （绝不覆盖），否则记 exit_code=code、death_sig=SIGKILL；幂等门 = exit_pending。
+// 返回 1 = 这次真的记了；0 = 没记（空槽 / 已收尾 / 已经记过）。
+// ★ 链接名是 **C++ 名字**（proc64.h 里没有 extern "C" 块）：task64.cpp 那边的前向声明也必须
+//   逐字一致、且**不能**加 extern "C"（加了弱引用就永远解析不到、静默变 0 —— 本仓库踩过两次）。
+int  proc64_note_exit_pending64(void* proc, uint32_t code);
+
 // ==================== 查询 ====================
 int   proc64_current_pid64();                     // 当前进程 pid；-1 = 不在进程上下文
 int   proc64_find64(int pid);                     // 1 = 存在，0 = 不存在

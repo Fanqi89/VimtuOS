@@ -667,28 +667,47 @@ static const char *vimtu_fetch_filetype(const char *unix_path)
     return mime;
 }
 
-/* 内建资源（resource: 协议）：NetSurf 每载入一页都要读四张内建样式表
+/* 内建资源（resource: 协议）：NetSurf 每载入一页都要读内建样式表
  *   resource:default.css / quirks.css / internal.css / user.css
- * 前端必须通过 **get_resource_data 交出这些字节**。本前端此前留 NULL（=核心默认
- * "NOT_FOUND"），实测后果非常隐蔽：每次页面加载都报
- *   html_convert_css_callback: stylesheet resource:default.css failed: UnacceptableType
- * 四张全失败之后 html_finish_conversion 走错误路径 → 浏览器被导航到
- *   about:query/fetcherror → 那张页又触发同样的失败 → 自持循环，窗口永远排不完一次版
- * （串口表现是 "Completing parse" 每秒一条、地址各不相同，paint 一直 ink=0.0%）。
+ * 前端必须通过 **get_resource_data 交出这些字节**。
  *
- * 现在给出**合法的空样式表**：空 CSS 完全合法，布局照常进行（只是没有默认字体着色/边距
- * 微调）。这比"没有样式表就报错"诚实，也是 TLS 修好之前让页面能显示的最小一步。
- * 后续要把真正的 default.css 打包进来，只需要把这里的字符串换成真实内容即可。 */
+ * ★ v0.12.22 真修复（这是"网页挤成一列"的根因）：
+ *   此前这里交的是一张**空占位 CSS**。空 CSS 不会报错，但 NetSurf 的 **UA 基础样式**
+ *   （`div/p/h1 { display:block }`、边距、默认字体大小……）全在 default.css 里 ——
+ *   没有它，所有元素退回 `display:inline`，而 inline 盒**不认 width/height**，
+ *   于是整页文字按一个字符宽（9px）挤成一列。实测证据：
+ *     · 连 `<div style="width:120px;height:60px">`（不在 flex 里）都只画成 9×20；
+ *     · bing `render boxes=2050 flex=2` 但 `extents h=32689`（单列高塔）；
+ *   现在把上游 `resources/{default,quirks,internal}.css` 由 tools/browser_res_css.py
+ *   编成 C 数组（生成的 vimtu_res_css.h），按路径交回去。user.css 上游没有这个文件，
+ *   交空的合法 CSS（这是**正确**行为，不是失败）。
+ */
+#include "vimtu_res_css.h"
+
 static nserror vimtu_fetch_get_resource_data(const char *path, const uint8_t **data, size_t *data_len)
 {
-    static const char empty_css[] = "/* vimtu: built-in stylesheet placeholder */\n";
-
     if (path == NULL || data == NULL || data_len == NULL) {
         return NSERROR_BAD_PARAMETER;
     }
-    if (strstr(path, ".css") != NULL) {
-        *data = (const uint8_t *)empty_css;
-        *data_len = sizeof(empty_css) - 1;
+
+    if (strstr(path, "default.css") != NULL) {
+        *data = (const uint8_t *)VIMTU_RES_DEFAULT_CSS;
+        *data_len = sizeof(VIMTU_RES_DEFAULT_CSS) - 1;
+        return NSERROR_OK;
+    }
+    if (strstr(path, "quirks.css") != NULL) {
+        *data = (const uint8_t *)VIMTU_RES_QUIRKS_CSS;
+        *data_len = sizeof(VIMTU_RES_QUIRKS_CSS) - 1;
+        return NSERROR_OK;
+    }
+    if (strstr(path, "internal.css") != NULL) {
+        *data = (const uint8_t *)VIMTU_RES_INTERNAL_CSS;
+        *data_len = sizeof(VIMTU_RES_INTERNAL_CSS) - 1;
+        return NSERROR_OK;
+    }
+    if (strstr(path, "user.css") != NULL) {
+        *data = (const uint8_t *)VIMTU_RES_USER_CSS;
+        *data_len = sizeof(VIMTU_RES_USER_CSS) - 1;
         return NSERROR_OK;
     }
     return NSERROR_NOT_FOUND;

@@ -39,6 +39,12 @@ if command -v py >/dev/null 2>&1; then PY="py -3"; else PY="${PYTHON:-python}"; 
 mkdir -p "$OBJ"
 cp "$ROOT/user/lib/mbedtls_vimtu_user_config.h" "$GEN/mbedtls_vimtu_user_config.h" 2>/dev/null || true
 
+# ★ v0.12.22：把 NetSurf 的内建样式表（resources/{default,quirks,internal}.css）编成
+#   user/browser/vimtu_res_css.h —— 前端 get_resource_data 靠它交出 UA 基础样式。
+#   没有它 = div 全是 inline = 整页挤成一列（v0.12.21 实测 bing extents h=32689）。
+$PY "$ROOT/tools/browser_res_css.py" --ns "$NS" --out "$ROOT/user/browser/vimtu_res_css.h" || exit 2
+
+
 MUSLINC="-isystem $MUSL/include -isystem $MUSL/arch/x86_64 -isystem $MUSL/arch/generic -isystem $MUSL/obj/include"
 INCS="-I$ROOT/user/browser -I$NS -I$NS/include -I$NS/content/handlers -I$GEN -I$MBED/include"
 for p in libwapcaplet libparserutils libhubbub libcss libdom libnsgif libnsbmp \

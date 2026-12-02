@@ -670,7 +670,7 @@ static void net_selftest(nsurl *u)
 /* 串口 verbose 日志开关（默认关）：打开后 NetSurf/mbedTLS 的 NSLOG 会全部落到串口，
  * 是排查 fetch/TLS 的最强证据源，但量很大、会拖慢串口与启动。
  * 排查期把它改成 1 重新构建即可（这也是它保留成宏而不是删掉的原因）。 */
-#define VIMTU_VERBOSE_LOG 0
+#define VIMTU_VERBOSE_LOG 0   /* 排查期可改 1；v0.12.22 定位完已关回 0（开着会淹没串口） */
 /* NetSurf 的 verbose 日志要三件事同时成立（见 utils/log.c 的 nslog_init）：
  *   ① nslog_init() 收到 "-v"；② logfile 非 NULL；③ verbose_log = true。
  * 本构建没有 WITH_NSLOG，NSLOG 走"非 nslog 库"那条分支：只有 verbose_log 为真才真的写 logfile。
@@ -973,10 +973,20 @@ static int vimtu_main(int argc, char **argv, char **envp)
                      *   作者 CSS 没在运行期给出 display:flex（CSS 层问题）；「flex>0 但版面仍堆叠」
                      *   才是 layout_flex 自身的算法问题。这条打点是两者的分界。 */
                     const struct box *bt = html_get_box_tree(h);
-                    vimtu_log("[BROWSER] render boxes=%u flex=%u inline_flex=%u\n",
+                    /* ★ v0.12.22：把内容总高 extents 一起打出来 —— 这是"排版是否正常"的
+                     *   定量判据（v0.12.18 基线：bing extents h = 32689，验收线 < 4000）。
+                     *   拿不到 extents 就打 -1，绝不假装有数。 */
+                    int ew = -1, eh = -1;
+                    if (g_app.bw == NULL ||
+                        browser_window_get_extents(g_app.bw, true, &ew, &eh) != NSERROR_OK) {
+                        ew = -1;
+                        eh = -1;
+                    }
+                    vimtu_log("[BROWSER] render boxes=%u flex=%u inline_flex=%u extents=%d,%d\n",
                               count_boxes(bt),
                               count_boxes_type(bt, BOX_FLEX),
-                              count_boxes_type(bt, BOX_INLINE_FLEX));
+                              count_boxes_type(bt, BOX_INLINE_FLEX),
+                              ew, eh);
                 } else {
                     vimtu_log("[BROWSER] render boxes=0 type=%d\n", (int)content_get_type(h));
                 }

@@ -88,10 +88,18 @@ uint64_t    task_work_iters64();                          // kwork 迭代次数
 int         task_selftest64();                            // 位掩码自检，0 = 全过
 
 // 终止其它任务（任务管理器"结束任务" / 终端 kill 用）。
-// 返回 0 = 已标记终止；-1 = 不允许或找不到。
-//   规则：idle（任务 0）与**当前任务**不可终止；已经 DEAD/FREE 的返回 -1。
-//   实现只把目标置为 DEAD 并挂进待回收队列：真正的 kfree 由某个任务的
-//   task_yield64() 完成（不能在中断里动内核堆，见文件头约束 3）。
+// 返回 0 = **终止请求已发出**；-1 = 不允许或找不到；-2 = 关键任务被拒绝（打 `kill denied reason=critical`）。
+//   规则：idle（任务 0）、**当前任务**、已 DEAD/FREE、critical 一律拒绝（critical 的那条打点
+//   `[TASK64] kill denied reason=critical id=<n> name=<s>` 是 boot 自检与 mt64_test 的判据，勿改）。
+//   ★ 本批（③）：实现改成与 task64_kill_proc64 **同一纪律** —— 只置 kill_req + 截止 tick
+//   （2 秒兜底）并 task64_wake64 唤醒，**不**碰 state / 帧 / 栈；目标自己在安全点
+//   （syscall 出口 / task_sleep64 / task64_block64 / task_yield64）上走
+//   task64_kill_safepoint64 -> proc64_thread_exit64 -> task_exit64 退栈，DEAD 之后才由
+//   task_drain_reap 回收栈（不能在中断里动内核堆，见文件头约束 3）。
+//   旧写法是"置 DEAD + 挂回收队列 + kfree 栈"，目标若阻塞在内核里就是同一类 use-after-free。
+//   打点 `[TASK64] kill id=<n> name=<s> reason=kill64`（`[TASK64] kill id=` 与 `name=` 两个
+//   子串是判据依赖）。2 秒内没到安全点 -> 维护节拍里的强杀兜底接手。
+//   内核线程没有 proc：到安全点后走 proc64_thread_exit64 的 p==NULL 分支 -> task_exit64。
 int task_kill64(uint32_t id);
 // ==================== ★ 本批：线程/futex 用的任务侧原语 ====================
 // 为什么需要这一组（Task64 = 线程之后才有的语义，别在别处重复实现）：
@@ -142,11 +150,20 @@ int      task64_bind_mt64(uint32_t id, void* mt);           // 把 mt64 的帧�
 //   为什么不做成循环调 task_kill64：那需要先枚举"同 proc 的 tid"，而任务表只有本文件认识。
 int      task64_kill_proc64(void* proc, uint32_t except_tid);
 // **强杀**变体：只给"调用方马上就要拆掉整个地址空间"的两条路径用（proc64_destroy64 的非 EXITED 分支、
-//   proc64_sig_die_other64）。语义 = kill_req 的那一套**加**立刻置 DEAD + 挂回收队列，但 kill_forced=1：
-//   回收路径**绝不 kfree 它的 32 KiB 内核栈**（代价 = 每条被强杀的任务泄漏 32 KiB，换"绝不恢复一块已释放的栈"）。
+//   proc64_sig_die_other64）。语义 = kill_req 的那一套**加**立刻置 DEAD + 挂回收队列，kill_forced=1。
 //   为什么这两条路径不能协作式：它们紧接着就 free 掉 PML4/PDPT/用户页 —— 被杀的任务若还能被调度，
-//   切进去就会装载一块已释放的 CR3（立刻 #PF/三重故障），比泄漏一块栈严重得多。
-//   打点 `[TASK64] kill id=<n> name=<thr> reason=proc-exit` + `[TASK64] kill force id=<n> name=<thr> stack_leaked=1`。
+//   切进去就会装载一块已释放的 CR3（立刻 #PF/三重故障），比栈的处理复杂得多。
+//   ★ 本批（②）：栈不再永久泄漏，改成**有界延迟回收** —— 置 DEAD 时排一个 2 秒后的回收期
+//   （Task64.stack_reclaim_tick），到期后由 task_drain_reap 走**与普通回收同一段** kfree 把
+//   32 KiB 内核栈与 mt 帧块还回去，并打 `[TASK64] stack reclaim id=<n> name=<s> after_ms=<n>`。
+//   安全依据（DEAD 永不被 pick_next_in 选中 / 不可能是 g_cur / 2 秒宽限期覆盖"已发生未完成"
+//   的切换）写在 kernel/task64.cpp 的 task64_force_dead64 上面，改宽限期前必须先读那三条。
+//   ★ 本批（①）：强杀**也必须记账** —— 若该任务有 proc 指针，同一拍在进程上置 exit_pending
+//   （退出码 137 / 死因 SIGKILL，group_exit 时不覆盖发起者的值），否则
+//   proc64_finish_pending_exits64 永远不进，进程停在非 EXITED、wait4 一直等、槽泄漏。
+//   打点 `[TASK64] kill id=<n> name=<thr> reason=proc-exit` +
+//   `[TASK64] kill force id=<n> name=<thr> stack_reclaim_in_ms=2000 proc_noted=<0|1> why=<…>`
+//   （不再打 stack_leaked=1：栈不再是泄漏，是延迟回收）。
 int      task64_kill_proc_force64(void* proc, uint32_t except_tid);
 
 // ==================== 任务统计 / 关键任务（批次 A 后半：从 32 位 task.cpp 搬语义）====================

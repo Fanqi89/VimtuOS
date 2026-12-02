@@ -126,6 +126,49 @@ FLEX_PAGES = {
 </div>
 </body></html>
 """,
+    # 4) 带作者尺寸的色块（v0.12.22 新增，补回 v0.12.21 取证里已经不存在的那一支）：
+    #    判据：**两个色块都必须画成 120x60**，y 相同，x 相差 120（横排一行）。
+    #    这一支是唯一能区分"作者 width/height 被采用"与"被压成 min-content"的夹具：
+    #    inline/style/link 三支的子项是 <div>A</div>（没有 width），
+    #    它们的 min-content == max-content == 9px，压成 9x20 与正确排版无法区分。
+    "inline-box": """<!doctype html>
+<html><head><title>flex box fixture</title></head>
+<body>
+<div style="display:flex">
+  <div style="width:120px;height:60px;background-color:#ff0000">A</div>
+  <div style="width:120px;height:60px;background-color:#00ff00">B</div>
+</div>
+</body></html>
+""",
+    # 5) 同上但容器很窄（200px）：区分"显式 basis 不该被 available 截断"与
+    #    "flex-shrink 正常收缩"。判据：两个 120 宽的子项在 200px 容器里
+    #    各收缩到 100（120+120 -> 200），高度仍是 60，y 相同。
+    "inline-box-narrow": """<!doctype html>
+<html><head><title>flex narrow fixture</title></head>
+<body>
+<div style="display:flex;width:200px">
+  <div style="width:120px;height:60px;background-color:#ff0000">A</div>
+  <div style="width:120px;height:60px;background-color:#00ff00">B</div>
+</div>
+</body></html>
+""",
+    # 6) ★ v0.12.22 隔离实验（一次启动同时测三种路径，用来定位"作者 120 变成 9"的环节）：
+    #    A 红：flex 里用**显式 flex-basis**（flex:0 0 120px）→ 走 basis==SET 那条路
+    #    B 绿：flex 里只有 width:120px（basis==AUTO）→ 走下 b->width 那条路（= inline-box 的同款）
+    #    C 蓝：**不在 flex 里**的普通块 width:120px → 只验 layout_find_dimensions 有没有落 120
+    #    看 [PLOT] rect：谁画成 120 谁那条路是通的。
+    "probe": """<!doctype html>
+<html><head><title>flex probe fixture</title></head>
+<body>
+<div style="display:flex">
+  <div style="flex:0 0 120px;height:60px;background-color:#ff0000">A</div>
+</div>
+<div style="display:flex">
+  <div style="width:120px;height:60px;background-color:#00ff00">B</div>
+</div>
+<div style="width:120px;height:60px;background-color:#0000ff">C</div>
+</body></html>
+""",
 }
 FLEX_CSS = ".row { display: flex; }\n"
 
@@ -425,7 +468,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default=DEFAULT_URL, help="公网/真 URL（默认 %s）" % DEFAULT_URL)
     ap.add_argument("--fixture", default=None, choices=sorted(FLEX_PAGES),
-                    help="跑本地 flex 夹具（inline/style/link）而不是公网 URL")
+                    help="跑本地 flex 夹具（%s；inline-box / inline-box-narrow 是 "
+                         "v0.12.22 新增的\"带作者尺寸\"几何夹具）而不是公网 URL"
+                         % "/".join(sorted(FLEX_PAGES)))
     ap.add_argument("--suite", action="store_true",
                     help="依次取证：bing / example.com / 本地夹具（并按结果升级 style/link 变体）")
     ap.add_argument("--port", type=int, default=8791, help="本地夹具 HTTP 端口（默认 8791）")
