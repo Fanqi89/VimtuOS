@@ -207,13 +207,24 @@ py -3 tests\version64_test.py                                 # 8/8（回归）
 
 ## §5 收尾状态
 
-**未发版**。本单只做实现与实机验收；tag / Release / sha256 由发版轮填。
+**已发版**（2026-12-02）：`tag v0.12.21` = `c0134e61e9d74dc3c0e821e0d8d328d2da0df145`
+（annotated → commit `8280ba49`），GitHub Release **`465646250`**。
+发布产物（`rel_v01221.py` 双向核对全 PASS，旧版 v0.12.20 附件 id/size/digest/updated_at 全等未动）：
+
+| 附件 | 大小 | sha256 |
+|---|---|---|
+| `vimtu64-64.iso` | 98,523,136 B | `886d7065ebd3f42f735465d22af4654ef66166c9b8a865128e2bd3489c5235a9` |
+| `vimtu64-64.img` | 47,749,632 B | `b5bd767bfc54f35b55feef528959fbe7f776439d7a868839d01b6f4394fdef97` |
+
+★ 本版号内含**两轮**：第一轮（真线程 + futex + usermode64 帧加固 + ELF 上限 + flex 计数打点），
+第二轮（协作式杀线程 + 孤儿 reaper + 收尾竞态 + flex 真页取证 + GBK 夹具修复）。第二轮没有升版本号，
+因为它修的是第一轮引入的竞态与隐患，对外仍是同一批能力。
 
 实测数字（`bash build64.sh` EXIT=0，约 11 min）：
 
 | 产物 | 字节 |
 |---|---|
-| `build64/kernel64_os.bin` | **3,708,000**（v0.12.20 是 3,683,152，+24,848；距 4 MiB 介质上限 `KERNEL_MEDIA_MAX_BYTES` 余 **486,304 B**） |
+| `build64/kernel64_os.bin` | **3,716,432**（v0.12.20 是 3,683,152，+33,280；距 4 MiB 介质上限 `KERNEL_MEDIA_MAX_BYTES` 余 **477,872 B**） |
 | `vimtu64-64.iso` | **98,523,136**（ISO 里 `0.12.21` 出现 14 次、`0.12.20` 0 次 = 真重出过） |
 | `vimtu64-64.img` | **47,749,632** |
 | `build64/mt/mtprobe.elf` | **11,848** |
@@ -225,12 +236,13 @@ py -3 tests\version64_test.py                                 # 8/8（回归）
 
 | 测试 | 结果 |
 |---|---|
-| `tests/mt64_test.py` | **24/24 PASS**（本批新增：交替执行 / WAIT-WAKE 对账 / join / exit_group / eagain / 上限 / exit 不退全组 / 无 PANIC） |
+| `tests/mt64_test.py` | **24/24 PASS ×2**（连跑两次，收尾竞态修掉后两次一致） |
+| `tests/appstore64_test.py` | **34/34 PASS ×3**（连跑三次；此前两次红见 §2 第 7 条的同族竞态） |
 | `tests/flock64_test.py` | **18/18 PASS**（flock 退出回收未被线程门控破坏） |
-| `tests/appstore64_test.py` | **34/34 PASS** |
 | `tests/vpm64_test.py` | **14/14 PASS** |
 | `tests/vpm_host_test.py` | **79/79 PASS** |
-| `tests/version64_test.py` | **8/8 PASS** |
+| `tests/version64_test.py` | **8/8 PASS**（串口自报 `VimtuOS 0.12.21 x86_64`） |
+| `tests/https64_test.py` | **22/22 PASS**（GBK 修复顺带验证） |
 
 ---
 
