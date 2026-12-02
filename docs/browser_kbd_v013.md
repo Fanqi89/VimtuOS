@@ -275,3 +275,138 @@ py -3 tests\browserkbd64_test.py --help                             # 列出 --f
 本次验收准备过程：**未运行 `build64.sh`、未启动 QEMU、未改 `user/**`、`kernel/**`、
 `tools/**`、`third_party/**`**（改动只限 `tests/browserkbd64_test.py`（新建）、
 `tests/qemuhelp.py`（尾部追加两个键盘辅助函数）与本节的追加）。
+
+---
+
+## 9. v0.13.1 追加：合成器键盘路由收口 + 表单验收（密码框 / textarea / Tab）
+
+本节是**追加**，不改 §1-§8 的任何冻结口径（R0a..R11c 的 23 条判据原样不动）。
+
+### 9.1 `user/wm/wm.c`：键盘路由只剩内核焦点一条规则
+
+**改之前**（`wm.c:1188-1206`，`⑪ 输入` 分支）：
+
+```c
+if (consumed) { /* 合成器自己处理完了 */ }
+else if (is_key) {                       /* ← 第二套路由规则 */
+    struct WmSlot* best = NULL;
+    for (k...) if (used && (flags & V64_WM_CONTENT))
+        if (!best || slots[k].info.id > best->info.id) best = &slots[k];
+    if (best) { se.surf = best->info.id; se.inside = 1; }
+} else { /* 鼠标命中测试 */ }
+```
+
+**改之后**：
+
+```c
+if (consumed) { /* 合成器自己处理完了 */ }
+else if (is_key) { /* 键盘：不从合成器这里路由（键盘只认内核焦点）。se.surf 保持 0。 */ }
+else { /* 鼠标命中测试（原样保留） */ }
+```
+
+* 键盘归属**只有一条规则 = 内核焦点 pid**（`kernel/input64.cpp:158-163`：KEY_DOWN/KEY_UP 只进
+  `g_ev64_focus64` 那个进程的队列）；`wl_seat_post`（`kernel/wl64.cpp:1464-1474`）是**绕过内核焦点**
+  直接塞目标队列的旁路，只给合成器投**鼠标**（命中测试是它唯一知道的事）。
+* 旧分支的三个问题：① 与内核焦点给出不同答案；② wm 只有在自己持有焦点时才收得到键，
+  而任何客户端一申请焦点就把它抢走 —— 实际几乎永不执行；③ `tests/` 里从来没有"键盘投给
+  最大 id"的断言，等于一条没人验的路。
+* 顺带同步了 `wm.c:1085-1090` 的注释（原来是"wm 不产生键盘事件给谁"，读起来像合器也会投键盘）。
+* 自检（`grep -n is_key user/wm/wm.c`）：`1104` 定义、`1202-1203` "键盘：不从合成器这里路由"、
+  `1217`/`1223` 两条**只为不刷串口**的日志抑制（键盘是外壳的事，打出来会拖死终端重绘）。
+  **没有**任何"自选 surface / 投给最大 id"的代码了。
+
+### 9.2 密码掩码字形：**字模有 U+2022、内核能栅格化**（不改代码；下游 blit 有既有缺陷）
+
+结论：`PASSWORD_REPLACEMENT = "\xe2\x80\xa2"`（U+2022，`third_party/netsurf/desktop/textarea.c:118-119`）
+**能画出来**，不是缺字块。依据链（逐段可查）：
+
+1. 绘制入口：`user/browser/vimtu_canvas.c:318-323` 逐码点 `vimtu_font_utf8_next()` + `vimtu_font_glyph()`。
+2. 非 ASCII 分支：`user/browser/vimtu_font.c:136-150` —— `ucs4` 不在 `WM_TF_FIRST..WM_TF_LAST`
+   （只有 ASCII）就 `cjk_slot_get(ucs4)`，后者发 34 号 `V64_NR_TEXT_RASTER`（`vimtu_font.c:96-125`，
+   调用点 `:114`）；内核回 `w>0` 才认为有字形，否则返回 NULL（那时才会画缺字块）。
+3. 内核侧：`kernel/syscall64.cpp:3806` 先 `font_select(2)`（等宽面），`:3807` 调
+   `font_raster_text64()`；后者经 `glyph_coverage64()`（`kernel/font.cpp:1642-1666`）→
+   `font_resolve_cp()`（`:1164-1166`，**第一顺位就是 cur = face 2**）→ `lru_get_slot()` →
+   `rasterize_glyph()`（`:813-825`，只要求 `contours >= 0`；U+2022 是 **1 条轮廓**，不是复合字形）。
+4. 字模真的在 face 2 里：`_subset_fonts.py:59-63` 的 `CHARS_MONO` 明确含 `•`（U+2022），
+   而 face 2 就是用它子集化出来的 `build/font_mono.ttf`（`_subset_fonts.py:301-303`）。
+   本机用 fontTools 直接读产物核对：`build/font_mono.ttf` 的 cmap 里有 `0x2022` → 字形名
+   `periodcentered`，`numberOfContours=1`，bbox `(172,262)..(328,418)`，`unitsPerEm=1000`、
+   `advance=500`。em=16px 时轮廓约 2.5×2.5 px（antialias 后 bbox 约 5×6 px），**有墨、可见**。
+   对照：`build/font_bahnschrift.ttf` / `font_simhei.ttf` / `font_fallback.ttf` 都**没有** U+2022，
+   所以这条链能画的关键正是"face 2 有它 + `font_select(2)` 把它排在第一顺位"。
+5. 所以 `PASSWORD_REPLACEMENT` **不改**（因此也没有新增 `tools/netsurf_patches/*` 补丁；
+   `third_party/netsurf/**` 本次一个字节都没动）。
+
+★ **重要但不在本轮修复范围**：字形**能栅格化**不代表**浏览器画得对**。`vimtu_font.c:143`
+  把 `cs->w`（= 内核返回的**推进宽度**，U+2022 在 em=16 时是 8）写进了 `out->w`，而 `out->h=24`；
+  `vimtu_canvas.c:272` 用 `rowb = g->w` 当 8-bit 缓冲的行距 —— 但内核是按
+  `stride = VIMTU_CJK_W = 24` 写的（`vimtu_font.c:111-113`、`kernel/syscall64.cpp:3807`）。
+  `out->by = 0` 是对的（缓冲区行 0 = em 顶，`rasterize_glyph()` 已经把字形放在 em 内的 `oy` 行），
+  错的只有**行距**：U+2022 的墨迹（缓冲区行 7..12、列 2..6）被按 8 字节一行去读，会在字身框的
+  第 21~23 行读出两条 5px/2px 的短横 —— **不是缺字块，但也不是圆点**，而且落到基线以下。
+  这条缺陷在 `user/browser/**`（本轮**禁止改**，另一条线在改），所以本轮**只记录**；
+  正确修法是 `out->w` 传 `VIMTU_CJK_W`（行距），把推进宽度只留给 `vimtu_font_advance_cp()`。
+  或者把掩码换成 ASCII `*`（走 4-bit ASCII 字模，没有这个问题）。换 `*` 需要改
+  `third_party/netsurf` 并加补丁，**本轮没有做**：任务给的条件是"确认画不出来（会变缺字块）"，
+  而实测是"有字形、有墨、被下游 blit 画歪"，不属于缺字块。
+
+
+### 9.3 `tests/browserkbd64_test.py`：新增 `form2` 夹具
+
+```html
+<!doctype html><html><head><title>form2</title></head><body>
+<form action="/submitted2" method="get">
+  <input name="u" style="width:300px;height:30px">
+  <input name="p" type="password" style="width:300px;height:30px">
+  <textarea name="t" style="width:400px;height:120px"></textarea>
+  <input type="submit" value="go">
+</form>
+</body></html>
+```
+
+夹具同时把 `/form2`、`/form2.html` 指向它，`/submitted2` 返回 `blank`（无表单，避免
+"提交后又自动填一遍"）；`Fixture.submits2()` 只精确匹配 `/submitted2`（`submits()` 用的是
+`startswith("/submitted")`，会把 2 也算进去，现有判据在 R12 之前跑、语义不动）。
+
+**字段怎么认**（没有黄色背景线索，也不许盲点）：`[PLOT] rect` 只打前 8 笔
+（`user/browser/vimtu_plot.c:218`），所以按**夹具写死的几何**辨认：
+
+| 控件 | 判据 | 选法 |
+|---|---|---|
+| 单行输入框 | 高 12..50、宽 80..800 | 按阅读顺序（先 y 再 x），`u` 是第 1 个、`p` 是第 2 个 |
+| textarea | 高 >= 60、宽 >= 120 | 取面积最大的一块 |
+| 提交按钮 | 背景 `#d9d9d9`（资源 CSS）| 单列备用（本轮提交不靠它） |
+
+同一次绘制里边框/填充的坐标只差 1~2px，按坐标去重。认不出来 → **UNVERIFIED**，绝不退回"点页面中心"。
+
+### 9.4 新增判据（共 7 条）与"没落地时"的行为
+
+| 判据 | 内容 | 依赖缺失/实现没落地时 |
+|---|---|---|
+| **R12a** | 点密码框 → 敲 `secret` → `page key handled=1` >= 3 条 | 认不出两个单行输入框 / 点击没有 `focus page` / 导航失败 → **UNVERIFIED** |
+| **R12b** | 回车 → 宿主收到 `GET /submitted2?…p=secret…`（明文在查询串里是**预期**：GET 不做加密） | 没提交、或提交串里没有 `p=secret` → **UNVERIFIED**（可能是点偏/密码框未实现；不判 FAIL） |
+| **R13a** | textarea 里敲 `ab` → 回车 → **不许**产生新的 `/submitted2` | 认不出 textarea / 点不出 `focus page` / `ab` 没有 handled=1 → **UNVERIFIED** |
+| **R13b** | 回车之后敲 `cd`，仍被同一个页面字段吃掉（2 条 handled=1） | textarea 依赖缺失 → **UNVERIFIED**；R13a 已经提交（页面离开 form2）→ **UNVERIFIED** |
+| **R13c** | 再从**第一个单行输入框**回车提交，`t=` 里出现 `%0A`/`%0D`（换行的 URL 编码） | 提交不了 / 没有 `t=` → **UNVERIFIED**（不点提交按钮：它的矩形常常被 8 笔名额剪掉） |
+| **R14a** | 焦点在地址栏时按**第一次** Tab → 出现 `[BROWSER] tab focus field type=…` | 打点没落地（本仓库当前 grep `tab focus field` = 0 条）→ **UNVERIFIED（rc=2）**，**不判 PASS** |
+| **R14b** | 该打点的 type 是页面首个字段（`u`，text） | 没有打点 → **UNVERIFIED**；打点是 `password`/`textarea` → FAIL（真的落错字段） |
+
+执行顺序上 **R14 复用 R12 的第一次 form2 导航**：`navigate_to()` 成功后焦点会回到地址栏
+（`reason=nav`），这正是"地址栏里第一次 Tab"的天然前提，且省掉一次十几秒的导航。R13 再导航一次。
+
+### 9.5 自检（**未启动 QEMU**）
+
+```
+py -3 -m py_compile tests\browserkbd64_test.py         # OK
+py -3 tests\browserkbd64_test.py --help                # OK（--fixture 现在多一个 form2）
+clang <build64.sh 的 EVSHM_UCFLAGS> -c user/wm/wm.c    # 0 error（1 条既有的 unused-function 警告：wm_blit_rect）
+```
+
+宿主侧离线自检（不进仓库）：夹具 `/form2`/`/submitted2` 往返、`submits2()` 精确匹配、
+字段辨认（竖排与同一行两种排版 + 边框/填充去重）、基线切片（旧页 rect 不混入）、
+`RE_TAB_FIELD` 与 `p=secret`/`t=` 正则 —— 全部通过。
+
+★ 本次改动范围与纪律：**未运行 `build64.sh`、未启动 QEMU**；只改了
+`user/wm/wm.c`、`tests/browserkbd64_test.py`、本文件（追加）。
+`kernel/**`、`user/browser/**`、`tools/**`、`third_party/**` 一个字节都没动。

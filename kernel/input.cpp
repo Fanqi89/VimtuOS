@@ -222,6 +222,10 @@ static void kbd_process_scancode(uint8_t sc) {
         else if (sc == 0x49) kbd_push((uint8_t)KBD_KEY_PAGEUP);    // ★ P2：PageUp（日历切年）
         else if (sc == 0x51) kbd_push((uint8_t)KBD_KEY_PAGEDOWN);  // ★ P2：PageDown（日历切年）
         else if (sc == 0x53) kbd_push((uint8_t)KBD_KEY_DELETE);  // ★ 批次 J：Delete（E0 53）
+        else if (sc == 0x47) kbd_push((uint8_t)KBD_KEY_HOME);   // ★ 阶段一：Home（E0 47）
+        else if (sc == 0x4F) kbd_push((uint8_t)KBD_KEY_END);    // ★ 阶段一：End（E0 4F）
+        // ★ Insert（E0 52）**故意不送**：0xF0..0xF4 被 explorer64/theme64 当字符用，
+        //   剩下的空位只有 0xF5/0xF6（已给 Home/End）。宁可不送，也不占字符位。
         return;
     }
 

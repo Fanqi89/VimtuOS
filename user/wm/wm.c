@@ -1082,11 +1082,12 @@ int main(void) {
             slots[i].prev_h = (int)slots[i].info.h;
         }
 
-        /* ---- ⑪ 输入：input_poll 收事件 -> 拖动 / 用户态命中测试 -> wl_seat_post ---- */
+        /* ---- ⑪ 输入：input_poll 收事件 -> 拖动 / 用户态命中测试 -> wl_seat_post（**只投鼠标**）---- */
         /* ★ 关键（实测踩到）：**一个 surface 都没有时不收输入**。否则 wm 会把宿主敲键盘产生的
          *   每一个 KeyDown/KeyUp 都读走并打一行 → ring0 终端每行都要重绘（1280x800 在 TCG 下
          *   ~0.9 s/次）→ 整个客户机掉到 1~3 fps → 夹具那边的光标闭环反馈直接卡死几十秒。
-         *   "没有窗口可路由"时收输入本来也没有任何用处（wm 不产生键盘事件给谁）。 */
+         *   "没有窗口可路由"时收输入本来也没有任何用处：键盘**不由 wm 路由**（归属规则见下面的
+         *   键盘分支注释），鼠标也没有可命中的窗口。 */
         if (n_used > 0)
         {
             struct Ev64Event raw[WM_EV_MAX];
@@ -1186,15 +1187,20 @@ int main(void) {
                     }
 
                     /* 事件照旧投回客户端（拖动期间也投：客户端的按钮判定只看 UP 落在哪）。
-                     * ★ v0.11.2：标题栏按钮那一下已经被合成器吃掉（consumed），不再投。 */
+                     * ★ v0.11.2：标题栏按钮那一下已经被合成器吃掉（consumed），不再投。
+                     * ★ v0.13.x：**键盘归属只有一条规则 = 内核焦点 pid**
+                     *   （kernel/input64.cpp:158-163：键盘只进 g_ev64_focus64 那个进程的队列）。
+                     *   合成器**不再自选** surface：旧代码在这里按"id 最大的 content surface"挑一个，
+                     *   再经 wl_seat_post（kernel/wl64.cpp:1464-1474）**绕过内核焦点**直接塞进目标
+                     *   队列 —— 那是第二套路由规则，与内核焦点给出的答案可能不同；而且 wm 只有在
+                     *   自己持有焦点时才收得到键，任何客户端一申请焦点就把它抢走，所以那条分支
+                     *   实际几乎永不执行（tests/ 里也没有"键盘投给最大 id"的断言）。
+                     *   现在：键盘事件到这里只"读过就丢"——不指定 surf、不 post、不打日志。
+                     *   wl_seat_post 只给合成器投**鼠标**（命中测试是它唯一知道的事）。 */
                     if (consumed) {
                         /* 合成器自己处理完了 */
                     } else if (is_key) {
-                        struct WmSlot* best = NULL;
-                        for (int k = 0; k < WM_MAX_SURF; k++)
-                            if (slots[k].used && (slots[k].info.flags & V64_WM_CONTENT))
-                                if (!best || slots[k].info.id > best->info.id) best = &slots[k];
-                        if (best) { se.surf = best->info.id; se.inside = 1; }
+                        /* 键盘：不从合成器这里路由（见上，键盘只认内核焦点）。se.surf 保持 0。 */
                     } else {
                         struct WmSlot* hs = wm_hit(slots, raw[i].x, raw[i].y);
                         if (hs) {

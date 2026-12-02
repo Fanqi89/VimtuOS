@@ -58,6 +58,7 @@
 #include "utils/nsurl.h"
 
 #include "html/box.h"          /* struct box（统计 boxes= 用） */
+#include "html/form_internal.h"   /* ★ 阶段一：struct form_control 的完整定义（box->gadget->type） */
 
 #include "vimtu_abi.h"
 #include "vimtu_app.h"
@@ -84,12 +85,18 @@
  *   只能靠 mods 区分 —— 没有它就没法从页面焦点切回地址栏。 */
 #define EV_MOD_SHIFT 0x1u
 
-/* ★ v0.13：内核特殊键码（kernel/input.h:26-30，与 NAV_* 同一约定，落在 0xF7..0xFA）。
+/* ★ v0.13：内核特殊键码（kernel/input.h:26-38，与 NAV_* 同一约定，整段现在落在 0xF5..0xFA）。
  *   PageUp/PageDown/Delete 只有 E0 扩展键才有，映射成这三个码后由 map_key() 翻成
  *   NetSurf 的 NS_KEY_PAGE_UP / NS_KEY_PAGE_DOWN / NS_KEY_DELETE_RIGHT。
- *   注意 Home/End（E0 47 / E0 4F）**内核没有映射**（kernel/input.cpp:218-226 只特判了
- *   0x49/0x51/0x53），所以前端拿不到、也就不能假装能处理 —— NS_KEY_LINE_START/LINE_END
- *   留着不用。 */
+ * ★ 阶段一·键盘死角：Home/End（E0 47 / E0 4F）**内核现在会送了**（kernel/input.cpp 的 E0 分支
+ *   -> KBD_KEY_HOME 0xF6 / KBD_KEY_END 0xF5），所以前端可以把它们翻成 NS_KEY_LINE_START /
+ *   NS_KEY_LINE_END（map_key），地址栏也按插入点语义吃它们（addr_key）。
+ *   为什么这里还是抄一份值：内核头进不了用户态编译单元（-nostdinc + 不同 ABI），本文件一直沿用
+ *   "抄一份 + 注释交叉引用"的老口径；权威定义在 kernel/input.h，SDK 口径是
+ *   user/lib/vimtu64.h 的 V64_KEY_HOME / V64_KEY_END（同值，别的 app 请用那两个名字）。
+ *   Insert（E0 52）内核**不送**（0xF0..0xF4 被内核当字符用，没空位），这里也就不定义。 */
+#define KBD_KEY_END      0xF5u
+#define KBD_KEY_HOME     0xF6u
 #define KBD_KEY_PAGEDOWN 0xF7u
 #define KBD_KEY_PAGEUP   0xF8u
 #define KBD_KEY_F2       0xF9u
@@ -101,6 +108,10 @@ extern struct netsurf_table *guit;
 /* 手写原型：避免把 libdom 的头整条拖进来（html_save.h 里还有 dom_document 签名） */
 struct hlcache_handle;
 struct box *html_get_box_tree(struct hlcache_handle *h);
+/* ★ 阶段一：box_coords 也是 core 导出的（content/handlers/html/box_inspect.c:549，声明在
+ *   html/box_inspect.h —— 但那个头会拖 css/lwc，所以照上面的口径在这里手写原型）。
+ *   语义：沿父链把 box->x/box->y 累加成**文档绝对坐标**（内部已扣掉各层 overflow 滚动量）。 */
+void box_coords(struct box *box, int *x, int *y);
 
 /* 滚轮一格滚多少像素（NetSurf 的 dy>0 = 向上/远离用户） */
 #define WHEEL_STEP 48
@@ -212,16 +223,19 @@ static void vimtu_start_c(uint64_t *sp)
  * 这是"点击落在哪个链接上"唯一需要的一次坐标换算，写在一处，别散到三处去。 */
 static void handle_page_pointer(int x, int y, browser_mouse_state state, bool click)
 {
+    /* ★ v0.14：指针事件只喂**激活 Tab**（挂起的 Tab 收不到鼠标，这是"悬挂"的一半语义） */
+    struct gui_window *gw = g_app.active;
+    struct browser_window *bw = (gw != NULL) ? gw->bw : NULL;
     int scrollx = 0;
     int scrolly = 0;
     int docx;
     int docy;
 
-    if (g_app.win != NULL && guit != NULL && guit->window != NULL &&
+    if (gw != NULL && guit != NULL && guit->window != NULL &&
         guit->window->get_scroll != NULL) {
-        (void)guit->window->get_scroll(g_app.win, &scrollx, &scrolly);
+        (void)guit->window->get_scroll(gw, &scrollx, &scrolly);
     }
-    if (g_app.bw == NULL) {
+    if (bw == NULL) {
         return;
     }
 
@@ -229,9 +243,9 @@ static void handle_page_pointer(int x, int y, browser_mouse_state state, bool cl
     docy = (y - VIMTU_PAGE_Y) + scrolly;
 
     if (click) {
-        browser_window_mouse_click(g_app.bw, state, docx, docy);
+        browser_window_mouse_click(bw, state, docx, docy);
     } else {
-        browser_window_mouse_track(g_app.bw, state, docx, docy);
+        browser_window_mouse_track(bw, state, docx, docy);
     }
 }
 
@@ -243,7 +257,9 @@ static bool navigate_to(struct browser_window *bw, const char *url_str);
  *   枚举名逐个对过那个头文件，不猜：NS_KEY_NL=10、NS_KEY_TAB=9、NS_KEY_CR=13、
  *   NS_KEY_ESCAPE=27、NS_KEY_DELETE_LEFT=8、NS_KEY_DELETE_RIGHT=127、
  *   NS_KEY_PAGE_UP=136、NS_KEY_PAGE_DOWN=137（按 128 起的顺序数出来的）。
- *   没接 Home/End：内核根本没把它们送出来（见 KBD_KEY_* 段的注释）。 */
+ * ★ 阶段一·键盘死角：接上 Home/End（内核现在会送 KBD_KEY_HOME 0xF6 / KBD_KEY_END 0xF5）——
+ *   NS_KEY_LINE_START=128、NS_KEY_LINE_END=129（keypress.h:57-58，紧接 DELETE_RIGHT 之后）。
+ *   注意 Shift+Tab 是另一条路：0x09 + Shift 位由调用方直接送 NS_KEY_SHIFT_TAB（map_key 看不到 mods）。 */
 static uint32_t map_key(uint32_t code)
 {
     switch (code) {
@@ -261,6 +277,10 @@ static uint32_t map_key(uint32_t code)
         return NS_KEY_PAGE_DOWN;
     case KBD_KEY_DELETE:
         return NS_KEY_DELETE_RIGHT;
+    case KBD_KEY_HOME:
+        return NS_KEY_LINE_START;
+    case KBD_KEY_END:
+        return NS_KEY_LINE_END;
     case 0x0Au:
         return NS_KEY_NL;
     case 0x0Du:
@@ -282,24 +302,33 @@ static uint32_t map_key(uint32_t code)
 
 void vimtu_focus_set(enum vimtu_focus f, const char *reason)
 {
+    /* ★ v0.14：焦点是**每窗口**的（每个 Tab 自己记着上一次焦点在谁身上），
+     *   所以这里只改激活 Tab 的那一份；g_app 里已经没有 focus 了。 */
+    struct gui_window *gw = g_app.active;
 
-    g_app.focus = f;
-    /* url_editing 降级为派生量：**全程序唯一的写入点就在这里**（原来散在 shell/main 三处） */
-    g_app.url_editing = (f == VIMTU_FOCUS_ADDR);
-    if (f == VIMTU_FOCUS_ADDR) {
-        /* 进地址栏（也含"本来就在地址栏又点了一下"）：下一个字符清掉旧 URL，
-         * 像 Edge 的"全选"；并把"用户动过字"的真值复位。
-         * ★ 注意启动路径：g_app 是零初始化的，focus 一开始就等于 VIMTU_FOCUS_ADDR，
-         *   所以这里**不能**只在"状态发生变化"时做 —— 否则启动后第一次打字会把
-         *   地址栏里已有的 URL（set_url 写进来的）当成前缀，敲出来的 URL 就多了一段。 */
-        g_app.url_fresh = true;
-        g_app.addr_dirty = false;
+    if (gw != NULL) {
+        gw->focus = f;
+        /* url_editing 降级为派生量：**唯一的写入点就在这里** */
+        gw->url_editing = (f == VIMTU_FOCUS_ADDR);
+        if (f == VIMTU_FOCUS_ADDR) {
+            /* 进地址栏（也含"本来就在地址栏又点了一下"）：下一个字符清掉旧 URL，
+             * 像 Edge 的"全选"；并把"用户动过字"的真值复位。
+             * ★ 注意启动路径：gui_window 是 calloc 出来的，focus 一开始就等于
+             *   VIMTU_FOCUS_ADDR，所以这里**不能**只在"状态发生变化"时做 ——
+             *   否则启动后第一次打字会把地址栏里已有的 URL 当成前缀。 */
+            gw->url_fresh = true;
+            gw->addr_dirty = false;
+            /* 进地址栏时插入点落到末尾（url_fresh 的真值语义是"全选"）。 */
+            gw->addr_caret = strlen(gw->url);
+        }
     }
     /* ★ 契约行：[BROWSER] focus addr|page reason=... （每次迁移都打，测试按它判焦点） */
     vimtu_log("[BROWSER] focus %s reason=%s\n",
               (f == VIMTU_FOCUS_ADDR) ? "addr" : "page",
               (reason != NULL) ? reason : "?");
-    g_app.need_paint = true;
+    if (gw != NULL) {
+        g_app.need_paint = true;
+    }
 }
 
 /* ---- 窗口在屏幕上的原点（page rect 打点用）----
@@ -361,79 +390,234 @@ static void request_kbd_focus(const char *reason)
 }
 
 /* ---- 地址栏吃键（FOCUS_ADDR 的唯一输入口）----
- * 行为与 v0.12.6 一致：可打印 ASCII 插入、退格删尾、回车导航、Esc 收尾；
- * 只多了契约打点与 addr_dirty（"用户真的动过字"的真值，给 set_url 用）。 */
+ * ★ 阶段一·键盘死角：从"末尾插 / 末尾退格"改成**插入点（caret）语义**。
+ *   状态只有 g_app.addr_caret（0..strlen(url)），且**只有这个函数写它**；
+ *   读它的地方（vimtu_shell.c 画光标竖线）必须先按 strlen 夹一次 —— 因为
+ *   vimtu_table.c 的 set_url() 会绕开这里直接改写 g_app.url。
+ *
+ *   键 -> 动作（一张表看懂，改的时候别只改一半）：
+ *     可打印 ASCII    在 caret 处插入，caret++；url_fresh 为真时先清空 url 并把 caret 归 0
+ *     0x08 / 0x7F     退格：删 caret-1（仅 caret>0），caret--
+ *     KBD_KEY_DELETE  删 caret 处那个字符（仅 caret<len），caret 不动
+ *     NAV_LEFT/RIGHT  caret ∓1，夹在 [0, len]（不换行、不跳词）
+ *     KBD_KEY_HOME    caret = 0
+ *     KBD_KEY_END     caret = len
+ *     0x0D / 0x0A     回车导航（行为不变；导航成功后 caret 落到新 URL 末尾）
+ *     0x1B            Esc 退出编辑（行为不变，文本与 caret 都不动）
+ *     其它键          不动作，但仍然算被地址栏吃掉（照打 [BROWSER] addr key 契约行）
+ *   ★ url_fresh 的清理口径：**任何移动/删除键都把它置 false**（统一由 moved 标志收口），
+ *     否则"按了 Home 之后敲第一个字符"会把整条 URL 清空。可打印分支自己先消费它。
+ *   ★ 打点格式一个字都没改：[BROWSER] addr key code=0x%02X len=%d url=%s（tests 按它计步）。 */
 static void addr_key(uint32_t code)
 {
-    size_t n = strlen(g_app.url);
+    /* ★ v0.14：地址栏文本/插入点/url_fresh/addr_dirty 全是**激活 Tab 的**
+     *   （每个 Tab 有自己的 url[512]）。挂起的 Tab 根本走不到这里 —— 键盘只喂 active。 */
+    struct gui_window *gw = g_app.active;
+    size_t n;
+    size_t caret;
+    bool moved = false;                               /* 这一键动过 caret？-> 清 url_fresh */
+
+    if (gw == NULL) {
+        vimtu_log("[BROWSER] addr key code=0x%02X no-active-tab\n", (unsigned)code);
+        return;
+    }
+    n = strlen(gw->url);
+    caret = gw->addr_caret;
+    if (caret > n) {                                  /* 兜底：set_url 可能绕开这里改写 url */
+        caret = n;
+    }
 
     if (code == 0x1Bu) {                              /* Esc：结束本次编辑（焦点仍在地址栏） */
         vimtu_log("[BROWSER] address edit cancel\n");
         /* 文本保持不动（像 Edge 的"退出编辑"），也不重新进地址栏：
-         * 所以这里**不调** vimtu_focus_set()（那会把 url_fresh 置真 -> 下一个字符清空 URL）。 */
-        g_app.addr_dirty = false;
-        g_app.url_fresh = false;
+         * 所以这里**不调** vimtu_focus_set()（那会把 url_fresh 置真 -> 下一个字符清空 URL）。
+         * caret 也不动（Esc 不改文本）—— 越界的兜底由函数末尾统一做。 */
+        gw->addr_dirty = false;
+        gw->url_fresh = false;
     } else if (code == 0x0Du || code == 0x0Au) {      /* 回车：发起导航 */
         char target[600];
 
-        g_app.url_fresh = false;
+        gw->url_fresh = false;
         /* 没写协议就补 https://（真浏览器都这么干；不然 nsurl 会判非法 URL） */
-        if (n > 0 && strstr(g_app.url, "://") == NULL) {
-            snprintf(target, sizeof(target), "https://%s", g_app.url);
+        if (n > 0 && strstr(gw->url, "://") == NULL) {
+            snprintf(target, sizeof(target), "https://%s", gw->url);
         } else {
-            snprintf(target, sizeof(target), "%s", g_app.url);
+            snprintf(target, sizeof(target), "%s", gw->url);
         }
         if (n == 0) {
             vimtu_log("[BROWSER] address nav empty ignored\n");
         } else {
             /* ★ 契约行：[BROWSER] addr nav url=%s —— "地址栏回车发起了导航" */
             vimtu_log("[BROWSER] addr nav url=%s\n", target);
-            if (g_app.bw != NULL && navigate_to(g_app.bw, target)) {
-                snprintf(g_app.url, sizeof(g_app.url), "%s", target);
-                g_app.addr_dirty = false;
+            if (gw->bw != NULL && navigate_to(gw->bw, target)) {
+                snprintf(gw->url, sizeof(gw->url), "%s", target);
+                gw->addr_dirty = false;
+                /* url 换了一整条，插入点落到末尾（下一次编辑从这里接着打） */
+                caret = strlen(gw->url);
                 /* 焦点回到地址栏（reason=nav）由 navigate_to() 统一做，见那边的注释 */
             } else {
                 vimtu_log("[BROWSER] address nav FAILED url=%s\n", target);
             }
         }
-    } else if (code == 0x08u || code == 0x7Fu) {      /* 退格 */
-        if (n > 0) {
-            g_app.url[n - 1] = '\0';
-            g_app.addr_dirty = true;
+    } else if (code == KBD_KEY_HOME) {                /* Home -> 行首 */
+        caret = 0;
+        moved = true;
+    } else if (code == KBD_KEY_END) {                 /* End -> 行尾 */
+        caret = n;
+        moved = true;
+    } else if (code == NAV_LEFT) {                    /* 左移一格 */
+        if (caret > 0) {
+            caret--;
         }
-    } else if (code >= 0x20u && code < 0x7Fu) {       /* 可打印 ASCII */
-        if (g_app.url_fresh) {                        /* 第一个字符：清掉旧 URL */
-            g_app.url_fresh = false;
-            g_app.url[0] = '\0';
+        moved = true;
+    } else if (code == NAV_RIGHT) {                   /* 右移一格 */
+        if (caret < n) {
+            caret++;
+        }
+        moved = true;
+    } else if (code == KBD_KEY_DELETE) {              /* Delete 删 caret 处字符 */
+        if (caret < n) {
+            /* 连同结尾 '\0' 一起往前搬：n - caret 字节正好覆盖 [caret+1, n] */
+            memmove(&gw->url[caret], &gw->url[caret + 1], n - caret);
+            n--;
+            gw->addr_dirty = true;
+        }
+        moved = true;
+    } else if (code == 0x08u || code == 0x7Fu) {      /* 退格：删 caret 前面那个字符 */
+        if (caret > 0) {
+            /* 从 caret 起（含 '\0'）搬到 caret-1：长度 = n - caret + 1 */
+            memmove(&gw->url[caret - 1], &gw->url[caret], n - caret + 1);
+            caret--;
+            n--;
+            gw->addr_dirty = true;
+        }
+        moved = true;
+    } else if (code >= 0x20u && code < 0x7Fu) {       /* 可打印 ASCII：插到 caret 处 */
+        if (gw->url_fresh) {                          /* 第一个字符：清掉旧 URL（caret 一起归 0） */
+            gw->url_fresh = false;
+            gw->url[0] = '\0';
             n = 0;
+            caret = 0;
         }
-        if (n + 1 < sizeof(g_app.url)) {
-            g_app.url[n] = (char)code;
-            g_app.url[n + 1] = '\0';
-            g_app.addr_dirty = true;
+        if (n + 1 < sizeof(gw->url)) {
+            /* 从 caret 起（含 '\0'）后移一格：长度 = n - caret + 1 */
+            memmove(&gw->url[caret + 1], &gw->url[caret], n - caret + 1);
+            gw->url[caret] = (char)code;
+            caret++;
+            n++;
+            gw->addr_dirty = true;
         } else {
             /* ★ v0.12.15：缓冲区满了必须留证据，不能静默丢弃 */
             vimtu_log("[BROWSER] address key drop full len=%u\n", (unsigned)n);
         }
     }
-    /* 其它键（方向键/PageUp/Delete/F2…）在地址栏里不做动作，但**仍然算被地址栏吃掉**，
+    if (moved) {
+        /* ★ 关键一行：动过插入点就不再是"刚进地址栏"，否则下一个字符会把 URL 清空 */
+        gw->url_fresh = false;
+    }
+    if (caret > strlen(gw->url)) {                    /* 兜底：任何分支都不许把 caret 送出边界 */
+        caret = strlen(gw->url);
+    }
+    gw->addr_caret = caret;
+    /* 其它键（PageUp/F2/上下方向键…）在地址栏里不做动作，但**仍然算被地址栏吃掉**，
      * 下面这一行照打 —— 否则"按了键却没有任何 [BROWSER] 行"就没法判案。 */
     g_app.need_paint = true;
     /* ★ 契约行：[BROWSER] addr key code=0x%02X len=%d url=%s（每次吃键后打） */
     vimtu_log("[BROWSER] addr key code=0x%02X len=%d url=%s\n",
-              (unsigned)code, (int)strlen(g_app.url), g_app.url);
+              (unsigned)code, (int)strlen(gw->url), gw->url);
+}
+
+/* ---- ★ 阶段一·键盘死角：Tab 进网页首个输入框 -------------------------------
+ * 为什么必须在前端补：核心的"字段间跳转"只存在于 box_textarea_keypress
+ *   （third_party/netsurf/content/handlers/html/box_textarea.c:73 / :94），而它要求焦点
+ *   **已经**在某个 textbox/textarea 上；文档焦点下 html_keypress 的 default 分支
+ *   （interaction.c:1582-1605）没有 TAB case -> browser_window_key_press(TAB) 返回 false，
+ *   键盘就停在页面外面，永远进不了第一个输入框。
+ * 做法：遍历盒子树找第一个**有实际宽高**的文本类 gadget，用 core 已导出的 box_coords()
+ *   把相对坐标累加成文档绝对坐标，再合成一次左键点击 —— 焦点/caret/选区全走核心已有的
+ *   mouse_click 路径（browser_window.c:2098 -> content_mouse_action），不新增 third_party 依赖。
+ * 判据（type 取值见 content/handlers/html/form_internal.h:47-60）：
+ *   GADGET_TEXTBOX / GADGET_PASSWORD / GADGET_TEXTAREA —— 只有这三类吃键盘字符。 */
+static struct box *first_text_gadget_box(struct box *b)
+{
+    while (b != NULL) {
+        if (b->gadget != NULL && b->width > 0 && b->height > 0) {
+            const int t = (int)b->gadget->type;
+
+            if (t == GADGET_TEXTBOX || t == GADGET_PASSWORD || t == GADGET_TEXTAREA) {
+                return b;
+            }
+        }
+        if (b->children != NULL) {
+            struct box *found = first_text_gadget_box(b->children);
+
+            if (found != NULL) {
+                return found;                  /* 深度优先先左后右 = 文档顺序，第一个即"首个字段" */
+            }
+        }
+        b = b->next;
+    }
+    return NULL;
+}
+
+/* 把焦点交给网页里的第一个输入框。返回 true = 真的点到某个字段了。 */
+static bool tab_focus_first_field(void)
+{
+    /* ★ v0.14：只作用于**激活 Tab**（挂起 Tab 不接收键盘，也就不该给它找字段） */
+    struct gui_window *gw = g_app.active;
+    struct browser_window *bw = (gw != NULL) ? gw->bw : NULL;
+    struct hlcache_handle *h;
+    struct box *root;
+    struct box *target;
+    int x = 0;
+    int y = 0;
+
+    if (bw == NULL) {
+        return false;
+    }
+    h = browser_window_get_content(bw);
+    if (h == NULL || content_get_type(h) != CONTENT_HTML) {
+        /* 非 HTML（图片/纯文本）没有盒子树，html_get_box_tree 会硬转会得到野指针 */
+        vimtu_log("[BROWSER] tab focus field none type=%d\n",
+                  (h != NULL) ? (int)content_get_type(h) : -1);
+        return false;
+    }
+    root = html_get_box_tree(h);
+    target = (root != NULL) ? first_text_gadget_box(root) : NULL;
+    if (target == NULL) {
+        vimtu_log("[BROWSER] tab focus field none\n");
+        return false;
+    }
+    box_coords(target, &x, &y);            /* 文档绝对坐标（已扣掉 overflow 滚动量） */
+    /* ★ 新打点（格式自定，可 grep）：type = form_control_type，x/y = 点击点在文档坐标里 */
+    vimtu_log("[BROWSER] tab focus field type=%d x=%d y=%d\n",
+              (int)target->gadget->type, x, y);
+    /* ★ 顺序必须是 PRESS_1 -> CLICK_1（= 真鼠标的 down + up）：
+     *   caret 只在 PRESS_1 分支里放（desktop/textarea.c:3112-3122 textarea_set_caret_internal），
+     *   而"焦点真的到了这个字段"这件事是 textarea 的 caret 回调做的
+     *   （content/handlers/html/box_textarea.c:226-244 TEXTAREA_MSG_CARET_UPDATE ->
+     *    html_set_focus(HTML_FOCUS_TEXTAREA)；interaction.c:1575 就是靠它把按键转进字段）。
+     *   只发 CLICK_1 的话 textarea 里没有任何分支接（它会变成一次"空点"，焦点还是文档）。
+     *   +2/+2 = 落到边框/内边距里面，别正好压在边线上（与用户手点框内的效果一致）。 */
+    browser_window_mouse_click(bw, BROWSER_MOUSE_PRESS_1, x + 2, y + 2);
+    browser_window_mouse_click(bw, BROWSER_MOUSE_CLICK_1, x + 2, y + 2);
+    g_app.need_paint = true;
+    return true;
 }
 
 /* ---- 页面吃键（FOCUS_PAGE 的唯一输入口）----
  * 转给核心：browser_window_key_press -> desktop/textinput.c -> html_keypress()
- *   -> box_textarea_keypress()（回车在里面会自动 form_submit()）。 */
-static void page_key(uint32_t code)
+ *   -> box_textarea_keypress()（回车在里面会自动 form_submit()）。
+ * ★ 阶段一：返回 handled（老版本是 void），Tab / Shift+Tab 的路由要拿它当判据。 */
+static bool page_key_mapped(uint32_t code, uint32_t mapped)
 {
+    /* ★ v0.14：**页面吃键只喂激活 Tab**。挂起 Tab 的 browser_window_key_press 一次都不会被
+     *   调用（这就是"非激活 Tab 不接收键盘"的实现点；验收的 T8 靠它判）。 */
+    struct gui_window *gw = g_app.active;
     bool handled = false;
-    const uint32_t mapped = map_key(code);
 
-    if (g_app.bw != NULL) {
-        handled = browser_window_key_press(g_app.bw, mapped);
+    if (gw != NULL && gw->bw != NULL) {
+        handled = browser_window_key_press(gw->bw, mapped);
     }
     /* ★ 契约行：[BROWSER] page key code=0x%02X handled=%d
      *   code 打的是**内核送来的原始键码**（可与 kernel/input.cpp 的映射表逐条对账），
@@ -443,6 +627,12 @@ static void page_key(uint32_t code)
     if (handled) {
         g_app.need_paint = true;
     }
+    return handled;
+}
+
+static bool page_key(uint32_t code)
+{
+    return page_key_mapped(code, map_key(code));
 }
 
 /* ---- 竖直滚动条：鼠标位置 -> 滚动位置 -------------------------------
@@ -451,14 +641,15 @@ static void page_key(uint32_t code)
  * 保证"看到 thumb 在哪，拖到哪就滚到哪"。 */
 static void sb_drag_to(int mouse_y)
 {
+    struct gui_window *gw = g_app.active;
     int ew = 0;
     int eh = VIMTU_PAGE_H;
     struct rect r;
 
-    if (g_app.bw == NULL) {
+    if (gw == NULL || gw->bw == NULL) {
         return;
     }
-    if (browser_window_get_extents(g_app.bw, true, &ew, &eh) != NSERROR_OK) {
+    if (browser_window_get_extents(gw->bw, true, &ew, &eh) != NSERROR_OK) {
         return;
     }
     r.x0 = 0;
@@ -466,16 +657,16 @@ static void sb_drag_to(int mouse_y)
     r.x1 = 0;
     r.y1 = r.y0;
     if (guit != NULL && guit->window != NULL && guit->window->set_scroll != NULL) {
-        (void)guit->window->set_scroll(g_app.win, &r);
+        (void)guit->window->set_scroll(gw, &r);
     }
     g_app.need_paint = true;
 }
 
 static void handle_seat_event(const struct Wl64SeatEvent *se)
 {
+    struct gui_window *agw;
     int x;
     int y;
-
     if (se->surf == 0 || se->inside == 0) {
         return;                       /* 指针不在我们这扇窗口上（键事件靠 wl64_kbd_surface64 兜底，
                                        * kernel/wl64.cpp:1186-1189 会给它填上我们的 surface，
@@ -498,10 +689,11 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
         /* ★ v0.13：指针真的落在自己窗口上 -> 这时候才值得申请键盘焦点
          *   （内核 input64.cpp:142-156 也正是在 MOUSE_DOWN 上迁移焦点）。 */
         request_kbd_focus("click");
-        if (y >= VIMTU_PAGE_Y && x >= VIMTU_PAGE_W - VIMTU_SB_W) {
+        if (y >= VIMTU_PAGE_Y && x >= VIMTU_PAGE_W - VIMTU_SB_W &&
+            g_app.active != NULL) {
             /* 滚动条按下：立刻跳到该位置（像 Windows/macOS 的"跳到此处"） */
             vimtu_focus_set(VIMTU_FOCUS_PAGE, "click-page");   /* 滚动条属于页面区 */
-            g_app.sb_drag = true;
+            g_app.active->sb_drag = true;
             sb_drag_to(y);
             vimtu_log("[BROWSER] scrollbar press x=%d y=%d\n", x, y);
             break;
@@ -511,7 +703,7 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
              *   （核心要靠这次点击把 caret 放进 <input>/<textarea>：
              *    interaction.c:927-958 textarea_mouse_action() -> html_set_focus）。 */
             vimtu_focus_set(VIMTU_FOCUS_PAGE, "click-page");
-            if (g_app.bw != NULL) {
+            if (vimtu_active_bw() != NULL) {
                 handle_page_pointer(x, y, BROWSER_MOUSE_PRESS_1, true);
             }
         } else {
@@ -522,24 +714,24 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
         break;
 
     case EV_MOUSE_UP:
-        if (g_app.sb_drag) {
-            g_app.sb_drag = false;
+        if (g_app.active != NULL && g_app.active->sb_drag) {
+            g_app.active->sb_drag = false;
             vimtu_log("[BROWSER] scrollbar release\n");
             break;
         }
-        if (y >= VIMTU_PAGE_Y && g_app.bw != NULL) {
+        if (y >= VIMTU_PAGE_Y && vimtu_active_bw() != NULL) {
             handle_page_pointer(x, y, BROWSER_MOUSE_CLICK_1, true);
             g_app.need_paint = true;
         }
         break;
 
     case EV_MOUSE_MOVE:
-        if (g_app.sb_drag) {
+        if (g_app.active != NULL && g_app.active->sb_drag) {
             sb_drag_to(y);
             break;
         }
         if (y >= VIMTU_PAGE_Y) {
-            if (g_app.bw != NULL) {
+            if (vimtu_active_bw() != NULL) {
                 handle_page_pointer(x, y, BROWSER_MOUSE_HOVER, false);
             }
         } else {
@@ -548,21 +740,25 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
         break;
 
     case EV_WHEEL: {
+        struct browser_window *wbw;
         int scrollx = 0;
         int scrolly = 0;
         int maxy;
         int extent_h = VIMTU_PAGE_H;
 
-        if (g_app.win == NULL) {
+        /* ★ v0.14：滚轮只滚**激活 Tab**（挂起 Tab 的 scroll 不动） */
+        agw = g_app.active;
+        wbw = (agw != NULL) ? agw->bw : NULL;
+        if (agw == NULL) {
             break;
         }
         if (guit != NULL && guit->window != NULL && guit->window->get_scroll != NULL) {
-            (void)guit->window->get_scroll(g_app.win, &scrollx, &scrolly);
+            (void)guit->window->get_scroll(agw, &scrollx, &scrolly);
         }
         /* browser_window_get_extents 给的是内容总高，用它夹住滚动范围 */
-        if (g_app.bw != NULL) {
+        if (wbw != NULL) {
             int ew = 0;
-            if (browser_window_get_extents(g_app.bw, true, &ew, &extent_h) != NSERROR_OK) {
+            if (browser_window_get_extents(wbw, true, &ew, &extent_h) != NSERROR_OK) {
                 extent_h = VIMTU_PAGE_H;
             }
         }
@@ -587,7 +783,7 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
             r.x1 = scrollx;
             r.y1 = scrolly;
             if (guit != NULL && guit->window != NULL && guit->window->set_scroll != NULL) {
-                (void)guit->window->set_scroll(g_app.win, &r);
+                (void)guit->window->set_scroll(agw, &r);
             }
         }
         g_app.need_paint = true;
@@ -597,39 +793,65 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
     case EV_KEY_DOWN: {
         const uint32_t code = se->ev.code;
         const uint32_t mods = se->ev.mods;
+        struct gui_window *kw = g_app.active;     /* ★ v0.14：键盘只喂激活 Tab */
 
         /* ★ v0.13：隐式聚焦（"任何可打印键都抢进地址栏"）**已经删掉**。
          *   那条规则是"网页输入框永远收不到字母"的根因：只要用户没点过地址栏，
          *   每个字母都被地址栏吃掉，browser_window_key_press 一次都走不到。
-         *   现在的键盘分派只有一条路：看 g_app.focus。 */
+         *   现在的键盘分派只有一条路：看**激活 Tab** 的 focus（每个 Tab 一份）。 */
 
         /* ---- 焦点切换键：Tab / Shift+Tab ----
          * 为什么不选 F6：kernel/input.cpp:118-139 的 kbd_map / kbd_map_shift 里
          *   F 键（扫描码 0x3B..0x44）全是 0，只有 F2（0x3C）在 :230 单独特判成
          *   KBD_KEY_F2 —— 也就是说 F6 根本到不了前端。
-         * Tab 一定到得了：kbd_map[0x0F] = '\t'（kernel/input.cpp:119），shift 表同一位置
-         *   也是 '\t'（:131），所以两者 code 都是 0x09，只能靠 mods 的 Shift 位区分。
-         * 路由口径：地址栏里的 Tab -> 页面；页面里的 Shift+Tab -> 地址栏；
-         *   页面里的普通 Tab 照旧转给核心（表单字段切换 / 链接焦点）。 */
+         * Tab 一定到得了：kbd_map[0x0F] = '\t'，shift 表同一位置也是 '\t'，所以两者
+         *   code 都是 0x09，只能靠 mods 的 Shift 位区分。
+         * 路由口径（★ 阶段一把 Tab 的死角补上以后）：
+         *   地址栏里的 Tab        -> 页面焦点 + **直接落到网页第一个文本输入框**
+         *                            （tests/browserkbd64_test.py 的 RE_TAB_FIELD 就是按这条口径
+         *                             等 "[BROWSER] tab focus field type=" 的）
+         *   页面里的普通 Tab      -> 先给核心（已在字段里 -> 核心跳下一个字段，handled=1）；
+         *                            核心不认（文档焦点，handled=0）-> tab_focus_first_field()
+         *                            = 点击网页里**第一个**文本输入框
+         *   页面里的 Shift+Tab    -> 同一颗"有没有字段焦点"判据（就是核心的返回值）：
+         *                            有 -> 交 NS_KEY_SHIFT_TAB，核心跳上一个字段；
+         *                            没有 -> 保持老的降级链"回地址栏"（tests 的 R8 依赖它） */
+        if (kw == NULL) {
+            /* 没有激活 Tab（只在"刚关掉最后一扇"的瞬间可能出现）：按键没人接，留一条证据 */
+            vimtu_log("[BROWSER] key code=0x%02X ignored: no active tab\n", (unsigned)code);
+            break;
+        }
         if (code == 0x09u) {
-            if (g_app.focus == VIMTU_FOCUS_ADDR) {
+            if (kw->focus == VIMTU_FOCUS_ADDR) {
                 vimtu_focus_set(VIMTU_FOCUS_PAGE, "tab");
+                /* 焦点已经交给页面：同一颗 Tab 顺手把键盘交给第一个输入框（只试一次，不循环）。
+                 * 页面里没有可输入的字段时它只打一条 "tab focus field none"，不改变焦点。 */
+                (void)tab_focus_first_field();
             } else if ((mods & EV_MOD_SHIFT) != 0) {
-                vimtu_focus_set(VIMTU_FOCUS_ADDR, "tab");
+                /* ★ 阶段一：Shift+Tab **先问核心**。map_key() 看不到 mods，所以这里显式送
+                 *   NS_KEY_SHIFT_TAB（=11，keypress.h:39）—— box_textarea_keypress 认它。
+                 *   局限：返回值只说明"核心这次吃掉了这个键"，它同时也覆盖"焦点在 iframe/
+                 *   插件内容里"这种非字段焦点（那些也会返回 true）；拿不到 core 的
+                 *   html->focus_type，所以这是本前端能拿到的最强信号。 */
+                if (!page_key_mapped(code, NS_KEY_SHIFT_TAB)) {
+                    vimtu_focus_set(VIMTU_FOCUS_ADDR, "tab");
+                }
             } else {
-                page_key(code);
+                if (!page_key_mapped(code, NS_KEY_TAB)) {
+                    (void)tab_focus_first_field();
+                }
             }
             break;
         }
 
         /* ---- Esc 在页面焦点：先把 Esc 转给核心（textarea 靠它退出编辑），再回地址栏 ---- */
-        if (code == 0x1Bu && g_app.focus == VIMTU_FOCUS_PAGE) {
+        if (code == 0x1Bu && kw->focus == VIMTU_FOCUS_PAGE) {
             page_key(code);
             vimtu_focus_set(VIMTU_FOCUS_ADDR, "esc");
             break;
         }
 
-        if (g_app.focus == VIMTU_FOCUS_ADDR) {
+        if (kw->focus == VIMTU_FOCUS_ADDR) {
             addr_key(code);
         } else {
             page_key(code);
@@ -642,7 +864,7 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
          *   browser_window_key_press() 是"按下"语义（desktop/textinput.c:107 ->
          *   html_keypress -> box_textarea_keypress 直接改文本框内容），把 UP 也转进去
          *   等于每个字符打两遍、回车提交两次。
-         *   但也绝不能因此"以为是焦点丢了"：焦点只看 g_app.focus，与按键事件无关。
+         *   但也绝不能因此"以为是焦点丢了"：焦点只看激活 Tab 的 focus，与按键事件无关。
          *   前 8 条留证据（证明键盘事件真的到过我们），之后静默以免刷屏。 */
         static unsigned key_up_logged;
 
@@ -985,6 +1207,94 @@ static bool navigate_to_builtin(struct browser_window *bw)
     return navigate_to(bw, urlbuf);
 }
 
+/* ============================================ ★ v0.14：每 Tab 的 render 打点
+ *
+ * 原来这段逻辑写死在主循环里、并且只看 g_app.bw（= 唯一那扇窗）。多 Tab 之后它必须
+ * **每扇窗一份**，否则：
+ *   · 后台 Tab 的页面排好了也没人报（Tab 隔离的判据就没了）；
+ *   · 两扇窗共用一个 last_content，会互相把对方的"内容变了"抹掉。
+ *
+ * 契约行（格式只**追加**，前缀一个字都没改：tests/browserkbd64_test.py 的
+ * RE_RENDER = `\[BROWSER\] render boxes=(\d+)[^\r\n]*` 照样匹配）：
+ *   [BROWSER] render boxes=%u flex=%u inline_flex=%u extents=%d,%d tab=%d
+ *   [BROWSER] render boxes=0 type=%d tab=%d          （非 HTML 内容）
+ * `tab=` 是**新加**的字段：验收靠它把 render 行归属到具体 Tab（切回 Tab0 时重打的那条
+ * 也是同一个 tab 号，等于证明"内容没串台"）。
+ *
+ * force=true：内容没变也照打（Tab 切回来时用）；
+ * 只有**激活者**才请求 vimtu_plot_log_next_frame()（[PLOT] 打点属于下一帧，
+ * 而后台 Tab 不产生帧）。 */
+static void check_render(struct gui_window *gw, bool force)
+{
+    struct hlcache_handle *h;
+
+    if (gw == NULL || gw->bw == NULL) {
+        return;
+    }
+    h = browser_window_get_content(gw->bw);
+    if (h == NULL) {
+        /* ★ v0.13（下载）：内容**被核心换成了下载**时也走这里 ——
+         *   convert_to_download()（browser_window.c:673-692）会把 bw->loading_content
+         *   release 掉并置 NULL，于是窗口里"没有内容"。这不是失败，是"这一份不是页面"。
+         *   主循环每一轮都会进来，所以用 gw->dl_seen 去重：只在"活动下载数变了"时打一条。
+         *   type 打 -1 = 窗口里没有 content（不是"未知类型"）；download=1 = 这一趟是下载。 */
+        const unsigned dl = vimtu_dl_active();
+
+        gw->last_content = NULL;
+        if (dl > 0u && gw->dl_seen != dl) {
+            gw->dl_seen = dl;
+            vimtu_log("[BROWSER] content type=%d download=1 tab=%d\n", -1, gw->index);
+            if (gw == g_app.active) {
+                g_app.need_paint = true;
+            }
+        }
+        return;
+    }
+    /* 又有内容了：清掉下载去重位，下一次下载还能再打一条 download=1 */
+    gw->dl_seen = 0u;
+    if (!force && h == gw->last_content) {
+        return;
+    }
+    gw->last_content = h;
+
+    /* html_get_box_tree() 会把 content 硬转成 html_content（上游里没有类型检查），
+     * 所以非 HTML 内容（图片/纯文本）必须先挡住，否则就是野指针遍历。 */
+    if (content_get_type(h) == CONTENT_HTML) {
+        const struct box *bt = html_get_box_tree(h);
+        int ew = -1;
+        int eh = -1;
+
+        if (browser_window_get_extents(gw->bw, true, &ew, &eh) != NSERROR_OK) {
+            ew = -1;
+            eh = -1;
+        }
+        vimtu_log("[BROWSER] render boxes=%u flex=%u inline_flex=%u extents=%d,%d tab=%d\n",
+                  count_boxes(bt),
+                  count_boxes_type(bt, BOX_FLEX),
+                  count_boxes_type(bt, BOX_INLINE_FLEX),
+                  ew, eh, gw->index);
+        if (gw == g_app.active) {
+            /* 排版完成 → 让**下一帧**把 [PLOT] 前 8 笔完整打出来 */
+            vimtu_plot_log_next_frame();
+        }
+    } else {
+        /* ★ v0.13：非 HTML 内容（图片/纯文本）**当成页面渲染**，不是下载 ——
+         * 下载那条路根本不会留下 content（见上面 h == NULL 的分支）。
+         * 所以这里的 download 恒为 0，把它打出来才能一眼区分"渲染"还是"下载"。 */
+        vimtu_log("[BROWSER] render boxes=0 type=%d tab=%d\n",
+                  (int)content_get_type(h), gw->index);
+        vimtu_log("[BROWSER] content type=%d download=0 tab=%d\n",
+                  (int)content_get_type(h), gw->index);
+        gw->dl_seen = 0u;
+    }
+
+    if (gw == g_app.active) {
+        g_app.need_paint = true;
+    } else {
+        gw->dirty = true;
+    }
+}
+
 static int vimtu_main(int argc, char **argv, char **envp)
 {
     const char *start_url;
@@ -993,8 +1303,9 @@ static int vimtu_main(int argc, char **argv, char **envp)
     struct browser_window *bw = NULL;
     bitmap_fmt_t bitmap_fmt;
     struct Wl64SeatEvent events[V64_WL_MAX_EVENTS];
-    struct hlcache_handle *last_content = NULL;
-    bool logged_render = false;
+    /* ★ v0.14：render 打点/内容去重改成**每 Tab 一份**（gw->last_content），
+     *   这里只留"激活者变了"这一颗全局信号，用来把新激活 Tab 的内容事实重打一遍。 */
+    struct gui_window *last_active_gw = NULL;
     unsigned frames_idle = 0;
 
     (void)envp;
@@ -1103,8 +1414,12 @@ static int vimtu_main(int argc, char **argv, char **envp)
         return 1;
     }
 
-    g_app.bw = bw;
     vimtu_log("[BROWSER] open url=%s\n", start_url);
+    /* ★ v0.14：bw 不再存进 g_app —— create 回调（vimtu_window_create）已经把它挂到
+     *   **激活 Tab** 的 gui_window 上，唯一真源是 g_app.active->bw（vimtu_active_bw()）。
+     *   这里把 Tab 栏几何打一遍：验收要按 `[BROWSER] tab bar` / `[BROWSER] tab rect`
+     *   换算 "+"/"×" 的点击坐标（不许盲点）。 */
+    vimtu_shell_log_tabs();
     g_app.need_paint = true;
 
     /* ★ v0.13：启动时的焦点/打点/键盘申请三件事（顺序固定）。
@@ -1158,43 +1473,21 @@ static int vimtu_main(int argc, char **argv, char **envp)
             }
         }
 
-        /* 内容变了就补一条 boxes= 证据（每次换内容打一条，不刷屏） */
-        if (g_app.bw != NULL) {
-            struct hlcache_handle *h = browser_window_get_content(g_app.bw);
-            if (h != NULL && h != last_content) {
-                last_content = h;
-                logged_render = true;
-                /* html_get_box_tree() 会把 content 硬转成 html_content（上游里没有类型检查），
-                 * 所以非 HTML 内容（图片/纯文本）必须先挡住，否则就是野指针遍历。 */
-                if (content_get_type(h) == CONTENT_HTML) {
-                    /* ★ v0.12.21：同时报 flex 盒子数。上游 box_map 已把 display:flex 映射成
-                     *   BOX_FLEX 且 layout_flex 已链接（objdump 实证），所以「flex=0」只可能是
-                     *   作者 CSS 没在运行期给出 display:flex（CSS 层问题）；「flex>0 但版面仍堆叠」
-                     *   才是 layout_flex 自身的算法问题。这条打点是两者的分界。 */
-                    const struct box *bt = html_get_box_tree(h);
-                    /* ★ v0.12.22：把内容总高 extents 一起打出来 —— 这是"排版是否正常"的
-                     *   定量判据（v0.12.18 基线：bing extents h = 32689，验收线 < 4000）。
-                     *   拿不到 extents 就打 -1，绝不假装有数。 */
-                    int ew = -1, eh = -1;
-                    if (g_app.bw == NULL ||
-                        browser_window_get_extents(g_app.bw, true, &ew, &eh) != NSERROR_OK) {
-                        ew = -1;
-                        eh = -1;
-                    }
-                    vimtu_log("[BROWSER] render boxes=%u flex=%u inline_flex=%u extents=%d,%d\n",
-                              count_boxes(bt),
-                              count_boxes_type(bt, BOX_FLEX),
-                              count_boxes_type(bt, BOX_INLINE_FLEX),
-                              ew, eh);
-                    /* ★ v0.13：排版完成 → 让**下一帧**把 [PLOT] 前 8 笔完整打出来。
-                     *   不加这句，那 8 个名额会被前面几帧（页面还空着）的白底吃光。 */
-                    vimtu_plot_log_next_frame();
-                } else {
-                    vimtu_log("[BROWSER] render boxes=0 type=%d\n", (int)content_get_type(h));
-                }
+        /* ★ v0.14：内容变了就补一条 boxes= 证据 —— **每扇 Tab 各自记 last_content**，
+         *   所以后台 Tab 的渲染事实也会打出来（Tab 隔离的判据就是"两条 render 的
+         *   extents 不同"）。重绘只发生在激活者身上（见 vimtu_window_paint），这里只读不画。 */
+        {
+            int ti;
+
+            for (ti = 0; ti < g_app.count; ti++) {
+                check_render(g_app.tabs[ti], false);
+            }
+            /* 激活者换了：把新激活 Tab 的内容事实再打一遍（reason 见 vimtu_tab_select）。
+             * 这就是"切回 Tab0 之后又出现 Tab0 的 render"的来源 —— 内容没有串台。 */
+            if (g_app.active != last_active_gw) {
+                last_active_gw = g_app.active;
+                check_render(g_app.active, true);
                 g_app.need_paint = true;
-            } else if (h == NULL && last_content != NULL) {
-                last_content = NULL;
             }
         }
 
@@ -1202,12 +1495,14 @@ static int vimtu_main(int argc, char **argv, char **envp)
          * 页面空白时，这行能区分"fetch 还在等"（content=0 一直不变）与"已经进来了但没排出版"
          * （content 非 0 却没有 render boxes=）。没有它，串口上只有静默，无法判案。 */
         if (ticks < 12u && now_ms() >= next_tick) {
+            struct browser_window *abw = vimtu_active_bw();
+
             next_tick += 2000u;
             ticks++;
             vimtu_log("[BROWSER] tick t=%ums content=%d ready=%d frames=%u timers=%u runs=%u\n",
                       (unsigned)(ticks * 2u),
-                      (g_app.bw != NULL && browser_window_get_content(g_app.bw) != NULL) ? 1 : 0,
-                      (g_app.bw != NULL && browser_window_redraw_ready(g_app.bw)) ? 1 : 0,
+                      (abw != NULL && browser_window_get_content(abw) != NULL) ? 1 : 0,
+                      (abw != NULL && browser_window_redraw_ready(abw)) ? 1 : 0,
                       g_app.frame,
                       vimtu_schedule_pending(), vimtu_schedule_runs());
         }
@@ -1216,14 +1511,16 @@ static int vimtu_main(int argc, char **argv, char **envp)
          * 为什么必须先 stop：navigate() 会中止上一个 fetch，而中止会走"fetcherror"回调，
          * 那个回调会把浏览器**又**导航到 about:query/fetcherror，把刚显示出来的内建页面顶掉。 */
         if (!watchdog_fired && now_ms() >= watchdog_at) {
+            struct browser_window *abw = vimtu_active_bw();
+
             /* stop_available 为真 = 还有 fetch 在跑（例如首页正在解析）：
              * 这时候绝不能插手，否则就是我们自己把正在进行的加载打断。 */
-            if (g_app.bw != NULL && browser_window_stop_available(g_app.bw)) {
+            if (abw != NULL && browser_window_stop_available(abw)) {
                 watchdog_at += 2000u;              /* 还在加载：把检查往后推 */
-            } else if (g_app.bw != NULL && browser_window_get_content(g_app.bw) == NULL) {
+            } else if (abw != NULL && browser_window_get_content(abw) == NULL) {
                 watchdog_fired = true;
                 vimtu_log("[BROWSER] watchdog: no content and nothing loading, builtin page\n");
-                (void)navigate_to_builtin(g_app.bw);
+                (void)navigate_to_builtin(abw);
                 g_app.need_paint = true;
             } else {
                 watchdog_fired = true;             /* 已经有内容，兜底不需要了 */
@@ -1258,15 +1555,29 @@ static int vimtu_main(int argc, char **argv, char **envp)
     }
     }
 
-    /* ---- ⑦ 收尾 ---- */
-    if (g_app.bw != NULL) {
-        browser_window_destroy(g_app.bw);
-        g_app.bw = NULL;
+    /* ---- ⑦ 收尾 ----
+     * ★ v0.14：把**所有**还活着的 Tag 都销毁（browser_window_destroy -> 回调 ->
+     *   vimtu_window_destroy 把它从表里摘掉）。guard 是防御：表没被摘干净时宁可漏一扇，
+     *   也不在这里死循环。 */
+    {
+        int guard = 0;
+
+        while (g_app.count > 0 && guard++ < (int)VIMTU_MAX_TABS + 4) {
+            struct gui_window *gw = g_app.tabs[g_app.count - 1];
+
+            if (gw != NULL && gw->bw != NULL) {
+                browser_window_destroy(gw->bw);
+            } else {
+                break;
+            }
+        }
+        g_app.count = 0;
+        g_app.active = NULL;
     }
     vimtu_canvas_close(&g_app.canvas);
     g_app.canvas_ok = false;
     netsurf_exit();
     vimtu_log("[BROWSER] exit\n");
-    (void)logged_render;
+    (void)last_active_gw;
     return 0;
 }

@@ -8,7 +8,7 @@
  *   corewindow.{invalidate,set_extent,set_scroll,get_scroll,get_dimensions,drag_status}
  *   fetch.filetype                    <- 给 file:// 路径猜 MIME
  *   bitmap.*（见 vimtu_bitmap.c）     layout.*（见 vimtu_layout.c）
- * 其余（file / llcache / download / clipboard / utf8 / search / search_web）留 NULL，
+ * 其余（file / llcache / clipboard / search / search_web）留 NULL，
  * gui_factory 会填上它自己的默认实现：
  *   * file  -> default_file_table（POSIX 语义，正是我们要的）
  *   * llcache-> null_llcache_table（**不落盘**：本系统没有可写的持久缓存目录，
@@ -218,56 +218,250 @@ static struct gui_misc_table vimtu_misc_table = {
 
 /* ==================================================================== 窗口 */
 
-struct gui_window {
-    struct gui_window *next;             /* 链表（g_windows） */
-    struct browser_window *bw;
-    struct vimtu_canvas *canvas;         /* NULL = 附加窗口（本前端只有一块 surface） */
-    bool primary;
+/* ★ v0.14：`struct gui_window` 的定义搬到了 vimtu_app.h（vimtu_main.c 的键盘分派和
+ *   vimtu_shell.c 的 Tab 栏都要读每窗口状态，而以前它们只有不透明指针）。
+ *   这里只留"Tab 表"的操作：入表/出表/index/激活者。 */
 
-    int scrollx;
-    int scrolly;
-    int extent_w;
-    int extent_h;
+/* ---- Tab 表 / 激活者访问器（app.h 声明，全前端只读）---- */
+struct gui_window *vimtu_active(void)
+{
+    return g_app.active;
+}
 
-    int caret_x;
-    int caret_y;
-    int caret_h;
-    bool caret;
+struct browser_window *vimtu_active_bw(void)
+{
+    return (g_app.active != NULL) ? g_app.active->bw : NULL;
+}
 
-    int drag_status;
-};
+int vimtu_tab_index(const struct gui_window *gw)
+{
+    int i;
 
-static struct gui_window *g_windows;     /* 全部 gui_window（释放/退出时清理） */
+    if (gw == NULL) {
+        return -1;
+    }
+    for (i = 0; i < g_app.count; i++) {
+        if (g_app.tabs[i] == gw) {
+            return i;
+        }
+    }
+    return -1;                           /* 不在表里（detached / 已销毁） */
+}
+
+/* 只打一条焦点契约行，**不改任何状态**（Tab 切回来时用它把新激活者的既有焦点再说一遍） */
+void vimtu_focus_log(const struct gui_window *gw, const char *reason)
+{
+    const enum vimtu_focus f = (gw != NULL) ? gw->focus : VIMTU_FOCUS_ADDR;
+
+    vimtu_log("[BROWSER] focus %s reason=%s\n",
+              (f == VIMTU_FOCUS_ADDR) ? "addr" : "page",
+              (reason != NULL) ? reason : "?");
+}
 
 void vimtu_window_mark_dirty(void)
 {
     g_app.need_paint = true;
 }
 
-/* 刷新三个按钮的真值（每个可能改变历史的动作之后都要调） */
+/* 刷新三个按钮的真值（每个可能改变历史的动作之后都要调）。
+ * ★ v0.14：只刷**激活 Tab** 的那一份真值 —— 非激活 Tab 的 can_* 在它自己切回来时再刷，
+ *   否则两扇窗的后退按钮会互相覆盖。 */
 static void refresh_chrome_state(void)
 {
-    struct browser_window *bw = g_app.bw;
+    struct gui_window *gw = g_app.active;
+    struct browser_window *bw = (gw != NULL) ? gw->bw : NULL;
 
-    if (bw == NULL) {
-        g_app.can_back = false;
-        g_app.can_forward = false;
-        g_app.can_reload = false;
+    if (gw == NULL) {
         return;
     }
-    g_app.can_back = browser_window_back_available(bw);
-    g_app.can_forward = browser_window_forward_available(bw);
-    g_app.can_reload = browser_window_reload_available(bw);
+    if (bw == NULL) {
+        gw->can_back = false;
+        gw->can_forward = false;
+        gw->can_reload = false;
+        return;
+    }
+    gw->can_back = browser_window_back_available(bw);
+    gw->can_forward = browser_window_forward_available(bw);
+    gw->can_reload = browser_window_reload_available(bw);
 }
 
+/* ---- Tab 表：入表 / 出表 ---- */
+static int tab_table_add(struct gui_window *gw)
+{
+    if (g_app.count >= VIMTU_MAX_TABS) {
+        return -1;                       /* 表满：调用方打点并降级成 detached */
+    }
+    g_app.tabs[g_app.count] = gw;
+    g_app.count++;
+    gw->index = g_app.count - 1;
+    return gw->index;
+}
+
+static void tab_table_remove(struct gui_window *gw)
+{
+    const int idx = vimtu_tab_index(gw);
+    int i;
+
+    if (idx < 0) {
+        return;
+    }
+    for (i = idx; i + 1 < g_app.count; i++) {
+        g_app.tabs[i] = g_app.tabs[i + 1];
+    }
+    g_app.count--;
+    g_app.tabs[g_app.count] = NULL;
+    for (i = 0; i < g_app.count; i++) {
+        g_app.tabs[i]->index = i;
+    }
+}
+
+/* 重算 index / primary / suspended，并把 Tab 栏几何重算一遍（几何的唯一实现在 shell.c） */
+void vimtu_tab_reindex(void)
+{
+    int i;
+
+    for (i = 0; i < g_app.count; i++) {
+        struct gui_window *gw = g_app.tabs[i];
+
+        gw->index = i;
+        gw->primary = (gw == g_app.active);
+        gw->suspended = !gw->primary;
+    }
+    /* 当前激活者永远是 primary（哪怕表算过一遍） */
+    if (g_app.active != NULL) {
+        g_app.active->primary = true;
+        g_app.active->suspended = false;
+    }
+    vimtu_shell_layout();
+}
+
+/* =============================================== ★ v0.14：Tab 切换（唯一入口） */
+/* 语义：把"画布 + 输入 + Chrome"整份交给目标窗口。
+ *   · 旧激活者 -> suspended（不接收输入、不参与重绘），打 `tab suspend idx=.. reason=switch`；
+ *   · 新激活者 -> suspended=0 / dirty=0（挂起期攒的脏到此为止，切回来整块重绘一次）；
+ *   · 只置 need_paint，**不**在这里逐帧画所有 Tab（见 vimtu_window_paint 的注释）。 */
+void vimtu_tab_select(struct gui_window *gw)
+{
+    int from;
+    int to;
+
+    if (gw == NULL || gw == g_app.active) {
+        return;
+    }
+    to = vimtu_tab_index(gw);
+    if (to < 0) {
+        /* 不在表里 = detached（表满降级）或已销毁：不接受激活，绝不能把画面交给它 */
+        vimtu_log("[BROWSER] tab switch refused: not in tab table\n");
+        return;
+    }
+    from = vimtu_tab_index(g_app.active);
+
+    if (g_app.active != NULL) {
+        struct gui_window *old = g_app.active;
+
+        old->suspended = true;
+        old->primary = false;
+        vimtu_log("[BROWSER] tab suspend idx=%d reason=switch\n", from);
+        /* ★ 自证"非激活一次 redraw 都没调"：离开时把它的绘制计数打出来。
+         *   下一次它的计数再出现时（切回来）如果没涨过，就等于证明它一帧都没被画。 */
+        vimtu_log("[BROWSER] paint counts idx=%d paints=%u\n", from, old->paints);
+    }
+
+    g_app.active = gw;
+    gw->suspended = false;
+    gw->primary = true;
+    gw->dirty = false;
+
+    vimtu_log("[BROWSER] tab switch from=%d to=%d n=%d\n", from, to, g_app.count);
+    vimtu_log("[BROWSER] tab resume idx=%d\n", to);
+    if (from >= 0) {
+        /* 每个 Tab 自己记着"上一次焦点在谁身上"：这里只是把它再说一遍，**不改状态**。
+         * 启动那一扇不适用（那时还没有"切回来"这件事，焦点由 main 的 reason=start 打）。 */
+        vimtu_focus_log(gw, "switch");
+    }
+    vimtu_log("[BROWSER] paint counts idx=%d paints=%u\n", to, gw->paints);
+
+    refresh_chrome_state();
+    vimtu_tab_reindex();
+    g_app.need_paint = true;
+}
+
+/* =============================================== ★ v0.14：新建 / 关闭标签页 */
+/* 新建：url == NULL 就是一张空白标签页（不导航）。
+ *
+ * ★ flags 里 **BW_CREATE_HISTORY 必须带**：browser_window_create() 在 flags 既没有 HISTORY
+ *   也没有 CLONE 时会 `assert(0 && "Failed: Must have existing for history")` 并返回
+ *   BAD_PARAMETER（third_party/netsurf/desktop/browser_window.c:3096-3101）。
+ *   BW_CREATE_TAB|BW_CREATE_FOREGROUND 就是核心自己在 target=_blank / Ctrl+点击 时用的组合
+ *   （同文件 :4369-4389），前端主动新建走同一条口径 —— 两条路径创出来的 Tab 完全一样。 */
+void vimtu_tab_new(const char *url)
+{
+    struct browser_window *existing = vimtu_active_bw();
+    struct browser_window *nbw = NULL;
+    enum browser_window_create_flags flags;
+    nsurl *u = NULL;
+    nserror err;
+
+    if (url != NULL && url[0] != '\0') {
+        if (nsurl_create(url, &u) != NSERROR_OK) {
+            vimtu_log("[BROWSER] tab new FAILED bad-url\n");
+            return;
+        }
+    }
+    flags = (enum browser_window_create_flags)(BW_CREATE_HISTORY | BW_CREATE_TAB |
+                                               BW_CREATE_FOREGROUND);
+    /* gui_window 的分配/入表/激活都发生在 create 回调（vimtu_window_create）里 */
+    err = browser_window_create(flags, u, NULL, existing, &nbw);
+    if (u != NULL) {
+        nsurl_unref(u);
+    }
+    if (err != NSERROR_OK || nbw == NULL) {
+        vimtu_log("[BROWSER] tab new FAILED err=%d\n", (int)err);
+        return;
+    }
+}
+
+/* 关闭一个标签页。
+ *
+ * ★ 关掉**最后一个** Tab 的语义（实现选择；docs/browser_tabs_v013.md 与验收断言同口径）：
+ *   浏览器**不退出**，而是先新建一张空白 Tab、再关掉这一扇 ——
+ *   顺序不能反：在 destroy 回调里创窗口会重入 core 的销毁路径
+ *   （browser_window.c:1872-1875 正在 guit->window->destroy() 里面）。 */
+void vimtu_tab_close(struct gui_window *gw)
+{
+    const int idx = vimtu_tab_index(gw);
+
+    if (idx < 0) {
+        vimtu_log("[BROWSER] tab close ignored: not in tab table\n");
+        return;
+    }
+    if (g_app.count <= 1) {
+        vimtu_log("[BROWSER] tab close last n=%d idx=%d -> new blank tab\n", g_app.count, idx);
+        vimtu_tab_new(NULL);
+        if (gw->bw != NULL) {
+            browser_window_destroy(gw->bw);      /* 回调里会把它从表里摘掉并 free */
+        }
+        g_app.need_paint = true;
+        return;
+    }
+    if (gw->bw != NULL) {
+        browser_window_destroy(gw->bw);
+    }
+    g_app.need_paint = true;
+}
+
+/* ---- 窗口创建 ----
+ * ★ v0.14 取消"第二扇窗口降级成空白"：每扇窗都指向同一块画布，`primary` 的语义变成
+ *   "它是不是 g_app.active"（原来 = "它是不是第一扇"）。这是 target=_blank 能显示出来的关键。 */
 static struct gui_window *vimtu_window_create(struct browser_window *bw,
                                              struct gui_window *existing,
                                              gui_window_create_flags flags)
 {
     struct gui_window *gw;
+    bool foreground;
     int rc;
 
-    (void)flags;
+    (void)existing;                      /* Tab 不继承父窗的滚动/URL（各自独立文档） */
 
     gw = (struct gui_window *)calloc(1, sizeof(*gw));
     if (gw == NULL) {
@@ -277,11 +471,14 @@ static struct gui_window *vimtu_window_create(struct browser_window *bw,
     gw->extent_w = VIMTU_PAGE_W;
     gw->extent_h = VIMTU_PAGE_H;
     gw->drag_status = CORE_WINDOW_DRAG_NONE;
-    if (existing != NULL) {
-        gw->scrollx = existing->scrollx;
-        gw->scrolly = existing->scrolly;
-    }
-    gw->next = NULL;                     /* 见下面的链表挂接 */
+    /* 新 Tab 的初始焦点在地址栏（像所有浏览器的"新建标签页"）：url_fresh 为真，
+     * 于是第一个字符会清空旧 URL —— 正是"新建标签页直接打字"的期望行为。 */
+    gw->focus = VIMTU_FOCUS_ADDR;
+    gw->url_editing = true;
+    gw->url_fresh = true;
+    gw->addr_caret = 0;
+    gw->suspended = true;
+    gw->primary = false;
 
     if (!g_app.canvas_ok) {
         /* 画布在这里建（而不是 main 里）：窗口尺寸/装饰都是"窗口"的属性，
@@ -297,52 +494,95 @@ static struct gui_window *vimtu_window_create(struct browser_window *bw,
         /* 声明成"窗口"：标题栏/圆角/三按钮由合成器画，客户区从第 25 行开始 */
         (void)v64_wl_set_decor(g_app.canvas.surf, V64_WL_DECOR_WINDOW, "Vimtu 浏览器");
         (void)v64_wl_set_app(g_app.canvas.surf, "browser");
+    }
+    /* ★ 共用同一块画布：不再有 canvas == NULL 的"附加窗口" */
+    gw->canvas = &g_app.canvas;
 
-        gw->canvas = &g_app.canvas;
-        gw->primary = true;
-        g_app.win = gw;
-        g_app.bw = bw;
-    } else {
-        /* 第二扇窗口（target=_blank 之类）：没有第二块 surface 可用（像素预算只够一块），
-         * 于是只做逻辑窗口，不绘制。这是**故意的**降级，打 UNVERIFIED 让验收看得见。 */
-        gw->canvas = NULL;
-        gw->primary = false;
-        vimtu_log("[BROWSER] window create secondary detached UNVERIFIED\n");
+    if (tab_table_add(gw) < 0) {
+        /* 表满（VIMTU_MAX_TABS）：仍然交出一个**合法的** gui_window（核心要求非 NULL，
+         * 否则 browser_window_create 会 BAD_PARAMETER 并把新页丢掉），但它不进 Tab 栏、
+         * 永远不会被激活/绘制。这是硬上限下的诚实降级，打点看得见。 */
+        vimtu_log("[BROWSER] tab full n=%d window detached UNVERIFIED\n", g_app.count);
+        return gw;
     }
 
-    gw->next = (struct gui_window *)g_windows;
-    g_windows = gw;
+    /* 前台/后台：核心在 target=_blank / Ctrl+点击 时给的是 GW_CREATE_TAB|GW_CREATE_FOREGROUND；
+     * 第一扇窗（表里原来空的）必须前台，否则没人画。 */
+    foreground = (((flags & GW_CREATE_FOREGROUND) != 0) || ((flags & GW_CREATE_TAB) != 0) ||
+                  (g_app.active == NULL));
+    if (foreground) {
+        vimtu_tab_select(gw);
+    } else {
+        vimtu_log("[BROWSER] tab suspend idx=%d reason=background\n", gw->index);
+    }
+    vimtu_log("[BROWSER] tab new n=%d active=%d\n", g_app.count, gw->index);
+    vimtu_tab_reindex();
+    /* 契约行：新建之后 Tab 栏几何一定变了（多了一个），重打一遍给验收算坐标 */
+    vimtu_shell_log_tabs();
+    g_app.need_paint = true;
     return gw;
 }
 
-/* ---- 窗口销毁 ---- */
+/* ---- 窗口销毁 ----
+ * ★ 从 Tab 表摘除；若销毁的是激活者，则把激活权交给"同一位置上还活着的那扇"
+ *   （没有就留空 —— 主循环与 repaint 都必须是 active == NULL 安全的）。 */
 static void vimtu_window_destroy(struct gui_window *gw)
 {
-    struct gui_window **pp = &g_windows;
+    int idx;
+    bool was_active;
+    unsigned paints;
 
     if (gw == NULL) {
         return;
     }
-    while (*pp != NULL && *pp != gw) {
-        pp = &(*pp)->next;
+    idx = vimtu_tab_index(gw);
+    was_active = (g_app.active == gw);
+    paints = gw->paints;
+    tab_table_remove(gw);
+
+    vimtu_log("[BROWSER] tab close n=%d idx=%d\n", g_app.count, idx);
+    if (idx >= 0) {
+        vimtu_log("[BROWSER] paint counts idx=%d paints=%u\n", idx, paints);
     }
-    if (*pp != NULL) {
-        *pp = gw->next;
+
+    if (was_active) {
+        g_app.active = NULL;
+        if (g_app.count > 0) {
+            int next = (idx < g_app.count) ? idx : (g_app.count - 1);
+
+            if (next < 0) {
+                next = 0;
+            }
+            g_app.active = g_app.tabs[next];
+            g_app.active->suspended = false;
+            g_app.active->primary = true;
+            g_app.active->dirty = false;
+            vimtu_log("[BROWSER] tab resume idx=%d\n", next);
+            vimtu_focus_log(g_app.active, "switch");
+        }
     }
-    if (g_app.win == gw) {
-        g_app.win = NULL;
-        g_app.bw = NULL;
-    }
-    free(gw);
+    free(gw);                            /* 之后绝不能再读 gw（bw 由核心 free） */
+    vimtu_tab_reindex();
+    refresh_chrome_state();
+    /* Tab 栏几何变了（少了一个）：重打 `tab bar` / `tab rect`，并让主循环重绘一次 */
+    vimtu_shell_log_tabs();
+    g_app.need_paint = true;
 }
 
 static nserror vimtu_window_invalidate(struct gui_window *gw, const struct rect *rect)
 {
     (void)rect;
     /* 核心说"这块脏了"。真重绘放到事件循环里做：invalidate 可能在 redraw 过程中被调，
-     * 这里立刻重画就是递归重绘（NetSurf 文档也明确要求不要在这条回调里开始画）。 */
-    if (gw != NULL && gw->primary) {
+     * 这里立刻重画就是递归重绘（NetSurf 文档也明确要求不要在这条回调里开始画）。
+     * ★ v0.14：非激活 Tab **只置自己的 dirty** —— 它一帧都不画（见 vimtu_window_paint），
+     *   等它切回来时整块重绘一次就把这些脏一起消化掉。 */
+    if (gw == NULL) {
+        return NSERROR_OK;
+    }
+    if (gw == g_app.active) {
         g_app.need_paint = true;
+    } else {
+        gw->dirty = true;
     }
     return NSERROR_OK;
 }
@@ -390,8 +630,12 @@ static nserror vimtu_window_set_scroll(struct gui_window *gw, const struct rect 
     if (gw->scrolly > maxy) {
         gw->scrolly = maxy;
     }
-
-    g_app.need_paint = true;
+    /* ★ v0.14：滚动属于**这一扇窗**；非激活时只置它自己的 dirty（不画） */
+    if (gw == g_app.active) {
+        g_app.need_paint = true;
+    } else {
+        gw->dirty = true;
+    }
     return NSERROR_OK;
 }
 
@@ -409,51 +653,57 @@ static nserror vimtu_window_get_dimensions(struct gui_window *gw, int *width, in
 
 static nserror vimtu_window_event(struct gui_window *gw, enum gui_window_event event)
 {
+    if (gw == NULL) {
+        return NSERROR_OK;
+    }
     switch (event) {
     case GW_EVENT_UPDATE_EXTENT:
-        if (gw != NULL && gw->bw != NULL) {
+        if (gw->bw != NULL) {
             (void)browser_window_get_extents(gw->bw, true, &gw->extent_w, &gw->extent_h);
         }
-        g_app.need_paint = true;
         break;
 
     case GW_EVENT_REMOVE_CARET:
-        if (gw != NULL) {
-            gw->caret = false;
-        }
-        g_app.need_paint = true;
+        gw->caret = false;
         break;
 
     case GW_EVENT_START_THROBBER:
-        g_app.throbber = true;
-        refresh_chrome_state();
-        g_app.need_paint = true;
+        gw->throbber = true;
         break;
 
     case GW_EVENT_STOP_THROBBER:
-        g_app.throbber = false;
-        refresh_chrome_state();
-        g_app.need_paint = true;
+        gw->throbber = false;
         break;
 
     default:
-        break;
+        return NSERROR_OK;
+    }
+    /* ★ v0.14：事件是**每窗口**的；只有激活者的 Chrome 真值要立刻重刷/重画 */
+    if (gw == g_app.active) {
+        refresh_chrome_state();
+        g_app.need_paint = true;
+    } else {
+        gw->dirty = true;
     }
     return NSERROR_OK;
 }
 
 static void vimtu_window_set_title(struct gui_window *gw, const char *title)
 {
-    (void)gw;
-    if (title == NULL) {
+    if (gw == NULL || title == NULL) {
         return;
     }
-    strncpy(g_app.title, title, sizeof(g_app.title) - 1);
-    g_app.title[sizeof(g_app.title) - 1] = '\0';
+    /* ★ v0.14：标题是**每窗口**的（Tab 栏就靠它显示）。 */
+    strncpy(gw->title, title, sizeof(gw->title) - 1);
+    gw->title[sizeof(gw->title) - 1] = '\0';
 
-    /* 标题跟着页面标题走：合成器画标题栏（内核打点只打变化），这里顺手同步 */
-    if (g_app.canvas_ok) {
-        (void)v64_wl_set_decor(g_app.canvas.surf, V64_WL_DECOR_WINDOW, g_app.title);
+    /* 合成器的窗口标题栏只有一条：只有**激活 Tab** 的标题可以往上写，
+     * 否则后台 Tab 的标题会把用户正看着的那扇窗改掉。 */
+    if (g_app.canvas_ok && gw == g_app.active) {
+        (void)v64_wl_set_decor(g_app.canvas.surf, V64_WL_DECOR_WINDOW, gw->title);
+        g_app.need_paint = true;
+    } else {
+        gw->dirty = true;
     }
 }
 
@@ -461,7 +711,6 @@ static nserror vimtu_window_set_url(struct gui_window *gw, struct nsurl *url)
 {
     const char *s;
 
-    (void)gw;
     if (url == NULL) {
         return NSERROR_OK;
     }
@@ -477,32 +726,40 @@ static nserror vimtu_window_set_url(struct gui_window *gw, struct nsurl *url)
      *   url_editing 现在是"焦点在地址栏"的派生量（光标在那里就会一直是真），拿它当
      *   "用户在打字"会使导航后（focus 按契约回到地址栏）真实 URL 永远写不进去；
      *   addr_dirty 只在真的按过字/退格时为真，正好是这条保护想要的语义。 */
-    if (g_app.url_editing && g_app.addr_dirty) {
-        refresh_chrome_state();
-        g_app.need_paint = true;
+    if (gw->url_editing && gw->addr_dirty) {
+        if (gw == g_app.active) {
+            refresh_chrome_state();
+            g_app.need_paint = true;
+        }
         return NSERROR_OK;
     }
-    strncpy(g_app.url, s, sizeof(g_app.url) - 1);
-    g_app.url[sizeof(g_app.url) - 1] = '\0';
-    if (strlen(s) >= sizeof(g_app.url) - 1) {
+    strncpy(gw->url, s, sizeof(gw->url) - 1);
+    gw->url[sizeof(gw->url) - 1] = '\0';
+    if (strlen(s) >= sizeof(gw->url) - 1) {
         /* 超长 URL（data: 页）只留前面一段：地址栏是"人看的东西"，不是真源 */
         vimtu_log("[BROWSER] address url truncated len=%u\n", (unsigned)strlen(s));
     }
 
-    refresh_chrome_state();
-    g_app.need_paint = true;
+    if (gw == g_app.active) {
+        refresh_chrome_state();
+        g_app.need_paint = true;
+    } else {
+        gw->dirty = true;
+    }
     return NSERROR_OK;
 }
 
 static void vimtu_window_set_status(struct gui_window *gw, const char *text)
 {
-    (void)gw;
-    if (text == NULL) {
-        g_app.status[0] = '\0';
+    if (gw == NULL) {
         return;
     }
-    strncpy(g_app.status, text, sizeof(g_app.status) - 1);
-    g_app.status[sizeof(g_app.status) - 1] = '\0';
+    if (text == NULL) {
+        gw->status[0] = '\0';
+        return;
+    }
+    strncpy(gw->status, text, sizeof(gw->status) - 1);
+    gw->status[sizeof(gw->status) - 1] = '\0';
 }
 
 static void vimtu_window_set_pointer(struct gui_window *gw, enum gui_pointer_shape shape)
@@ -523,7 +780,11 @@ static void vimtu_window_place_caret(struct gui_window *gw, int x, int y, int he
     gw->caret_y = y;
     gw->caret_h = height;
     gw->caret = true;
-    g_app.need_paint = true;
+    if (gw == g_app.active) {
+        g_app.need_paint = true;
+    } else {
+        gw->dirty = true;
+    }
 }
 
 static struct gui_window_table vimtu_window_table = {
@@ -765,8 +1026,13 @@ nserror vimtu_table_register(void)
     table.layout = vimtu_get_layout_table();
     table.fetch = &vimtu_fetch_table;
     table.utf8 = &vimtu_utf8_table;
+    /* ★ v0.13：下载表（gui_factory.c:307-329 的 verify_download_register 要求 create/data/
+     * error/done **四个**都在，缺一个就 BAD_PARAMETER）。这里以前是 NULL -> gui_factory 填
+     * 它自己的默认表，而默认 create 直接返回 NULL -> download.c:158-165 返回 NOMEM ->
+     * llcache_handle_abort -> 串口静默 = 用户看到的"点了没反应"。四行实现见 vimtu_download.c。 */
+    table.download = vimtu_get_download_table();
 
-    /* clipboard / search / search_web / download / file / llcache 留 NULL：
+    /* clipboard / search / search_web / file / llcache 留 NULL：
      * gui_factory.c 会给它们填默认实现（剪贴板=空、搜索=空、file=POSIX、
      * llcache=不落盘的 null 表）。本前端没有可视的剪贴板/搜索界面，
      * 自行实现一遍只会多一份和核心语义漂移的代码。 */
@@ -848,9 +1114,18 @@ static void sb_draw64(struct vimtu_canvas *c, int extent_h, int scroll_y)
 
 /* =============================================================== 绘制一帧 */
 
+/* ★ v0.14：**只画激活 Tab**（这是"非激活 Tab 一次 redraw 都不调"的实现点）。
+ *
+ *   为什么不做"每帧把所有 Tab 各画一遍再合成"：只有一块画布（内核像素上限），
+ *   画多份等于把同一块像素反复覆盖 —— 除了浪费，还会让"内容串台"变得看不出来。
+ *   切换 Tab 的语义就是"整块重绘一次"（现在的 paint 本来就是全量重绘 + 整面 flush），
+ *   所以只要保证"画布上永远是 active 的内容"就够了。
+ *
+ *   自证：每帧打 `[BROWSER] paint idx=%d active=%d`（前 12 帧），idx 与 active 恒等；
+ *   Tab 切换/关闭时打 `[BROWSER] paint counts idx=%d paints=%u`，非激活 Tab 的计数不涨。 */
 void vimtu_window_paint(void)
 {
-    struct gui_window *gw = g_app.win;
+    struct gui_window *gw = g_app.active;
     struct vimtu_canvas *c = &g_app.canvas;
     struct rect clip;
     struct redraw_context ctx;
@@ -859,6 +1134,13 @@ void vimtu_window_paint(void)
     unsigned permille;
 
     if (!g_app.canvas_ok || gw == NULL || c->px == NULL) {
+        g_app.need_paint = false;
+        return;
+    }
+    /* 双保险：挂起态/非 primary 的窗口**绝不**进绘制路径（哪怕有人误把它设成 active） */
+    if (gw->suspended || !gw->primary) {
+        vimtu_log("[BROWSER] paint skip idx=%d active=%d suspended=%d\n",
+                  gw->index, vimtu_tab_index(gw), gw->suspended ? 1 : 0);
         g_app.need_paint = false;
         return;
     }
@@ -892,8 +1174,8 @@ void vimtu_window_paint(void)
     /* ★ v0.13：每帧复位 [PLOT] 打点的计数（否则页面背景每帧吃一个名额，
      *   8 帧之后真正的元素永远打不出来 —— 键盘验收就是被这个坑卡住的）。 */
     vimtu_plot_frame_begin();
-    if (g_app.bw != NULL) {
-        (void)browser_window_redraw(g_app.bw,
+    if (gw->bw != NULL) {
+        (void)browser_window_redraw(gw->bw,
                                    -gw->scrollx,                    /* 文档原点的画布坐标 */
                                    VIMTU_PAGE_Y - gw->scrolly,
                                    &clip, &ctx);
@@ -908,10 +1190,10 @@ void vimtu_window_paint(void)
     }
 
     /* ---- ②c 竖直滚动条（内容比页面高才出现）---- */
-    if (g_app.bw != NULL) {
+    if (gw->bw != NULL) {
         int ew = 0;
         int eh = VIMTU_PAGE_H;
-        if (browser_window_get_extents(g_app.bw, true, &ew, &eh) == NSERROR_OK) {
+        if (browser_window_get_extents(gw->bw, true, &ew, &eh) == NSERROR_OK) {
             sb_draw64(c, eh, gw->scrolly);
             {
                 static unsigned dbg_ext;
@@ -929,9 +1211,17 @@ void vimtu_window_paint(void)
 
     /* ---- ④ 证据：这一帧到底有没有画出东西 ---- */
     g_app.frame++;
+    gw->paints++;
+    gw->dirty = false;                   /* 这一帧就是全量的，挂起期的脏到此消化完 */
     total = (unsigned)VIMTU_PAGE_W * (unsigned)VIMTU_PAGE_H;
     ink = vimtu_canvas_count_ink(c, 0, VIMTU_PAGE_Y, VIMTU_PAGE_W, VIMTU_PAGE_H, 0xFFFFFFu);
     permille = (total != 0) ? (unsigned)(((uint64_t)ink * 1000u) / total) : 0u;
+
+    /* ★ v0.14 契约行：[BROWSER] paint idx=%d active=%d —— 只在前 12 帧打。
+     *   idx 恒等于 active（只有激活者能被画），测试 "不许出现 idx != active" 就靠它。 */
+    if (g_app.frame <= 12u) {
+        vimtu_log("[BROWSER] paint idx=%d active=%d\n", gw->index, vimtu_tab_index(gw));
+    }
 
     /* 前 10 帧逐帧打，之后每 30 帧一条（串口是 115200，别把证据刷成噪音） */
     if (g_app.frame <= 10 || (g_app.frame % 30u) == 0) {
@@ -946,40 +1236,51 @@ void vimtu_window_paint(void)
 }
 
 /* ========================================================== 导航（给外壳用） */
+/* ★ v0.14：这三个动作只对**激活 Tab** 生效（Chrome 的按钮属于当前视图）。
+ *   非激活 Tab 的历史不变 —— 它自己的 can_back 在切回来时由 refresh_chrome_state 重算。 */
 
 void vimtu_window_back(void)
 {
-    if (g_app.bw == NULL) {
+    struct gui_window *gw = g_app.active;
+    struct browser_window *bw = (gw != NULL) ? gw->bw : NULL;
+
+    if (bw == NULL) {
         return;
     }
-    if (!browser_window_back_available(g_app.bw)) {
+    if (!browser_window_back_available(bw)) {
         return;                       /* 真值驱动：不能退就不动 */
     }
-    (void)browser_window_history_back(g_app.bw, false);
+    (void)browser_window_history_back(bw, false);
     refresh_chrome_state();
     g_app.need_paint = true;
 }
 
 void vimtu_window_forward(void)
 {
-    if (g_app.bw == NULL) {
+    struct gui_window *gw = g_app.active;
+    struct browser_window *bw = (gw != NULL) ? gw->bw : NULL;
+
+    if (bw == NULL) {
         return;
     }
-    if (!browser_window_forward_available(g_app.bw)) {
+    if (!browser_window_forward_available(bw)) {
         return;
     }
-    (void)browser_window_history_forward(g_app.bw, false);
+    (void)browser_window_history_forward(bw, false);
     refresh_chrome_state();
     g_app.need_paint = true;
 }
 
 void vimtu_window_reload(void)
 {
-    if (g_app.bw == NULL) {
+    struct gui_window *gw = g_app.active;
+    struct browser_window *bw = (gw != NULL) ? gw->bw : NULL;
+
+    if (bw == NULL) {
         return;
     }
-    (void)browser_window_reload(g_app.bw, true);
-    g_app.throbber = true;
+    (void)browser_window_reload(bw, true);
+    gw->throbber = true;
     refresh_chrome_state();
     g_app.need_paint = true;
 }

@@ -19,7 +19,7 @@ void kbd_drain();               // 清空键盘队列（重启的停止阶段丢
 //   "有没有外部驱动在注键"（没人注键就不该把每一相都等满超时）；开机动画用它做"任意键跳过"。
 uint32_t kbd_events64();
 
-// ★ 批次 J 新增：特殊键码（复用键盘字符队列，落在 0xFA/0xF9；与方向键 NAV_* 的 0xFB..0xFE 同一约定）
+// ★ 批次 J 新增：特殊键码（复用键盘字符队列，与方向键 NAV_* 的 0xFB..0xFE 同一约定；整段现在占 0xF5..0xFA）
 //   为什么要有：Delete / F2 不是可打印字符，旧表里解码成 0（被直接丢掉），文件管理器拿不到。
 //   注意：Ctrl+字母仍然按老口径**折成控制字符**（Ctrl+A=0x01、Ctrl+C=0x03、Ctrl+X=0x18、Ctrl+V=0x16），
 //   所以应用要判 Ctrl 组合就认这些控制码；kbd_ctrl_pressed() 只是把修饰键状态暴露出来（供 Ctrl 点选）。
@@ -28,6 +28,13 @@ uint32_t kbd_events64();
 //   PageUp / PageDown（扫描码集 1 的 E0 49 / E0 51）与方向键同一约定：落在 0xF7/0xF8。
 #define KBD_KEY_PAGEUP   0xF8u  // ★ P2：PageUp（日历切年）
 #define KBD_KEY_PAGEDOWN 0xF7u  // ★ P2：PageDown（日历切年）
+// ★ 阶段一·键盘死角：Home / End（扫描码集 1 的 E0 47 / E0 4F）。特殊键码整段现在占 0xF5..0xFA：
+//   0xF5 END / 0xF6 HOME / 0xF7 PAGEDOWN / 0xF8 PAGEUP / 0xF9 F2 / 0xFA DELETE。
+//   ★ 为什么只能是 0xF5/0xF6：0xF0..0xF4 已被 kernel/explorer64.cpp:395（UTF-8 首字节判断）与
+//     kernel/theme64.cpp:553-557 当**字符**用 —— 占了会把那些路径的字节判据撞坏。
+//   ★ Insert（E0 52）**不送**：仅剩的空位是 0xF4，而它正是上面说的冲突位；宁可不送，不占字符位。
+#define KBD_KEY_END      0xF5u  // ★ 阶段一：End（E0 4F；user/lib/vimtu64.h 的 V64_KEY_END 同值）
+#define KBD_KEY_HOME     0xF6u  // ★ 阶段一：Home（E0 47；user/lib/vimtu64.h 的 V64_KEY_HOME 同值）
 bool kbd_ctrl_pressed();        // Ctrl 当前是否按下（读修饰键状态；不做边沿、不消费）
 bool kbd_shift_pressed();       // Shift 当前是否按下（同上）
 // ★ 给 USB HID 键盘（kernel/usb64.cpp）用：把一个 PS/2 集 1 扫描码（含 E0 前缀就分两次调）

@@ -12,6 +12,7 @@
     /opt/vpm/repo/*.vpm             包本体
     /var/lib/vpm/                   状态库/日志/列表/缓存/备份 的父目录（0777，见下）
     /var/lib/vpm/{lists,backup,cache}/        （0777）
+    /home/vimtu、/home/vimtu/Downloads       （uid=1000 gid=1000 0755，**幂等**；见 HOME_PRESET_DIRS）
 
 为什么 /var/lib/vpm 与它的子目录要 0777：
   本仓库的桌面会话跑在 uid=1000 下，而 VimtuFS2 的目录默认 root:0755。
@@ -148,6 +149,92 @@ def verify_vol(vol_bytes, files):
     return True
 
 
+# ==================== ★ v0.13：预置 /home/vimtu{,/Downloads}（下载落盘的**前置条件**）====================
+# 为什么必须在这里建（实机证据 + 宿主侧读卷取证，别删这段注释）：
+#   * 浏览器以 uid=1000 跑，而 /home 是 root:0755 —— 它自己 mkdir("/home/vimtu") 必然 EPERM。
+#     串口实测（v0.13 第一轮）：
+#       [DL] dir mkdir=/home/vimtu rc=-1
+#       [DL] dir mkdir=/home/vimtu/Downloads rc=-1
+#       [DL] open FAILED path=/home/vimtu/Downloads/dl.bin rc=-28   ← 父目录不在，被 fd64 报成 ENOSPC
+#   * 用 tests/volreloc64_test.py 的 Vol 读 build64/sysdisk.img（主分区 LBA 32584）的实测结果：
+#     "/" 在（ino=0 root:0755），而 /home、/home/vimtu、/home/vimtu/Desktop、/root、
+#     /root/Desktop **全部 MISSING** —— 这些目录只在**开机时**由 kernel/userdb64.cpp:512 的
+#     ensure_dir64("/home") 现建，首启时序上根本不能依赖（浏览器先跑就必然撞 EPERM）。
+# 所以按本仓库既有的"给系统卷预置目录"口径（本文件 STATE_DIRS、tools/store_pack_win.py 的
+# --writable-roots 同一条纪律）在**建卷时**就把这两级建好，属主 = 桌面会话身份（不是 0777）。
+HOME_UID = 1000                     # kernel/userdb64.cpp:478-499 的 vimtu 用户
+HOME_GID = 1000
+# (卷内路径, uid, gid, mode) —— 顺序必须从根往下（每一项的父目录必须先存在）
+HOME_PRESET_DIRS = [
+    ("/home",                 0,        0,        0o755),    # 与内核 userdb64.cpp:512-517 同口径
+    ("/home/vimtu",           HOME_UID, HOME_GID, 0o755),    # 下载要能往里写：给属主，不给 0777
+    ("/home/vimtu/Downloads", HOME_UID, HOME_GID, 0o755),
+]
+
+
+def preset_home_dirs(vol, quiet=False):
+    """幂等预置 HOME_PRESET_DIRS：**已存在就跳过**（不改别人已经定下的属主/模式）。
+
+    ★ 幂等是硬要求：本工具在 build64.sh 的卷链里跑两次（vpm 装卷 + 商店装卷），
+      第二次必须一个字节都不改（卷链上每一步都会把整块卷重写一遍）。
+    """
+    made, kept = [], []
+    for path, uid, gid, mode in HOME_PRESET_DIRS:
+        if vol.find_dir(path) is not None:
+            kept.append(path)
+            continue
+        parent_path = path.rsplit("/", 1)[0] or "/"
+        parent = vol.find_dir(parent_path)
+        if parent is None:
+            raise RuntimeError("预置 %s 的父目录 %s 不存在（HOME_PRESET_DIRS 的顺序必须从根往下）"
+                               % (path, parent_path))
+        ino = vol._free_inode()          # 与 VolumeEdit.mkdirs 同一套取号方式
+        vol.next_ino = ino
+        vol.mkdir(path.rsplit("/", 1)[-1], parent=parent, uid=uid, gid=gid, mode=mode)
+        made.append(path)
+    if not quiet:
+        print("    [home] 预置目录：新建 %s；已存在跳过 %s"
+              % (", ".join(made) or "无", ", ".join(kept) or "无"))
+    return made
+
+
+def vol_dir_attr(vol_bytes, path):
+    """**独立解析器**（TP._entries，不经过 VolumeEdit）把目录的 (uid, gid, mode) 读回来。
+
+    返回 None = 路径不在或不是目录。uid/gid/mode 的偏移与 make_shellvol._mk_inode 一致
+    （75/77/79），mode 掩成 0o7777（卷里存的是 S_IFDIR|mode）。"""
+    inodes = struct.unpack_from("<I", vol_bytes, 40)[0]
+    cur = 0
+    rec = None
+    for part in [p for p in TP.alias_vol_path(path).split("/") if p]:
+        hit = None
+        for i, nm, r in TP._entries(vol_bytes, cur, inodes):
+            if nm == part:
+                hit = (i, r)
+                break
+        if hit is None:
+            return None
+        cur, rec = hit[0], hit[1]
+    if rec is None or rec[0] != 2:
+        return None
+    return (struct.unpack_from("<H", rec, 75)[0],
+            struct.unpack_from("<H", rec, 77)[0],
+            struct.unpack_from("<H", rec, 79)[0] & 0o7777)
+
+
+def verify_home_dirs(vol_bytes):
+    """回读自证：预置的每一级都必须存在，且 uid/gid/mode 与请求的一致。"""
+    bad = []
+    for path, uid, gid, mode in HOME_PRESET_DIRS:
+        got = vol_dir_attr(vol_bytes, path)
+        if got is None:
+            bad.append("%s 不存在（或不是目录）" % path)
+        elif (got[0], got[1], got[2]) != (uid, gid, mode):
+            bad.append("%s 是 uid=%d gid=%d mode=%04o（期望 uid=%d gid=%d mode=%04o）"
+                       % (path, got[0], got[1], got[2], uid, gid, mode))
+    return bad
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--vol-in", default=None, help="输入卷（构建期卷链上一步）")
@@ -279,6 +366,9 @@ def main():
 
     for d in STATE_DIRS:
         vol.mkdirs(d, mode=0o777)
+    # ★ v0.13：预置用户下载目录（/home/vimtu、/home/vimtu/Downloads = uid 1000 gid 1000 0755）。
+    #   幂等：卷里已经有的目录原样保留（本工具在卷链里跑两次）。见 HOME_PRESET_DIRS 的注释。
+    preset_home_dirs(vol)
     if args.writable_roots:
         for d in ("/bin", "/usr", "/usr/share", "/etc", "/opt", REPO_VOL, "/var",
                   "/var/lib"):
@@ -301,6 +391,13 @@ def main():
     if not verify_vol(out, files):
         return 1
     print("    卷自检 OK：%d 个文件逐字节回读一致" % len(files))
+    # ★ v0.13：目录预置也必须**回读自证**（独立解析器，不看写入时的中间状态）
+    bad = verify_home_dirs(out)
+    if bad:
+        sys.stderr.write("目录预置自检失败：%s\n" % "；".join(bad))
+        return 1
+    print("    [home] 目录自检 OK：/home(root:0755)、/home/vimtu(1000:1000 0755)、"
+          "/home/vimtu/Downloads(1000:1000 0755)")
 
     if args.fixture_img:
         if not args.system:

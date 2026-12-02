@@ -88,6 +88,12 @@ struct Ev64Event {
 #define V64_KEY_F2         0xF9u
 #define V64_KEY_PAGEUP     0xF8u
 #define V64_KEY_PAGEDOWN   0xF7u
+/* ★ 阶段一·键盘死角：Home / End（内核 kernel/input.h 的 KBD_KEY_HOME/END = 0xF6/0xF5，同值）。
+ *   为什么一定是这两个值：0xF0..0xF4 被内核当 UTF-8 首字节/字符用（explorer64 / theme64），
+ *   0xF7..0xFA 已经给 PageDown/PageUp/F2/Delete —— 空位只剩 0xF5/0xF6。
+ *   各 app 请用这里的名字，不要再抄魔数；Insert（E0 52）内核**不送**（无空位，见 input.h 的说明）。 */
+#define V64_KEY_END        0xF5u
+#define V64_KEY_HOME       0xF6u
 
 /* 单对象上限（= kernel/proc64.h 的 SHM64_MAX_PAGES64 * 4KiB） */
 #define V64_SHM_MAX_BYTES  (2u * 1024u * 1024u)   /* v0.5.0：内核 SHM64_MAX_PAGES64 16 -> 512（= 2 MiB），大窗口要用 */
