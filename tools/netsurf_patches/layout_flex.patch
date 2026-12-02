@@ -1,0 +1,316 @@
+--- a/content/handlers/html/layout_flex.c
++++ b/content/handlers/html/layout_flex.c
+@@ -223,23 +223,40 @@
+ 	struct box *b = item->box;
+ 
+ 	switch (b->type) {
+ 	case BOX_BLOCK:
++		success = layout_block_context(b, -1, ctx->content);
++		break;
++	case BOX_INLINE_BLOCK:
++		/* CSS Flexbox §4: the children of a flex container are
++		 * blockified, so an inline-level item is laid out exactly like
++		 * a block-level one.  Upstream only handled BOX_BLOCK here. */
+ 		success = layout_block_context(b, -1, ctx->content);
+ 		break;
+ 	case BOX_TABLE:
+ 		b->float_container = b->parent;
+ 		success = layout_table(b, available_width, ctx->content);
+ 		b->float_container = NULL;
+ 		break;
+ 	case BOX_FLEX:
++	case BOX_INLINE_FLEX:
+ 		b->float_container = b->parent;
+ 		success = layout_flex(b, available_width, ctx->content);
+ 		b->float_container = NULL;
+ 		break;
+ 	default:
+-		assert(0 && "Bad flex item back type");
+-		success = false;
++		/* v0.12.22: the item type set this code assumes (BOX_BLOCK,
++		 * BOX_TABLE, BOX_FLEX) is narrower than what box_construct /
++		 * box_normalise can actually put inside a flex container
++		 * (anonymous inline containers, BOX_INLINE_*, table parts...).
++		 * The old code did `assert(0)` + `return false`, i.e. one odd
++		 * child aborted the process (this build does *not* define
++		 * NDEBUG, so the assert is live) or blanked the whole page.
++		 * Degrade instead: leave the box's dimensions alone and keep
++		 * laying the rest of the container out. */
++		NSLOG(flex, WARNING, "box %p: unexpected flex item type %d, "
++				"left as-is", b, (int)b->type);
++		success = true;
+ 		break;
+ 	}
+ 
+ 	if (!success) {
+@@ -265,8 +282,9 @@
+ 	struct box *b = item->box;
+ 	int content_min_width = b->min_width;
+ 	int content_max_width = b->max_width;
+ 	int delta_outer_main = lh__delta_outer_main(ctx->flex, b);
++	bool explicit_main_size = false;
+ 
+ 	NSLOG(flex, DEEPDEBUG, "box %p: delta_outer_main: %i",
+ 			b, delta_outer_main);
+ 
+@@ -280,11 +298,17 @@
+ 					b->style, ctx->unit_len_ctx,
+ 					item->basis_length,
+ 					item->basis_unit));
+ 		}
++		explicit_main_size = true;
+ 
+ 	} else if (item->basis == CSS_FLEX_BASIS_AUTO) {
+ 		item->base_size = ctx->horizontal ? b->width : b->height;
++		/* A specified preferred size (`width` in a row container,
++		 * `height` in a column container) is an explicit flex base size
++		 * too (CSS Flexbox §9.2.3 B), so it must not be clamped to the
++		 * container's available main size either. */
++		explicit_main_size = (item->base_size != AUTO);
+ 	} else {
+ 		item->base_size = AUTO;
+ 	}
+ 
+@@ -309,11 +333,22 @@
+ 	}
+ 
+ 	item->base_size += delta_outer_main;
+ 
+-	if (ctx->horizontal) {
++	if (ctx->horizontal && explicit_main_size == false) {
++		/* Content-derived main size ("width: auto", no flex-basis): only
++		 * bound it by the space available so that UNKNOWN_MAX_WIDTH /
++		 * INT_MAX can never leak into the arithmetic below.
++		 *
++		 * An **explicit** base size must NOT be clamped here.  CSS
++		 * Flexbox §9.2 step 3 makes flex-basis / the preferred size the
++		 * item's *initial* main size, and §9.7 gives space back through
++		 * `flex-shrink` only.  Clamping it to `available_width` (the old
++		 * `min(item->base_size, available_width)`) silently shrank every
++		 * author-sized flex item to the container's width — with a
++		 * narrow container that is min-content, which is exactly the
++		 * "flex item collapsed to min-content" symptom. */
+ 		item->base_size = min(item->base_size, available_width);
+-		item->base_size = max(item->base_size, content_min_width);
+ 	}
+ 
+ 	item->target_main_size = item->base_size;
+ 	item->main_size = item->base_size;
+@@ -326,10 +361,38 @@
+ 	if (item->main_size < item->min_main + delta_outer_main) {
+ 		item->main_size = item->min_main + delta_outer_main;
+ 	}
+ 
++	/* CSS Flexbox §4.5: on a flex item `min-width: auto` (which reaches
++	 * us as item->min_main == 0, i.e. inadmissible) resolves to the
++	 * *content-based minimum size*.  That floor belongs to the
++	 * hypothetical main size — the old code applied it to the flex base
++	 * size instead (`max(base_size, content_min_width)`), which shrank
++	 * explicit sizes and fed a wrong number into the scaled shrink
++	 * factor of §9.7 step 5. */
++	if (ctx->horizontal && item->min_main <= 0 &&
++	    item->main_size < content_min_width + delta_outer_main) {
++		item->main_size = content_min_width + delta_outer_main;
++	}
++
+ 	NSLOG(flex, DEEPDEBUG, "flex-item box: %p: base_size: %i, main_size %i",
+ 			b, item->base_size, item->main_size);
++
++	/* v0.12.22 truth channel: everything the size arithmetic decided, at
++	 * a level that is not compiled out (this build has no WITH_NSLOG and
++	 * NETSURF_LOG_LEVEL defaults to INFO, so every NSLOG(flex, DEEPDEBUG)
++	 * above is dead code).  Printed only with the frontend's verbose
++	 * switch on (user/browser/vimtu_main.c VIMTU_VERBOSE_LOG). */
++	NSLOG(flex, INFO,
++			"item %p type %d horiz %d basis %d explicit %d "
++			"css_w %d css_h %d cmin %d cmax %d delta %d "
++			"base %d main %d target %d avail %d",
++			b, (int)b->type, (int)ctx->horizontal,
++			(int)item->basis, (int)explicit_main_size,
++			b->width, b->height,
++			content_min_width, content_max_width, delta_outer_main,
++			item->base_size, item->main_size,
++			item->target_main_size, available_width);
+ 
+ 	return true;
+ }
+ 
+@@ -360,19 +423,32 @@
+ 				horizontal ? &item->min_cross : &item->min_main,
+ 				b->margin, b->padding, b->border);
+ 		b->float_container = NULL;
+ 
+-		NSLOG(flex, DEEPDEBUG, "flex-item box: %p: width: %i",
+-				b, b->width);
++		/* v0.12.22 truth channel (see base_and_main_sizes): the only
++		 * place where "did the author's width/height reach b->width /
++		 * b->height at all?" can be read without a debugger. */
++		NSLOG(flex, INFO, "box %p type %d: layout_find_dimensions -> "
++				"w %d h %d min_w %d max_w %d marg %d,%d,%d,%d",
++				b, (int)b->type, b->width, b->height,
++				b->min_width, b->max_width,
++				b->margin[TOP], b->margin[RIGHT],
++				b->margin[BOTTOM], b->margin[LEFT]);
+ 
+ 		item->box = b;
+ 		item->basis = css_computed_flex_basis(b->style,
+ 				&item->basis_length, &item->basis_unit);
+ 
+ 		css_computed_flex_shrink(b->style, &item->shrink);
+ 		css_computed_flex_grow(b->style, &item->grow);
+ 
+-		layout_flex__base_and_main_sizes(ctx, item, available_width);
++		if (!layout_flex__base_and_main_sizes(ctx, item,
++				available_width)) {
++			/* v0.12.22: the return value used to be ignored; a
++			 * failed item layout silently produced a zero-sized
++			 * item instead of being reported. */
++			NSLOG(flex, ERROR, "box %p: size resolution failed", b);
++		}
+ 	}
+ }
+ 
+ /**
+@@ -846,8 +922,26 @@
+ 
+ 			if (!layout_flex_item(ctx, item, b->width)) {
+ 				return false;
+ 			}
++		} else {
++			/* Column container: the resolved target main size *is* the
++			 * item's used height — CSS Flexbox §9.7, last step of
++			 * "Resolving Flexible Lengths" ("set the item's main size
++			 * to its target main size").  Upstream never wrote it back
++			 * for the vertical axis, so in a `flex-direction: column`
++			 * container `flex-grow` / `flex-shrink` had no effect at
++			 * all and `box_size_main` below used the item's own
++			 * height instead of the resolved one. */
++			b->height = item->target_main_size -
++					lh__delta_outer_height(b);
++
++			if (!layout_flex_item(ctx, item,
++					(b->width == AUTO) ?
++						ctx->available_cross :
++						b->width)) {
++				return false;
++			}
+ 		}
+ 
+ 		box_size_main = lh__box_size_main(ctx->horizontal, b);
+ 		box_pos_main = ctx->horizontal ? &b->x : &b->y;
+@@ -883,8 +977,43 @@
+ 			if (line->cross_size < cross_size) {
+ 				line->cross_size = cross_size;
+ 			}
+ 		}
++
++		/* v0.12.22 truth channel: what the main placement actually wrote
++		 * into the box (this is the number the plotter paints). */
++		NSLOG(flex, INFO,
++				"place %p: target_main %d main_pos %d "
++				"x %d y %d w %d h %d line_cross %d",
++				b, item->target_main_size, main_pos,
++				b->x, b->y, b->width, b->height, line->cross_size);
++	}
++
++	/* CSS Flexbox §9.4: a line's cross size is the largest outer cross
++	 * size of its items.  The loop above only sees sizes *after* the item
++	 * layout, so a line whose items are all out of flow (or whose boxes
++	 * report no cross size) can come out as 0 — and a 0 cross size makes
++	 * the *next* line overlap this one in layout_flex__place_lines()
++	 * (line->pos never advances).  Fall back to the plain maximum. */
++	if (line->cross_size <= 0) {
++		for (size_t i = line->first; i < item_count; i++) {
++			struct flex_item_data *item = &ctx->item.data[i];
++			int cross_size;
++
++			if (lh__box_is_absolute(item->box)) {
++				continue;
++			}
++
++			cross_size = lh__box_size_cross(ctx->horizontal,
++					item->box) +
++					lh__delta_outer_cross(ctx->flex, item->box);
++			if (line->cross_size < cross_size) {
++				line->cross_size = cross_size;
++			}
++		}
++
++		NSLOG(flex, INFO, "line %zu: cross_size floor -> %d",
++				line - ctx->line.data, line->cross_size);
+ 	}
+ 
+ 	return true;
+ }
+@@ -1048,8 +1177,10 @@
+ {
+ 	int max_height, min_height;
+ 	struct flex_ctx *ctx;
+ 	bool success = false;
++	int main_size_out = 0;
++	int cross_size_out = 0;
+ 
+ 	ctx = layout_flex_ctx__create(content, flex);
+ 	if (ctx == NULL) {
+ 		return false;
+@@ -1057,16 +1188,30 @@
+ 
+ 	NSLOG(flex, DEEPDEBUG, "box %p: %s, available_width %i, width: %i",
+ 			flex, ctx->horizontal ? "horizontal" : "vertical",
+ 			available_width, flex->width);
++
++	/* v0.12.22 truth channel: container-level entry values.  Kept at INFO
++	 * because this build has no WITH_NSLOG, so the DEEPDEBUG line above is
++	 * compiled out (NETSURF_LOG_LEVEL defaults to INFO). */
++	NSLOG(flex, INFO, "container %p type %d horiz %d wrap %d: "
++			"avail_w %d own_w %d own_h %d",
++			flex, (int)flex->type, (int)ctx->horizontal, (int)ctx->wrap,
++			available_width, flex->width, flex->height);
+ 
+ 	layout_find_dimensions(
+ 			ctx->unit_len_ctx, available_width, -1,
+ 			flex, flex->style, NULL, &flex->height,
+ 			NULL, NULL, &max_height, &min_height,
+ 			flex->margin, flex->padding, flex->border);
+ 
+-	available_width = min(available_width, flex->width);
++	if (flex->width != AUTO && flex->width != UNKNOWN_WIDTH) {
++		/* A flex container's own width bounds the space its items get,
++		 * but AUTO (INT_MIN) / UNKNOWN_WIDTH (INT_MAX) must never leak
++		 * into available_main: with AUTO, min() produced INT_MIN and
++		 * every item came out with a negative main size. */
++		available_width = min(available_width, flex->width);
++	}
+ 
+ 	if (ctx->horizontal) {
+ 		ctx->available_main = available_width;
+ 		ctx->available_cross = ctx->flex->height;
+@@ -1078,8 +1223,10 @@
+ 	NSLOG(flex, DEEPDEBUG, "box %p: available_main: %i",
+ 			flex, ctx->available_main);
+ 	NSLOG(flex, DEEPDEBUG, "box %p: available_cross: %i",
+ 			flex, ctx->available_cross);
++	NSLOG(flex, INFO, "container %p: available_main %d available_cross %d",
++			flex, ctx->available_main, ctx->available_cross);
+ 
+ 	layout_flex_ctx__populate_item_data(ctx, flex, available_width);
+ 
+ 	/* Place items onto lines. */
+@@ -1107,11 +1254,17 @@
+ 
+ 	success = true;
+ 
+ cleanup:
++	main_size_out = ctx->main_size;
++	cross_size_out = ctx->cross_size;
+ 	layout_flex_ctx__destroy(ctx);
+ 
+ 	NSLOG(flex, DEEPDEBUG, "box %p: %s: w: %i, h: %i", flex,
+ 			success ? "success" : "failure",
+ 			flex->width, flex->height);
++	NSLOG(flex, INFO, "container %p: %s main_size %d cross_size %d "
++			"-> w %d h %d", flex, success ? "done" : "FAILED",
++			main_size_out, cross_size_out,
++			flex->width, flex->height);
+ 	return success;
+ }

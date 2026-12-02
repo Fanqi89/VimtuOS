@@ -93,9 +93,13 @@ bing：`render boxes=2050 → 139`、`extents h 32689 → 471`、出现横向等
   **不许对外说"搜索框已验证"，只许说"排版恢复正常（extents/几何证据）"。**
 * `[flex]` 内部打点在本构建被 `-w` 与 NSLOG 级别编译掉（`VIMTU_VERBOSE_LOG=0`）；
   要深挖 flex 需一次 verbose 构建，且 verbose 会淹没串口。
-* `third_party/netsurf/` 被 `.gitignore:82` 忽略（由 `tools/fetch_port_sources.py` 拉取）：
-  **重跑那个脚本会覆盖 layout_flex.c 的手术**。保活方案（未做）：把补丁存成
-  `tools/neturf_patch_flex.py` 在拉取后打上。
+* `third_party/netsurf/` 被 `.gitignore:82` 忽略（由 `tools/fetch_port_sources.py` 拉取）。
+  ✅ **已加固（v0.13 起）**：6 处修复已固化成 `tools/netsurf_patches/layout_flex.patch`（12 hunk），
+  由 **`tools/netsurf_patch_flex.py`** 幂等重放：
+  * `tools/fetch_port_sources.py` 拉取成功后**自动**调用（打不上就 `fails.append("flex-patch")`，拉取脚本返回非 0）；
+  * `tools/netsurf_core_build_win.sh` 每次编 core 前也调一次（已打过就打 `SKIP`）。
+  实测：pristine 27,925 B → 打补丁 → SHA256 与手改版本**逐字节一致**；再跑 → `SKIP`；
+  `--revert` → 回到 pristine 也逐字节一致。**重建源码树不再丢排版修复。**
 * 既有边界：`g_syscall64_exit_to_kernel64` 是全局开关；信号按进程（非按线程）；
   futex 只 `WAIT`/`WAKE`；**没有 pthread** ——「能交替执行 + join 能返回」≠「pthread 可用」。
 * `display:grid` 仍是主动降级成 block（`content/handlers/css/utils.h:39-43`）。

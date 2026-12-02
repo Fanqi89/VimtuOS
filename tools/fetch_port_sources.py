@@ -2,6 +2,7 @@
 判据：解包后关键文件存在 + 打一行 "OK name bytes files"；失败要打印 HTTP 状态，不许静默。"""
 import io
 import os
+import subprocess
 import sys
 import tarfile
 import time
@@ -104,6 +105,20 @@ def main():
             print("OK   %-28s %s KB  members=%d  %.1fs  top=%s"
                   % (sub, format(len(data) // 1024, ","), n, time.time() - t0, top))
     print("\n===== %s =====" % ("ALL OK" if not fails else "FAILED: " + ", ".join(fails)))
+
+    # ★ v0.13：拉取之后**必须**把我们对 layout_flex.c 的修复重放回去。
+    #   third_party/ 被 .gitignore 忽略，重拉会静默丢掉排版修复（v0.12.22 的教训）。
+    if not fails:
+        patcher = os.path.join(ROOT, "tools", "netsurf_patch_flex.py")
+        if os.path.isfile(patcher):
+            rc = subprocess.call([sys.executable, patcher])
+            print("[fetch] netsurf_patch_flex.py rc=%d" % rc)
+            if rc != 0:
+                fails.append("flex-patch")
+                print("FAIL flex-patch：layout_flex.c 的修复没打上去，排版会退回单列")
+        else:
+            print("WARN 缺 tools/netsurf_patch_flex.py —— layout_flex.c 修复未重放")
+
     return 0 if not fails else 1
 
 

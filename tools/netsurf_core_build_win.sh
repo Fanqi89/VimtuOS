@@ -29,6 +29,14 @@ mkdir -p "$OBJ" "$LIBDIR"
 export LC_ALL=C
 CC=clang
 
+# ★ v0.13：每次编 core 之前把 layout_flex.c 的修复重放一遍（幂等，已打过就 SKIP）。
+#   third_party/ 被 .gitignore 忽略 —— 不这么做，重拉一次源码树排版修复就静默消失。
+if [ -f "$ROOT/tools/netsurf_patch_flex.py" ] && [ -f "$NS/content/handlers/html/layout_flex.c" ]; then
+  if command -v py >/dev/null 2>&1; then PYPATCH="py -3"; else PYPATCH="${PYTHON:-python}"; fi
+  $PYPATCH "$ROOT/tools/netsurf_patch_flex.py" || { echo "ERROR: layout_flex.c 补丁打不上（排版会退回单列）" >&2; exit 2; }
+fi
+
+
 if [ ! -d "$NS/libwapcaplet" ]; then
   echo "找不到 NetSurf 源码树：$NS（先跑 py -3 tools/fetch_port_sources.py）" >&2
   exit 2
