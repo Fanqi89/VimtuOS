@@ -57,6 +57,15 @@ PY = sys.executable
 sys.path.insert(0, HERE)
 import qemuhelp as qh          # free_port / Monitor / wait_desktop / read_log / wait_mark
 
+# ★ 控制台编码硬化（chcp 936 / gbk）：范式同 tests/status_report.py:23-26。
+#   本脚本 print 子进程输出（UTF-8 解码后可能含 U+FFFD）与中文断言名，gbk 编不出
+#   U+FFFD 时 print 抛 UnicodeEncodeError，验收在启动阶段就死。只改输出编码，不动判据。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 PORT = 8766
 TIMEOUT = 600
 KEEP = "--keep" in sys.argv
@@ -191,13 +200,13 @@ def build_repo():
                         "--spec", os.path.join(TOOLS, "vpm_shipped_spec.json"),
                         "--out", out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0:
-        raise SystemExit("vpm_build 失败：\n" + r.stdout.decode("utf-8", "replace"))
+        raise SystemExit("vpm_build 失败：\n" + r.stdout.decode("utf-8", "backslashreplace"))
     r = subprocess.run([PY, os.path.join(TOOLS, "vpm_repo.py"),
                         "--dir", out, "--type", "native", "--name", "local",
                         "--out", os.path.join(out, "Packages")],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0:
-        raise SystemExit("vpm_repo 失败：\n" + r.stdout.decode("utf-8", "replace"))
+        raise SystemExit("vpm_repo 失败：\n" + r.stdout.decode("utf-8", "backslashreplace"))
     return out
 
 
@@ -273,7 +282,8 @@ def build_fixture(repo, img, http_url):
               % " / ".join(DEB_CANDIDATES))
     cmd += ["--store-task", task_path]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(r.stdout.decode("utf-8", "replace"), end="")
+    # ★ backslashreplace：非 UTF-8 字节转 \xNN，不注入 gbk 编不出的 U+FFFD。
+    print(r.stdout.decode("utf-8", "backslashreplace"), end="")
     return r.returncode == 0
 
 

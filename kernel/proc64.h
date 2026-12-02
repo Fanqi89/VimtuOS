@@ -57,6 +57,7 @@
 //   [PROC64] wait4 pid=<n> status=<n>
 //   [PROC64] kill pid=<n> sig=<n>
 //   [PROC64] exit pid=<n> code=<n> cr3_released=1
+//   [PROC64] exit-late pid=<n> code=<n> threads=0               （★ 兜底收尾路径专用，紧跟 exit 行）
 //   [PROC64] selftest PASS / [PROC64] selftest FAIL mask=<n>
 //   [PROC64] uefi exp A stage=<map|enter|ok|fail> err=<hex>        （实验构建专用，见下）
 //   [PROC64] uefi exp B stage=<build|cr3|enter|ok|fail> err=<hex>  （实验构建专用）
@@ -126,6 +127,43 @@ void proc64_switch_to64(int pid);
 // 收回用户区（叶子物理页 + PT/PD）并释放 PDPT/PML4；进程槽转 FREE。
 // 必须先把 CR3 切回内核地址空间（内部会做）。
 void proc64_destroy64(int pid);
+// ==================== ★ 本批：ppid=0 孤儿进程的内核侧收尸 ====================
+// 为什么需要它（真缺陷）：app64 用 proc64_start_elf64() 拉起的进程 ppid=0，没有父进程会调
+//   wait4 —— 它们退出后 p64_exit64 只把槽置 PROC64_EXITED（僵尸），真正抹槽的
+//   proc64_destroy64() 只有 wait4 才会调。串口实证：`[PROC64] create pid=24 … ppid=0` 之后有
+//   `[PROC64] exit pid=24 code=0 …`，却**没有** `[PROC64] reap pid=24`；128 个槽会被慢慢吃掉。
+// 语义：扫描进程表，对**同时**满足下列条件的槽调 proc64_destroy64(pid)，返回回收个数：
+//   * state == PROC64_EXITED（僵尸态，地址空间/fd 已经收干净）；
+//   * ppid == 0（**只做这一种** —— 不做"父进程已死"的推断：pid 会复用，推错就是杀别人的进程）；
+//   * pid != 当前进程 pid（绝不动自己）；
+//   * 每槽只回收一次（destroy 之后 state == FREE，下一轮自然不再命中）。
+//   ★ 只能在**任务上下文**调用（会关 fd 表、放页表、调 flock64_proc_release64 ——
+//     这些都要拿锁/碰内核堆，绝不能在 IRQ 里做）。挂接点 = task64.cpp 的 task_drain_reap()
+//     里的周期性维护（每 64 次 drain ≈ 256 ms 一次），那里已经是任务上下文且本来就在 kfree。
+// 打点：保留 proc64_destroy64 里既有的 `[PROC64] reap pid=<n>`，另加一行便于取证：
+//   `[PROC64] reap orphan pid=<n> name=<s>`
+int  proc64_reap_orphans64(void);
+
+// ==================== ★ 本批：协作式终止的**兜底收尾** ====================
+// 为什么需要它（真缺陷，1 红 1 绿的收尾竞态）：clone 线程 + exit_group 的协作式终止下，兄弟线程可能
+//   已经收到 kill_req、但还没走到安全点、还没置 DEAD —— task64_proc_threads64 仍把它们算作活任务。
+//   而 exit_group 的发起者（组长）通常**最先**退：组长看到 others>=1 -> 只死自己；两个被杀者到安全点
+//   后也各自看到 others>=1 -> 也只死自己。三个人都没看到 others==0 -> 进程永远不转 EXITED，
+//   `[PROC64] exit` 一行不打、Proc64 槽泄漏（串口实证：只有 thread exit / reap，没有 exit pid=24）。
+//   proc64_thread_exit64 的 others>0 分支因此把退出语义记在进程上并置 exit_pending（幂等门）。
+// 语义：扫描进程表，对**同时**满足下列条件的槽做一次完整收尾，返回收尾个数：
+//   * state != PROC64_EXITED / PROC64_FREE（活槽：空槽与已收尾的僵尸都不碰）；
+//   * p->exit_pending != 0（有线程在"只死自己"那一支记过退出语义 = 幂等门）；
+//   * 该 proc 名下**已无活任务**（task64 的任务表按 proc 指针数，FREE/DEAD 不算 —— 与
+//     task64_proc_threads64 同一口径，但按指针筛，组长先被回收也不会误判成 0）。
+// 收尾做的事（与快路径 p64_exit64 共用 p64_teardown64，只做一次）：
+//   `[PROC64] exit pid=<n> code=<c> cr3_released=1 pages_freed=<n>`（格式与快路径**一字不差**，
+//   pages 在释放前用 p64_count_pages64 取）、清 exit_pending、置 EXITED；随后
+//   `[PROC64] exit-late pid=<n> code=<c> threads=0`（兜底路径专属打点）；最后 proc64_destroy64(pid)
+//   抹槽（它会打既有的 `[PROC64] reap pid=<n>`）。
+// ★ 只能在**任务上下文**调用（会关 fd 表/放页表/调 flock64/wl64/drm64 的回收钩子）。
+//   挂接点 = task64.cpp 的 task64_maintenance64（task_drain_reap 每 64 次 ≈ 256 ms 一拍）。
+int  proc64_finish_pending_exits64(void);
 
 // ==================== 查询 ====================
 int   proc64_current_pid64();                     // 当前进程 pid；-1 = 不在进程上下文

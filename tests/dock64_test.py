@@ -31,9 +31,20 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
-import qemuhelp as qh                      # noqa: E402
+import qemuhelp as qh                      # noqa: E402  （free_port / Monitor / read_log）
 import startmenu64_test as SM              # noqa: E402  （Monitor/Cursor：相对鼠标驱动）
 import install_persist64_test as P         # noqa: E402  （find_qemu / 卷解析工具）
+
+# ★ 控制台编码硬化（chcp 936 / gbk）：范式同 tests/status_report.py:23-26。
+#   本脚本的断言名里带 ⑪⑫⑬…（U+246A 起）与 ⇒ 这类 **GBK 编不出**的字符，直接 print 到
+#   gbk 控制台会抛 UnicodeEncodeError，验收在启动阶段就死。只改输出编码，不动判据。
+#   ★ 放在上面三行 import 之后：SM/P 两个模块自己也会 reconfigure（errors=strict），
+#     这里最后设一次 errors="replace"，保证本脚本的输出策略是最终生效的那个。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 QEMU = P.T.find_qemu()
 DISK = os.path.join(ROOT, "build64", "sysdisk.img")
@@ -123,7 +134,9 @@ def read_conf_from_img(path):
         if b == 0 or b == 0xFF or b < 9 or (13 < b < 32):
             break
         out.append(b)
-    return out.decode("utf-8", "replace")
+    # ★ backslashreplace：串口日志里的非 UTF-8 字节转 \xNN，不注入 gbk 编不出的 U+FFFD
+    #   （这份文本会被 print 出来，见 check()/geom() 的 detail）。
+    return out.decode("utf-8", "backslashreplace")
 
 def cur_of():
     return CUR

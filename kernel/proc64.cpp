@@ -79,6 +79,18 @@ struct Proc64 {
     uint32_t term_sig;          // 被哪个信号终止（0 = 正常退出；★ A4-5 起由 sig64 真投递时置位）
     uint32_t death_sig;         // ★ A4-5：本进程"正在因为哪个信号而死"（proc64_task_entry64 把它交给 p64_exit64）
     uint32_t sigchld;           // 有子可收（子进程退出时置位；SIGCHLD 交给既有 wait4，不投递）
+    // ★ 本批：exit_group 的退出码/死因由**发起者**记在这里。协作式 kill 之后最后一个退出的
+    //   往往是被杀的兄弟线程（它自己只知道 rc=0），p64_exit64 必须用组退出码而不是那个 0 ——
+    //   否则 `exit_group(1)` 会变成 `[PROC64] exit pid=N code=0`（wait4 拿到的 status 也跟着错）。
+    uint32_t group_exit;
+    // ★ 本批：**兜底收尾标记**。协作式终止（kill_req）下"最后一个线程"这个判定存在竞态：
+    //   组长（exit_group 发起者）通常最先退、被杀兄弟还没到安全点（还是活任务，仍被
+    //   task64_proc_threads64 计入）—— 于是每个线程都看到 others>0，谁都不做进程收尾，
+    //   进程永远不转 EXITED、Proc64 槽泄漏（串口实证：只有 thread exit / reap，没有 [PROC64] exit）。
+    //   所以 others>0 的分支把退出语义记在进程上并置这一位；真正的收尾由
+    //   proc64_finish_pending_exits64（task64 的维护节拍，任务上下文）在"确实没有活任务"时做。
+    //   幂等门：只认这一位，收尾前清 0 / 收尾后 state=EXITED，绝不做第二次。
+    uint32_t exit_pending;
     int32_t  pgid;              // ★ A4-5：进程组 id（fork 继承；create 时 = 自己的 pid；setpgid(109) 改）
     uint32_t alarm_sec;         // alarm() 记录的秒数（无投递；SIGALRM 不产生信号 —— 如实）
     // ★ v0.9.39：ITIMER_REAL / alarm()（SIGALRM 的**真**来源）。以前 alarm 只记录、不投递，
@@ -1118,6 +1130,7 @@ int proc64_create64(const char* name, int ppid) {
     if (g_next_pid64 <= 0) g_next_pid64 = 1;
     p->ppid    = ppid;
     p->state   = PROC64_READY;
+    p->exit_pending = 0;                             // ★ 本批：兜底收尾标记（p64_zero 已清；显式再钉一次）
     p->cr3     = p->pml4_phys;
     p->fs_base = 0;
     p->gs_base = 0;                                  // ★ v0.9.45（W2）：TEB 基址清零
@@ -1193,7 +1206,12 @@ void proc64_destroy64(int pid) {
         // ★ 本批：线程解耦后一个进程可能有多条任务（兄弟线程）。只杀 p->task_id 会留下孤立的
         //   兄弟线程 —— 它们继续在**即将被释放的地址空间**上跑（立刻 #PF），而且释放完 Proc64
         //   结构后它们 TCB 里的 proc 指针还指着这块已被复用的内存。所以按 proc 指针杀**全部**。
-        const int killed = task64_kill_proc64(p, 0);
+        // ★ 本批（协作式 kill）：这里必须用**强杀**变体，不能用 task64_kill_proc64 ——
+        //   本函数紧接着就要 free PML4/PDPT/用户页并把槽置 FREE。协作式的 kill_req 会让被杀
+        //   任务**还能被调度**，切进去就装载一块已释放的 CR3（立刻 #PF / 三重故障）。
+        //   强杀的代价 = 每条任务泄漏 32 KiB 内核栈（kill_forced=1，回收路径不 kfree），
+        //   换来"绝不恢复一块已释放的栈 / 绝不装载一块已释放的页表"。见 task64.h 的说明。
+        const int killed = task64_kill_proc_force64(p, 0);
         if (killed > 0) {
             dbg64_line_begin64();
             dbg64_str("[PROC64] destroy pid=");
@@ -1236,12 +1254,56 @@ void proc64_destroy64(int pid) {
     dbg64_line_end64();
 }
 
-// 退出：记退出码/信号 -> **释放地址空间与 CR3** -> 置 EXITED（僵尸，等父进程 wait4 收）。
-// 为什么地址空间立刻还：僵尸只需要"退出码 + 状态"，用户页/页表页没有保留价值（Linux 会保留
-// 一部分用于 core dump/调试，本内核没有那些设施）。
-static void p64_exit64(Proc64* p, uint32_t code, uint32_t sig) {
-    if (!p || p->state == PROC64_EXITED) return;
-    const uint32_t pages = p64_count_pages64(p);
+// ==================== ★ 本批：ppid=0 孤儿进程的内核侧收尸 ====================
+// 判据集中在这里（自检也用它）：**只收**"僵尸 + ppid==0 + 不是自己"的槽。
+//   为什么不做"父进程已死"的推断：槽会复用，任何按"父 pid 现在指向谁"的判定都可能把
+//   别人正在用的进程当成孤儿 —— 判错就是杀别人的进程。所以只认 ppid==0 这一种（app64 拉起的）。
+static int p64_reapable_orphan64(const Proc64* p, int cur_pid) {
+    if (!p) return 0;
+    if (p->state != PROC64_EXITED) return 0;            // 只收僵尸（地址空间/fd 已在 p64_exit64 收完）
+    if (p->pid <= 0) return 0;
+    if (p->ppid != 0) return 0;                         // ★ 只做 ppid==0 这一种
+    if (cur_pid > 0 && (int)p->pid == cur_pid) return 0; // 绝不动自己
+    return 1;
+}
+
+// 周期性扫描（调用点 = task64.cpp 的 task_drain_reap -> task64_maintenance64；每 64 次 drain
+// ≈ 256 ms 一次）。为什么必须在**任务上下文**：proc64_destroy64 会关 fd 表、放页表、
+// 调 flock64_proc_release64 / wl64 / drm64 的回收钩子 —— 都要拿锁/碰内核堆，IRQ 里绝不许做。
+int proc64_reap_orphans64(void) {
+    int n = 0;
+    Proc64* cur = p64_current64();
+    const int cur_pid = cur ? (int)cur->pid : -1;       // -1 = 没有进程上下文（任务 0 / 内核线程）
+    for (int i = 0; i < PROC64_MAX; i++) {
+        Proc64* p = &g_procs[i];
+        if (!p64_reapable_orphan64(p, cur_pid)) continue;
+        const int pid = (int)p->pid;
+        // 名字与 pid 都会被 proc64_destroy64 的 p64_zero 抹掉 —— 先拷出来给取证打点用。
+        char nm[PROC64_NAME_MAX];
+        p64_strcpy_n(nm, p->name, PROC64_NAME_MAX);
+        proc64_destroy64(pid);                          // 既有路径：fd/页表/flock/shm/wl/drm + `[PROC64] reap`
+        dbg64_line_begin64();
+        dbg64_str("[PROC64] reap orphan pid=");
+        dbg64_dec((uint64_t)pid);
+        dbg64_str(" name=");
+        dbg64_str(nm);
+        dbg64_nl();
+        dbg64_line_end64();
+        n++;
+    }
+    return n;
+}
+
+// ==================== 退出收尾：快/慢两条路**共用**的资源清理段 ====================
+// 为什么抽出来（本批）：协作式终止的兜底路径（proc64_finish_pending_exits64，见下）必须在
+//   "确实没有活线程"的节拍上做**和快路径一模一样**的收尾：释放地址空间/fd 表/shm/dev/evq/
+//   wl/drm + flock + r3drv + `[PROC64] exit …` 打点。两份实现迟早漂移，而那条打点是测试判据
+//   （格式一字不改）。所以 p64_exit64 只剩一个幂等门，真正的收尾只在这里。
+// 前置条件：p 是活槽（state != FREE/EXITED）；**幂等门由调用方把守**。
+// ★ 兜底路径跑在**别人**的 CR3 上，所以这里必须保留 p64_cr3_is64(p) 判据：
+//   只有"退出的是**当前任务自己**的进程"时才能动 CR3/TCB，否则会把维护者自己的地址空间切走。
+static void p64_teardown64(Proc64* p, uint32_t code, uint32_t sig) {
+    const uint32_t pages = p64_count_pages64(p);        // 必须在释放之前取（与既有口径一致）
     // ★ 只有"退出的是**当前任务自己**的进程"时才能动 CR3/TCB：
     //   kill 路径是在**别人**（父进程）的上下文里替目标收尾的，那时当前任务的 CR3 属于父进程、
     //   绝不能切走 —— 否则父进程一回到 ring3 就取指 #PF（实测症状：kill 之后父进程在
@@ -1272,6 +1334,7 @@ static void p64_exit64(Proc64* p, uint32_t code, uint32_t sig) {
     // ★ v0.12.20：进程退出 = 放掉它的全部文件锁（flock 的"进程一死锁就没了"）
     if (flock64_proc_release64) (void)flock64_proc_release64((int)p->pid);
     ev64_reset64(&p->evq);
+    p->exit_pending = 0;                 // ★ 幂等门：收尾之后绝不允许第二次（兜底路径还会先清一次）
     p->cr3       = 0;
     p->exit_code = code & 0xFFu;
     p->term_sig  = sig;
@@ -1294,6 +1357,67 @@ static void p64_exit64(Proc64* p, uint32_t code, uint32_t sig) {
     if (p->term_sig) { dbg64_str(" sig="); dbg64_dec((uint64_t)p->term_sig); }
     dbg64_nl();
     dbg64_line_end64();
+}
+
+// 退出：记退出码/信号 -> **释放地址空间与 CR3** -> 置 EXITED（僵尸，等父进程 wait4 收）。
+// 为什么地址空间立刻还：僵尸只需要"退出码 + 状态"，用户页/页表页没有保留价值（Linux 会保留
+// 一部分用于 core dump/调试，本内核没有那些设施）。
+// ★ 快路径（原来就有的一条）：**最后一个线程**自己退出时在这里就地收尾。
+// ★ 幂等：已 EXITED 的槽再进来直接返回（绝不做第二次）。
+static void p64_exit64(Proc64* p, uint32_t code, uint32_t sig) {
+    if (!p || p->state == PROC64_EXITED) return;
+    p64_teardown64(p, code, sig);
+}
+
+// 兜底路径的判据（自检 bit6 与扫描循环共用同一份实现；纯表级，不碰 task64/不分配）。
+// `exit_pending` 就是幂等门：只处理置了位的活槽。
+static int p64_exit_pending64(const Proc64* p) {
+    if (!p) return 0;
+    if (p->state == PROC64_FREE || p->state == PROC64_EXITED) return 0;  // 空槽 / 已收尾
+    if (p->pid <= 0) return 0;
+    if (!p->exit_pending) return 0;                                      // 幂等门
+    return 1;
+}
+
+// ==================== ★ 本批：协作式终止的**兜底收尾** ====================
+// 为什么需要（真缺陷，1 红 1 绿）：clone 线程 + exit_group 走协作式终止（kill_req）时，兄弟线程
+//   可能已经收到 kill_req、但还没走到安全点、还没置 DEAD —— task64_proc_threads64 仍把它们算作
+//   活任务。而 exit_group 的发起者（组长）通常**最先**退：组长看到 others>=1 -> 只死自己；两个
+//   被杀者到安全点后也各自看到 others>=1 -> 也只死自己。三个人都没看到 others==0 -> 进程永远
+//   不转 EXITED、`[PROC64] exit` 一行不打、Proc64 槽泄漏（串口实证：只有 thread exit / reap，
+//   没有 `[PROC64] exit pid=24`）。竞态在"谁是最后一个"的判定上，**不能**靠调计数公式修：
+//   必须把收尾搬到"确实没有活任务"的节拍上。
+// 判据（三条同时成立才收）：state != EXITED && exit_pending && 该 proc 名下没有活任务。
+// 幂等门：只认 exit_pending；调用前先清 0、p64_teardown64 里再清一次 -> 绝不做第二次。
+// 上下文：只在 task64.cpp 的 task64_maintenance64（任务上下文，≈256 ms 一拍）调用 ——
+//   会关 fd 表/放页表/调 flock64 与 wl64/drm64 的回收钩子，IRQ 里绝不许做。
+// 打点顺序（测试判据依赖）：[PROC64] exit（与快路径一字不差）-> [PROC64] exit-late -> reap。
+int proc64_finish_pending_exits64(void) {
+    int n = 0;
+    for (int i = 0; i < PROC64_MAX; i++) {
+        Proc64* p = &g_procs[i];
+        if (!p64_exit_pending64(p)) continue;
+        // ★ 必须按 **proc 指针**数活任务，不能再用 p->task_id 去问 task64_proc_threads64：
+        //   组长（p->task_id 那条）通常最先退出、先被回收，槽位一变 FREE 那个入口就直接返回 0 ——
+        //   兄弟线程还活着却判成"没人了"，于是拆掉它们正在用的地址空间（立刻 #PF）。
+        if (task64_proc_live64(p) != 0) continue;        // 还有活任务：等下一拍
+        const int pid = (int)p->pid;
+        const uint32_t code = p->exit_code;              // 收尾会原样写回；先留一份
+        const uint32_t sig  = p->death_sig;
+        p->exit_pending = 0;                             // 幂等门：先关（teardown 里再清一次）
+        p64_teardown64(p, code, sig);                    // `[PROC64] exit …`（格式与快路径一字不差）
+        dbg64_line_begin64();
+        dbg64_str("[PROC64] exit-late pid=");
+        dbg64_dec((uint64_t)p->pid);
+        dbg64_str(" code=");
+        dbg64_dec((uint64_t)p->exit_code);
+        dbg64_str(" threads=0");
+        dbg64_nl();
+        dbg64_line_end64();
+        proc64_destroy64(pid);                           // 抹槽（打 `[PROC64] reap pid=`）
+        n++;
+    }
+    return n;
 }
 
 // ==================== 任务入口：在进程自己的地址空间里跑 ring3 ====================
@@ -1343,9 +1467,16 @@ extern "C" void proc64_task_entry64(void* arg) {
 //     杀完 others 必然是 0（task64_proc_threads64 不数 DEAD），所以直接落到"完整回收"那一支。
 //   others = 同 proc 还活着的任务数 - 1。不数 DEAD 的意思是："已被杀但还没回收"的兄弟不会
 //     让门控误判成"还有人活着"（否则最后一个线程一退，进程就永远是僵尸、地址空间泄漏）。
-//   others > 0  -> 只打 [MT] thread exit，**不拆任何东西**，直接 task_exit64；
+//   others > 0  -> 只打 [MT] thread exit，**不拆任何东西**；★ 本批起把退出语义记到进程上并置
+//                  p->exit_pending（见下），由 proc64_finish_pending_exits64 兜底收尾，然后 task_exit64；
 //   others == 0 -> p64_exit64（原样：flock 释放 / fd close_all / 地址空间回收 / 僵尸记账），
-//                  然后 task_exit64。
+//                  然后 task_exit64。**快路径保留**：它是常态，兜底只为竞态窗口。
+// ★ 本批为什么 others>0 也要记账（真缺陷）：并发的协作式终止里"最后一个"不可判定 —— 组长
+//   （exit_group 发起者）通常最先退，两个被杀者到安全点之前仍被 task64_proc_threads64 计入，
+//   于是三条任务各自都看到 others>=1、谁都不做进程收尾（串口实证：只有 thread exit / reap，
+//   没有 [PROC64] exit pid=24）。所以"只死自己"这一支必须留下 exit_pending，把收尾搬到
+//   维护节拍（task64_maintenance64 -> proc64_finish_pending_exits64）上做。
+//   两条路都只做一次：幂等门 = exit_pending（收尾前清 0、teardown 里再清） + state=EXITED。
 // 为什么 p64_exit64 之后还要 task_exit64：p64_exit64 只收**进程**侧资源（并把状态置 EXITED）；
 //   任务侧的 TCB / 内核栈 / 线程帧块由 task64 的回收路径负责（task_drain_reap）。
 // 为什么"先杀兄弟"只在这里实现一处：组长路径（proc64_task_entry64）、线程路径（mt64 的退出尾巴）、
@@ -1357,6 +1488,15 @@ void proc64_thread_exit64(uint32_t rc, uint32_t death_sig) {
     const uint32_t tid = task_current_id_64();
 
     if (task64_current_want_group_exit64()) {           // exit_group：先杀兄弟
+        // ★ 本批：**协作式**请求（只置 kill_req + 唤醒，不动 state/帧/栈）。
+        //   旧写法在这里把兄弟当场置 DEAD 并挂回收队列 —— 它们可能正阻塞在内核里
+        //   （futex 等待 / sleep / poll），内核栈随后被 kfree，再恢复就是 use-after-free。
+        //   deadline 兜底在 task64 的周期性维护里（2 秒；超时强杀 + 泄漏栈）。
+        // ★ 组退出码/死因先记进 Proc64：协作式之后"最后一个退出的线程"往往是被杀的兄弟
+        //   （它自己的 rc 是 0），收尾必须用发起者的组退出码，否则 wait4 拿到的 status 会错。
+        p->group_exit = 1;
+        p->exit_code  = rc & 0xFFu;
+        p->death_sig  = death_sig;
         const int killed = task64_kill_proc64(p, tid);
         // ★ v0.12.21：**只有真杀到兄弟**才打 group exit。
         //   旧写法无条件打，结果单线程进程（信号致死 / 普通 exit_group）也打一条
@@ -1386,10 +1526,28 @@ void proc64_thread_exit64(uint32_t rc, uint32_t death_sig) {
         dbg64_dec((uint64_t)others);
         dbg64_nl();
         dbg64_line_end64();
+        // ★ 本批：把退出语义记到**进程**上，并置兜底收尾标记 —— 这是本修复的核心。
+        //   为什么"只死自己"这一支也必须记：协作式终止下最后一个线程可能**永远看不到** others==0
+        //   （组长先退、被杀兄弟还在往安全点走的窗口里，各自都看到 others>=1）—— 进程就永远不转
+        //   EXITED、`[PROC64] exit` 一行不打、Proc64 槽泄漏。真正的收尾交给维护节拍上的
+        //   proc64_finish_pending_exits64（那里按"确实没有活任务"判定，与谁最后退无关）。
+        //   退出码/死因：组退出（group_exit=1）时**复用发起者记下的值**（绝不覆盖）；否则
+        //   以第一条记录为准（与原来"最后一个线程退出时用它的 rc"同口径，只是提前到了这里）。
+        if (!p->group_exit) {
+            if (!p->exit_pending) {
+                p->exit_code = rc & 0xFFu;
+                p->death_sig = death_sig;
+            }
+        }
+        p->exit_pending = 1;
         task_exit64();                                  // 不返回
     }
 
-    p64_exit64(p, rc, death_sig);                       // 我是最后一个：完整进程收尾
+    // ★ 本批：组退出进行中（p->group_exit=1）时，**退出码/死因以发起者记下的为准** ——
+    //   协作式之后最后一个退出的往往是被杀的兄弟线程（rc=0），不能用它覆盖组退出码。
+    p64_exit64(p,
+               p->group_exit ? p->exit_code : rc,
+               p->group_exit ? p->death_sig : death_sig);   // 我是最后一个：完整进程收尾
     task_exit64();                                      // 不返回
 }
 
@@ -2088,7 +2246,10 @@ int proc64_sig_die_other64(int pid, uint32_t code, int sig) {
     dbg64_line_end64();
     // ★ 本批：一个进程可能有多个线程 —— 只杀 t->task_id 会把兄弟线程留在**即将被释放的地址空间**
     //   上继续跑（立刻 #PF），所以按 proc 指针杀全部（与 proc64_destroy64 同一条口径）。
-    (void)task64_kill_proc64(t, 0);
+    // ★ 这里必须用**强杀**：下一行 p64_exit64 立刻释放 PML4/PDPT/用户页。协作式的 kill_req
+    //   会让被杀任务还能被调度 -> 装载已释放的 CR3。代价 = 每条任务泄漏 32 KiB 内核栈
+    //   （kill_forced=1，回收路径不 kfree），换"绝不恢复已释放的栈/页表"。
+    (void)task64_kill_proc_force64(t, 0);
     p64_exit64(t, code, (uint32_t)sig);
     return 1;
 }
@@ -2530,7 +2691,9 @@ int proc64_demo64(const char* path) {
 // ==================== 自检 ====================
 // 位含义：bit0 模式探测（引导期页表自证一致）、bit1 进程表槽位/pid 递增、
 //         bit2 地址空间布局（PML4[511] 共享 + PDPT[0..3] 共享 + PDPT[4] 空）、
-//         bit3 常量与上限自洽、bit4 创建/释放往返（用户页与页表页都还回去了）
+//         bit3 常量与上限自洽、bit4 创建/释放往返（用户页与页表页都还回去了）、
+//         bit5（★ 本批）孤儿回收判据（reap-orphan：只认 EXITED + ppid==0 + 不是自己）
+//         bit6（★ 本批）兜底收尾判据（exit_pending 幂等门：只认活槽 + 已记账，EXITED/FREE/非法 pid 一律不收）
 int proc64_selftest64() {
     int fail = 0;
 
@@ -2610,8 +2773,74 @@ int proc64_selftest64() {
         if (b > 0) proc64_destroy64(b);
         if (g_proc_count != n0) fail |= 16;
         if (proc64_find64(a) || proc64_find64(b)) fail |= 16;
-    }
+    // ---- bit5（★ 本批）：孤儿回收判据（不建进程，只验逻辑）----
+    //   为什么用 static：Proc64 内嵌 evq/sig/dev/shm/cwd（几 KB），放栈上没有必要，
+    //   而自检只在 task_start64 那一次跑（不重入），static 是安全的；本块只读它。
+    {
+        static Proc64 probe;                    // BSS；下面每次先 p64_zero
+        int m = 0;
+        p64_zero(&probe, (uint32_t)sizeof(Proc64));
+        probe.pid   = 0x7F01;
+        probe.ppid  = 0;
+        probe.state = PROC64_EXITED;
+        if (!p64_reapable_orphan64(&probe, -1))     m |= 1;    // 正常孤儿（没有进程上下文）：必须收
+        if (!p64_reapable_orphan64(&probe, 0x7F02)) m |= 1;    // 别人正在跑：仍然必须收（它是孤儿）
+        if (p64_reapable_orphan64(&probe, 0x7F01))  m |= 2;    // ★ 自己：绝不许收
+        probe.ppid = 7;
+        if (p64_reapable_orphan64(&probe, -1))      m |= 4;    // 有父进程：不许收（只做 ppid==0）
+        probe.ppid = 0;
+        probe.state = PROC64_RUNNING;
+        if (p64_reapable_orphan64(&probe, -1))      m |= 8;    // 还活着：不许收
+        probe.state = PROC64_SLEEP;
+        if (p64_reapable_orphan64(&probe, -1))      m |= 8;
+        probe.state = PROC64_EXITED;
+        probe.pid   = 0;
+        if (p64_reapable_orphan64(&probe, -1))      m |= 16;   // 非法 pid：不许收
+        probe.pid   = 0x7F01;
+        probe.state = PROC64_FREE;
+        if (p64_reapable_orphan64(&probe, -1))      m |= 16;   // 空槽：不许收
 
+        if (m) fail |= 32;                                     // 失败只打点，不 PANIC
+        dbg64_line_begin64();
+        dbg64_str("[PROC64] reap-orphan selftest ");
+        dbg64_str(m == 0 ? "PASS" : "FAIL");
+        dbg64_str(" mask=");
+        dbg64_dec((uint64_t)m);
+        dbg64_nl();
+        dbg64_line_end64();
+    }
+    }
+    // ---- bit6（★ 本批）：兜底收尾的**表级**判据（exit_pending 幂等门；不建进程/不阻塞）----
+    //   只验 p64_exit_pending64 这一份实现（扫描循环用的就是它），任何一步失败只打点（fail |= 64）。
+    {
+        static Proc64 probe6;                   // BSS；每次先 p64_zero（自检只跑一次，static 安全）
+        int m = 0;
+        p64_zero(&probe6, (uint32_t)sizeof(Proc64));
+        probe6.pid          = 0x7F11;
+        probe6.state        = PROC64_RUNNING;
+        probe6.exit_pending = 1;                // 活槽 + 已记账 -> 扫描必须收
+        if (!p64_exit_pending64(&probe6))                       m |= 1;
+        probe6.exit_pending = 0;                // 幂等门：没置位 -> 绝不允许收尾
+        if (p64_exit_pending64(&probe6))                        m |= 2;
+        probe6.exit_pending = 1;
+        probe6.state        = PROC64_EXITED;    // 已经收尾过 -> 不许第二次
+        if (p64_exit_pending64(&probe6))                        m |= 4;
+        probe6.state        = PROC64_FREE;      // 空槽
+        if (p64_exit_pending64(&probe6))                        m |= 8;
+        probe6.state        = PROC64_SLEEP;     // 阻塞在内核里也算活槽（兄弟还没到安全点）
+        if (!p64_exit_pending64(&probe6))                       m |= 16;
+        probe6.pid          = 0;                // 非法 pid：不许收
+        if (p64_exit_pending64(&probe6))                        m |= 32;
+        if (p64_exit_pending64(nullptr))                        m |= 32;
+        if (m) fail |= 64;                                      // 失败只打点，不 PANIC
+        dbg64_line_begin64();
+        dbg64_str("[PROC64] exit-pending selftest ");
+        dbg64_str(m == 0 ? "PASS" : "FAIL");
+        dbg64_str(" mask=");
+        dbg64_dec((uint64_t)m);
+        dbg64_nl();
+        dbg64_line_end64();
+    }
     if (fail == 0) { dbg64_line_begin64(); dbg64_str("[PROC64] selftest PASS"); dbg64_nl(); dbg64_line_end64(); }
     else {
         dbg64_line_begin64();

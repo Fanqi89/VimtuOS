@@ -26,6 +26,16 @@ import sys
 import tempfile
 import time
 
+# ★ v0.12.21：中文 Windows 的控制台代码页是 936（GBK），GBK 编不出 U+FFFD —— 而下面
+#   `print(r.stdout.decode("utf-8", ...))` 这类调用会把替换字符带进 stdout，于是
+#   `UnicodeEncodeError` 直接崩在**启动阶段**、一条断言都不跑（tests/vpm64_test.py 踩过同样的坑）。
+#   守卫放在这里 = 谁调用都不用记得设 PYTHONIOENCODING。范式照抄 tests/status_report.py。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build64")
 TOOLS = os.path.join(ROOT, "tools")
@@ -138,7 +148,9 @@ def build_fixture(img):
            "--fresh-vol", str(FIXTURE_SECTORS),
            "--system", os.path.join(BUILD, "system.img")]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(r.stdout.decode("utf-8", "replace"), end="")
+    # backslashreplace：子进程（vpm_pack_win.py）按 gbk 输出、这里按 utf-8 解码，必然出现
+    # 无法解码的字节；用 replace 会造出 U+FFFD，再 print 到 gbk 控制台就崩（见顶部守卫注释）。
+    print(r.stdout.decode("utf-8", "backslashreplace"), end="")
     return r.returncode == 0
 
 

@@ -18,6 +18,15 @@ import subprocess
 import sys
 import time
 
+# ★ 控制台编码硬化（chcp 936 / gbk）：范式同 tests/status_report.py:23-26。
+#   本脚本 print 子进程（vmrun）输出，UTF-8 解码后可能含 U+FFFD；gbk 编不出它时
+#   print 抛 UnicodeEncodeError，探针在启动阶段就死。只改输出编码，不动判据。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 ROOT = r"C:\Users\fanqi\Desktop\VimtuOS\Vimtu64"
 BASE = r"C:\Users\fanqi\Desktop\新建文件夹"
 TESTDIR = os.path.join(BASE, "v64-install-test")
@@ -110,10 +119,10 @@ def main():
         r = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "vmware_make_vm.py"), "--iso"],
                            cwd=ROOT, capture_output=True, timeout=300)
         if r.returncode != 0:
-            print(r.stdout.decode("utf-8", "replace")[-800:])
-            print(r.stderr.decode("utf-8", "replace")[-800:])
+            print(r.stdout.decode("utf-8", "backslashreplace")[-800:])
+            print(r.stderr.decode("utf-8", "backslashreplace")[-800:])
             return 2
-        print("   " + r.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        print("   " + r.stdout.decode("utf-8", "backslashreplace").strip().splitlines()[-1])
 
     stop_all()
     if os.path.exists(SERIAL):
@@ -121,7 +130,7 @@ def main():
 
     print("[probe] 启动 VM（GUI 模式，需要宿主鼠标注入）...")
     code, out = vmrun("start", VMX, "gui", timeout=180)
-    print("   vmrun start rc=%s %s" % (code, out.decode("utf-8", "replace").strip()[:120]))
+    print("   vmrun start rc=%s %s" % (code, out.decode("utf-8", "backslashreplace").strip()[:120]))
 
     print("[probe] 等 VMware 起来 + 客人引导 + 安装界面就绪 ...")
     time.sleep(22)

@@ -72,7 +72,10 @@ def read_log(src):
         except Exception:
             return ""
     try:
-        with open(src, "r", encoding="utf-8", errors="replace") as f:
+        # ★ errors="backslashreplace"（不是 "replace"）：串口日志里的非 UTF-8 字节转成 \xNN
+        #   转义，而不是 U+FFFD —— 因为调用方会把这段文本直接 print 出来，而中文 Windows 的
+        #   stdout 是 gbk，编不出 U+FFFD 就会 UnicodeEncodeError（验收在启动阶段就死）。
+        with open(src, "r", encoding="utf-8", errors="backslashreplace") as f:
             return f.read()
     except OSError:
         return ""

@@ -39,6 +39,15 @@ import sys
 import tempfile
 import time
 
+# ★ 控制台编码硬化（chcp 936 / gbk）：范式同 tests/status_report.py:23-26。
+#   本脚本第 820 行的断言名带 ⑪（U+246A，GBK 编不出），直接 print 到 gbk 控制台会抛
+#   UnicodeEncodeError，验收在启动阶段就死。只改输出编码，不动判据。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)

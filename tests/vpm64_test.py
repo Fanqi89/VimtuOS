@@ -30,6 +30,16 @@ import sys
 import tempfile
 import time
 
+# ★ 控制台编码硬化（中文 Windows = chcp 936 / gbk）：本脚本会把子进程输出（UTF-8 解码后可能
+#   含 U+FFFD）和中文断言名打到 stdout。gbk 编不出 U+FFFD/⇒/⑪ 这类字符时 print 会抛
+#   UnicodeEncodeError，整条验收在**启动阶段**就死，一条断言都跑不到。范式同
+#   tests/status_report.py:23-26 —— 只改输出编码，不动任何判据。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 TOOLS = os.path.join(REPO, "tools")
@@ -112,13 +122,13 @@ def build_repo():
                         "--spec", os.path.join(TOOLS, "vpm_shipped_spec.json"),
                         "--out", out], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0:
-        raise SystemExit("vpm_build 失败：\n" + r.stdout.decode("utf-8", "replace"))
+        raise SystemExit("vpm_build 失败：\n" + r.stdout.decode("utf-8", "backslashreplace"))
     r = subprocess.run([PY, os.path.join(TOOLS, "vpm_repo.py"),
                         "--dir", out, "--type", "native", "--name", "local",
                         "--out", os.path.join(out, "Packages")],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0:
-        raise SystemExit("vpm_repo 失败：\n" + r.stdout.decode("utf-8", "replace"))
+        raise SystemExit("vpm_repo 失败：\n" + r.stdout.decode("utf-8", "backslashreplace"))
     return out
 
 
@@ -133,7 +143,9 @@ def build_fixture(repo, img, http_url):
                         "--task", os.path.join(TOOLS, "vpm_fixture_task.txt"),
                         "--writable-roots"],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(r.stdout.decode("utf-8", "replace"), end="")
+    # ★ errors="backslashreplace"（不是 "replace"）：子进程输出里的非 UTF-8 字节被转成
+    #   \xNN 转义，不再注入 U+FFFD —— 从源头保证 stdout 里不会出现 gbk 编不出的字符。
+    print(r.stdout.decode("utf-8", "backslashreplace"), end="")
     return r.returncode == 0
 
 

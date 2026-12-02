@@ -144,17 +144,42 @@ py -3 tests\version64_test.py                                 # 8/8（回归）
 * 信号仍按**进程**（`Proc64.sig`），`pthread_kill` 级别的 per-thread 信号没做。
 * **`g_syscall64_exit_to_kernel64` 仍是全局开关**（`syscall64.h:390`）。本轮 24 条断言里没有复现误判，
   但多线程同时阻塞在 syscall 里理论上仍会互相误置 —— **没有修**，如实留档。
-* **ppid=0 的进程退出后没有 reaper**（§2 第 6 条暴露）：`[PROC64] exit` 之后 `Proc64` 槽停在 EXITED，
-  只有父进程 `wait4` 才会 `proc64_destroy64`。app64 拉起的程序都这样 → 128 个槽会慢慢泄漏。
-  **既有缺陷，本轮只记录，未修**（改 reaper 涉及 wait4 语义，属下一批）。
-* **`task64_kill_proc64` 杀兄弟后立刻让它进回收队列**：若被杀线程当时正阻塞在内核里
-  （futex/poll/poll 等待队列上），`task_drain_reap` 会 `kfree` 它的 32 KiB 内核栈 →
-  理论上是 use-after-free。本轮 `exit_group` 用例（两个线程都阻塞在 futex 上）**没炸**，
-  但这是**运气**不是保证，下一批必须做「被杀线程先摘链再回收」。
+* ✅ **ppid=0 的进程没有 reaper（已修，v0.12.21 第二轮）**：`[PROC64] exit` 之后槽停在 EXITED，
+  只有父进程 `wait4` 才会 `proc64_destroy64`。新增 `proc64_reap_orphans64()`，挂在
+  **任务上下文**的 `task_drain_reap()` 里（每 `TASK64_MAINT_PERIOD64=64` 次 drain 一次；
+  IRQ 路径只挂回收队列、从不进这里，因为 `proc64_destroy64` 要关 fd 表/放页表/调 flock 释放）。
+  判据只认 `EXITED + ppid==0 + pid != 当前进程`（**不判"父进程已死"** —— pid 会复用，判错就是杀别人的进程）。
+  打点 `[PROC64] reap orphan pid=<n> name=<s>`；自检 `[PROC64] reap-orphan selftest PASS|FAIL mask=<n>`（bit5）。
+* ✅ **`task64_kill_proc64` 的 use-after-free（已修，v0.12.21 第二轮）**：改成**协作式终止**。
+  `kill_req=1 + wake`（**不碰** state/frame/栈）→ 被唤醒者从 `task64_block64`/`task_sleep64` 返回处
+  或两个 syscall 出口的**安全点**自己走 `futex64_thread_exit64`（幂等摘链）→ `proc64_thread_exit64`
+  → `task_exit64` 退栈 → 才进回收队列。`task_drain_reap` 里 `if (!t->kill_forced)` 是**唯一的栈回收门**。
+  **超时兜底 2 s**：`task64_force_dead64()` 置 DEAD 但**绝不 kfree 那 32 KiB 栈与 mt 帧块**，
+  打 `[TASK64] kill force id=<n> name=<thr> stack_leaked=1 why=deadline|proc-teardown`
+  —— **用泄漏换安全**，泄漏账本就在日志里。自检 `[TASK64] kill-gate selftest`（bit4）。
+  ★ 残余（如实）：① 一个**纯 ring3 自旋且不调系统调用**的线程到不了安全点 → 2 s 后被强杀，
+  任务槽与内核栈泄漏，且它所属进程不会转 EXITED（`wait4` 会一直等）；
+  ② `task_kill64`（任务管理器/终端 kill）仍是老路径，未做安全点收口；
+  ③ `proc64_sig_die_other64` / `proc64_destroy64` 走**强杀**（它们紧接着就拆地址空间，
+  让被杀者还能被调度装已释放的 CR3 会更糟），所以每次强拆每线程泄漏 32 KiB。
 * IDE/AHCI 的 PATA 通道仍无内核级互斥（v0.12.20 §3 遗留，本批未动）。
 * dpkg preinst/postinst + pty（工程三第 3 项）**本批明确不碰**。
-* 浏览器：flex/grid 的真实断点要等下一次真页取证（§1.6）。ELF 上限放大到 512 MiB 之后
-  **仍未做**「装载 9 MiB 静态 ELF 成功」的实机用例。
+* 浏览器（**已真页取证**，见 `docs/flex_evidence_v01221.md`）：`flex` 实测**生效** ——
+  bing `render boxes=2050 flex=2 inline_flex=1`、本地 flex 夹具 `flex=1`、
+  example.com `flex=0`（反向对照，证明打点不假阳性）。所以**断点不在 CSS 层、也不在前端接缝，
+  而在 `layout_flex.c` 内部**：`[PLOT] rect n=5 0,89..9,109` 显示 flex 子项被画成 9×20，
+  而作者写的是 120×60 → item 主尺寸被压成 min-content。三个候选（`place_line_items_main:843-849`
+  用 `target_main_size` 覆盖 `b->width`、`layout_flex_ctx__create:140-175` + `layout_flex_item:217-250`
+  对非 BLOCK/TABLE/FLEX 子项走 `default: assert`、`collect_items_into_lines:898-933`
+  的 `line->cross_size` 可能为 0 导致行重叠）都已带行号登记，**但本轮按指令自带的止损线
+  「不硬啃布局引擎」未改 third_party**。
+  ELF 上限放大到 512 MiB 之后**仍未做**「装载 9 MiB 静态 ELF 成功」的实机用例。
+* ✅ **测试夹具在 GBK 控制台启动即崩（已修）**：`print(<bytes>.decode("utf-8","replace"))`
+  会造出 `U+FFFD`，GBK 编不出来 → `UnicodeEncodeError` 崩在启动阶段、一条断言都不跑。
+  修法：8 个脚本加「入口 reconfigure 守卫」（`sys.stdout.reconfigure(encoding="utf-8", errors="replace")`）
+  + 解码改 `backslashreplace`；`tests/qemuhelp.py:read_log()` 也改 `backslashreplace`（治二阶污染）。
+  另有 `dock64_test.py` / `vpkg64_test.py` 的断言名里带 `⑪`–`㉓`（GB2312 只到 `⑩`）——
+  **靠修输出编码救活，断言名逐字保留**。`tests/mt64_test.py` 同款模式也一并修了。
 * `tests/status_report.py` 的「应用商店 + 包管理器」项显示**未做**（`--full` 未跑），与事实不符，未修。
 
 ---

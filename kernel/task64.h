@@ -116,13 +116,39 @@ int      task64_current_is_thread64();                      // 1 = 当前任务�
 void     task64_set_thread_flags64(uint32_t is_thread, uint32_t want_group_exit);   // 写当前任务的两个标志
 void     task64_set_want_group_exit64(uint32_t v);          // 只写 want_group_exit（exit/exit_group 用）
 int      task64_current_want_group_exit64();                // 读 want_group_exit（退出门控用）
+// ==================== ★ 本批：协作式终止（kill_req + 安全点自杀）====================
+// 为什么要有这一组（真缺陷）：task64_kill_proc64 原来把同 proc 的任务**当场**置 DEAD 并挂回收队列，
+//   而那条任务可能正阻塞在内核里（futex 等待 / sleep / poll / socket），它仍然站在自己的 32 KiB 内核栈上 ——
+//   栈被 task_drain_reap 的 kfree 掉之后再被"恢复"就是 use-after-free。
+//   新的契约：kill_proc 只置 kill_req + 唤醒；被杀的任务**在自己的上下文里**从内核等待返回、
+//   走到安全点（task64_kill_safepoint64）才知道自己该死，然后走正常的 task_exit64 退栈；
+//   只有它真的死了（state == TASK64_DEAD）回收路径才会碰它的栈。
+//   * task64_current_kill_req64：当前任务是否被请求终止（0 = 没有 / 没有调度器）；
+//   * task64_kill_safepoint64：**安全点入口**（extern "C"：syscall64.cpp 不 include 本头文件，
+//     它用弱引用取这个名字；安装介质内核不链 task64.cpp -> 弱引用为 0 -> 什么都不做）。
+//     当前任务没有 kill_req 时立即返回；有则走 proc64_thread_exit64(0,0) / task_exit64()，**不返回**。
+uint32_t task64_current_kill_req64(void);
+extern "C" void task64_kill_safepoint64(void);
 void     task64_clear_mt64(uint32_t id);                    // 把 mt 摘走（**不** kfree：调用方做）
 int      task64_bind_mt64(uint32_t id, void* mt);           // 把 mt64 的帧块挂到任务上（建线程时调）
-// 杀**同一个进程的全部任务**（进程销毁 / exit_group / 回收门控用）。
-//   规则与 task_kill64 同源：idle(任务 0)、当前任务、critical、已 DEAD/FREE 一律跳过；
-//   except_tid 非 0 时跳过这条任务（exit_group 传入自己）。返回真的被标记为 DEAD 的个数。
+// 请求终止**同一个进程的全部任务**（exit_group / 回收门控用）—— **协作式**：
+//   只置 kill_req + kill_deadline_tick（g_ticks64 + 2s）并 task64_wake64 唤醒（可能 SLEEP 的它），
+//   **不**改 state、**不**清帧、**不** kfree 任何东西。被杀的任务从内核等待里返回后由
+//   task64_kill_safepoint64 在自己的上下文里退栈（见上面那一段的完整说明）。
+//   护栏与 task_kill64 同源：idle(任务 0)、当前任务、critical、已 DEAD/FREE 一律跳过
+//   （critical 照旧打 `[TASK64] kill denied reason=critical`）；except_tid 非 0 时跳过这条任务。
+//   打点 `[TASK64] kill id=<n> name=<thr> reason=proc-exit`（测试脚本按 `[TASK64] kill id=`
+//   + `name=thr` 两个子串判"请求已发出"，格式勿改）。返回真的发出请求的条数。
 //   为什么不做成循环调 task_kill64：那需要先枚举"同 proc 的 tid"，而任务表只有本文件认识。
 int      task64_kill_proc64(void* proc, uint32_t except_tid);
+// **强杀**变体：只给"调用方马上就要拆掉整个地址空间"的两条路径用（proc64_destroy64 的非 EXITED 分支、
+//   proc64_sig_die_other64）。语义 = kill_req 的那一套**加**立刻置 DEAD + 挂回收队列，但 kill_forced=1：
+//   回收路径**绝不 kfree 它的 32 KiB 内核栈**（代价 = 每条被强杀的任务泄漏 32 KiB，换"绝不恢复一块已释放的栈"）。
+//   为什么这两条路径不能协作式：它们紧接着就 free 掉 PML4/PDPT/用户页 —— 被杀的任务若还能被调度，
+//   切进去就会装载一块已释放的 CR3（立刻 #PF/三重故障），比泄漏一块栈严重得多。
+//   打点 `[TASK64] kill id=<n> name=<thr> reason=proc-exit` + `[TASK64] kill force id=<n> name=<thr> stack_leaked=1`。
+int      task64_kill_proc_force64(void* proc, uint32_t except_tid);
+
 // ==================== 任务统计 / 关键任务（批次 A 后半：从 32 位 task.cpp 搬语义）====================
 // 与 32 位 kernel/task.cpp 的对应关系：
 //   task64_cpu_permille64      <- task_sample_cpu + task_cpu_pct（口径见 task64.cpp 的注释）
@@ -154,6 +180,13 @@ void task64_diag64();                                   // 打印任务表诊断
 //   用途 = 任务管理器进程页的线程数 / CPU‰；没有 proc 的内核线程返回 0。
 int      task64_proc_threads64(uint32_t main_task_id);        // 任务表里绑定到同一进程的任务数
 uint32_t task64_proc_cpu_permille64(uint32_t main_task_id);   // 这些任务的 CPU‰ 之和（截断 1000）
+// ★ 本批：按 **proc 指针**数"还活着"的任务（FREE/DEAD 不算；与 task64_proc_threads64 同一口径）。
+//   为什么不能只用上面那个（真缺陷）：线程组里**组长**通常最先退出、先被回收 —— 一旦它的槽位变
+//   FREE，task64_proc_threads64(p->task_id) 会因"找不到槽位"直接返回 0，而兄弟线程还活着。
+//   proc64 的兜底收尾（proc64_finish_pending_exits64）若据此判"没人了"，就会拆掉兄弟正在用的
+//   地址空间（立刻 #PF）。proc 指针是稳定的键（槽释放前 TCB 里的那个值）。
+//   返回 = 绑定到该 proc 且 state != FREE/DEAD 的任务数；proc == nullptr 返回 0。
+int      task64_proc_live64(void* proc);
 // ==================== 每进程地址空间（批次 C：进程级 CR3 / FS 基址）====================
 // 为什么在这里、为什么只有这几个函数（最小改动的理由）：
 //   任务的"上下文"除了中断帧之外还多了两样**全局**的东西要在切换时装载：

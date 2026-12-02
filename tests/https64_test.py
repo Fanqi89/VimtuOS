@@ -43,6 +43,15 @@ import time
 import http.server
 import socketserver
 
+# ★ 控制台编码硬化（chcp 936 / gbk）：范式同 tests/status_report.py:23-26。
+#   本脚本 print 子进程输出与中文断言名，gbk 编不出 U+FFFD 时 print 抛
+#   UnicodeEncodeError，验收在启动阶段就死。只改输出编码，不动判据。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
@@ -168,7 +177,7 @@ def make_selfsigned(openssl, workdir):
            "-subj", "/C=XX/O=VimtuOS-SelfSigned-Host/CN=10.0.2.2"]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if r.returncode != 0 or not os.path.exists(cert):
-        print(r.stdout.decode("utf-8", "replace"))
+        print(r.stdout.decode("utf-8", "backslashreplace"))
         return None, None
     return cert, key
 

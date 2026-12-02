@@ -30,6 +30,15 @@ TESTS = os.path.join(ROOT, "tests")
 sys.path.insert(0, TESTS)
 import qemuhelp as qh          # noqa: E402  free_port / Monitor / wait_desktop / read_log / wait_mark
 
+# ★ 控制台编码硬化（chcp 936 / gbk）：见 tests/status_report.py:23-26 的同一范式。
+#   本脚本 print 子进程输出（UTF-8 解码后可能含 U+FFFD）与中文断言名，gbk 编不出
+#   U+FFFD 时 print 抛 UnicodeEncodeError，验收在启动阶段就死。只改输出编码，不动判据。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 PY = sys.executable or "py"
 KEEP = "--keep" in sys.argv
 TIMEOUT = 600
@@ -148,7 +157,8 @@ def build_fixture(img):
            "--repo", repo,
            "--task", task]
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    print(r.stdout.decode("utf-8", "replace"), end="")
+    # ★ backslashreplace：非 UTF-8 字节转 \xNN，不注入 gbk 编不出的 U+FFFD。
+    print(r.stdout.decode("utf-8", "backslashreplace"), end="")
     return r.returncode == 0
 
 

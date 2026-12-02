@@ -28,6 +28,19 @@
 //   只前向声明而不 include proc64.h：task64 与 proc64 是两条互不包含的编译单元，
 //   这里只需要一个函数符号（定义在 proc64.cpp，那里才有 Proc64 私有结构）。
 void proc64_itimer_tick64();
+// ★ 本批：协作式终止的安全点要走的退出**统一门控**（定义在 proc64.cpp）。
+//   本文件只链进系统内核（SRCS_OS），而 proc64.cpp 也在那里 —— 强引用是安全的；
+//   **链接名必须逐字一致**（proc64.h 里同样是 C++ 名字，没有 extern "C"）。
+void proc64_thread_exit64(uint32_t rc, uint32_t death_sig);
+// ★ 本批（任务 1）：ppid=0 的孤儿进程没有父进程 wait4，槽位只能由内核自己收。
+//   定义在 proc64.cpp（**C++ 链接名**，与 proc64.h 逐字一致：`int proc64_reap_orphans64(void)`）。
+//   weak：task64.cpp 单独链接做单元测试时不该被硬依赖卡住（安装介质内核里本文件根本不编）。
+int proc64_reap_orphans64(void) __attribute__((weak));
+// ★ 本批：协作式终止的**兜底收尾**（定义在 proc64.cpp，同一个 C++ 链接名 —— 与 proc64.h 逐字一致）。
+//   为什么需要它：kill_req 之后"谁是最后一个线程"不可判定（组长常最先退），others>0 的分支只把
+//   退出语义记进 p->exit_pending；真正的进程收尾必须由这里（任务上下文、≈256 ms 一拍）在
+//   "确实没有活任务"时补上。weak 纪律与上面那条相同。
+int proc64_finish_pending_exits64(void) __attribute__((weak));
 #include "vmware64.h"   // ★ v0.9.37：VMware 呈现心跳（kheart 线程按时把整屏标脏）
 #include "futex64.h"    // ★ 本批：任务被回收时摘掉它的 futex 等待槽（否则槽位泄漏）
 
@@ -73,6 +86,13 @@ struct Task64 {
     uint64_t clear_child_tid;   // 线程退出时要清零（并 FUTEX_WAKE 1）的用户 VA；0 = 没有（clone ctid / 218）
     uint32_t is_thread;         // 1 = clone(CLONE_THREAD) 出来的线程（不是进程组长）
     uint32_t want_group_exit;   // 1 = 本任务按 exit_group(231) 退出（先杀同 proc 兄弟再走门控）
+    // ★ 本批：**协作式终止**（真缺陷修复；完整说明见 task64.h 那一整段）。
+    //   kill_req = 有人请求本任务自杀；真正的退栈发生在它自己的上下文里（安全点），
+    //   在那之前回收路径**不许**碰它的内核栈。kill_deadline_tick = 兜底截止（0 = 没有请求）。
+    //   kill_forced = 1 表示"没能协作退栈，只能硬收 TCB"，回收路径据此**跳过 kfree 内核栈**。
+    uint32_t kill_req;
+    uint32_t kill_forced;
+    uint64_t kill_deadline_tick;
     void*    mt;                // mt64 的帧块（MtFrame64*，内核堆分配；回收路径 kfree）
     // ★ A3 下半：FPU/xmm 上下文（fxsave64 区，512 字节，必须 16 字节对齐 —— 见文件里
     //   task64_fpu_* 那一整段：为什么必须做、在哪两处保存/恢复、怎么证明互不污染）
@@ -429,58 +449,181 @@ static void task_queue_reap(int slot) {
     if (g_reap_count < TASK64_MAX) g_reap_slot[g_reap_count++] = slot;
 }
 
-// 真正回收（只在任务上下文调用）
-static void task_drain_reap() {
-    if (g_reap_count == 0) return;
-    for (int i = 0; i < g_reap_count; i++) {
-        // ★ 一个槽的"判状态 + 打印 + kfree + 清零 + 置 FREE + 计数"必须是**不可被抢占的一步**。
-        //   为什么（真缺陷，压力路径下必现）：原来这段是 IF=1 的，PIT 可以在判定之后 / 打印
-        //   之后 / kfree 之后 / memset 中间把回收者切走；回收者回来时槽位可能**已经被别的回收者
-        //   处理掉、并且已被新任务复用** —— 过期的那半截于是会 kfree 掉**新任务正在使用的栈**
-        //   （use-after-free），而新任务的帧就在那段内存里：下一次切入它的 iretq 弹到的就是
-        //   垃圾 cs/ss（= task_switch_iret64 的 iretq 上 #GP、err 是个不像错误码的选择子）。
-        //   它同时修掉"同一个槽被回收两遍"（重复 reap 日志 + g_task_count 双减 + 状态错写）。
-        // ★ 本批：先把这个任务的 futex 等待槽摘掉（**在关中断之前**做：futex64 的表锁是
-        //   自旋锁，若在 IF=0 里等别的 CPU 放锁会把中断关很久）。tid 只当过滤键用，
-        //   tid 单调分配不复用，读racy一点也没有副作用（摘错一个不存在的 tid 是空操作）。
-        futex64_thread_exit64(g_tasks[g_reap_slot[i]].id);
-        const uint64_t if_save = dbg64_irq_save64();
-        const int slot = g_reap_slot[i];
-        Task64* t = &g_tasks[slot];
-        if (t->state == TASK64_DEAD && slot != g_cur) {
-            // ★ 批次 B：先把该槽的 ring3 状态清干净，再回收 TCB（缺陷根治，见文件首的说明）。
-            //   必须在 tz_memset 之前、在同一个关中断临界区里做。
-            task64_release_ring3_slot64(slot);
-#ifndef VIMTU_INSTALLER_MEDIA
-            if (t->quiet) stress_reap_pad64();   // 压力放大镜：只对压力子任务、且只在可被中断时放大
-#endif
-            if (!t->quiet) {
-                dbg64_line_begin64();
-                dbg64_str("[TASK64] reap name=");
-                dbg64_str(t->name);
-                dbg64_str(" id=");
-                dbg64_dec(t->id);
-                dbg64_str(" stack_bytes=");
-                dbg64_dec((uint64_t)TASK64_STACK_BYTES);
-                dbg64_nl();
-                dbg64_line_end64();
-            }
-            if (t->mt) { kfree_64(t->mt); t->mt = nullptr; }   // ★ 本批：线程的帧块（mt64 kmalloc 的）
-#ifndef VIMTU_INSTALLER_MEDIA
-            if (t->quiet) stress_inc64(&g_stress_reap);   // 压力子任务的回收计数
-#endif
-            if (t->stack_base) kfree_64((void*)(uintptr_t)t->stack_base);
-            tz_memset(t, 0, sizeof(Task64));
-            t->state = TASK64_FREE;
-            if (g_task_count > 0) g_task_count--;
-        }
-        dbg64_irq_restore64(if_save);
+// ==================== ★ 本批：协作式终止的公共助手 ====================
+// 打点口径（格式冻结）：`[TASK64] kill id=<n> name=<thr> reason=<why>`。
+//   测试脚本按 `[TASK64] kill id=` + `name=thr` 两个子串判"请求已发出"，改格式就是改判据。
+static void task64_kill_log64(const Task64* t, const char* why) {
+    dbg64_line_begin64();
+    dbg64_str("[TASK64] kill id=");
+    dbg64_dec(t->id);
+    dbg64_str(" name=");
+    dbg64_str(t->name);
+    dbg64_str(" reason=");
+    dbg64_str(why);
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+// 表级唤醒助手（真表与自检的本地表共用）：1 = 真的把一条 SLEEP 任务改成 READY。
+static int task64_wake_in64(Task64* tbl, int n, uint32_t id) {
+    for (int i = 0; i < n; i++) {
+        Task64* t = &tbl[i];
+        if (t->state == TASK64_FREE || t->state == TASK64_DEAD) continue;
+        if (t->id != id) continue;
+        if (t->state != TASK64_SLEEP) return 0;    // 醒着/READY：没什么可唤醒的
+        t->state     = TASK64_READY;
+        t->wake_tick = 0;                          // 0 = 这次醒来是"被唤醒"（见 task64_block64 的口径）
+        return 1;
     }
-    // 清队列也原子化：不然可能把别的上下文刚挂上来的槽丢掉（丢了还能靠下一个 tick 的
-    // schedule64 重扫补回来，但不该靠兜底）。
-    const uint64_t if_save2 = dbg64_irq_save64();
-    g_reap_count = 0;
-    dbg64_irq_restore64(if_save2);
+    return 0;                                      // 没这条任务
+}
+
+// 安全点判据（表级，自检也用它）：1 = 当前任务已被请求终止，必须走自己的退栈路径。
+static int task64_safepoint_action_in64(const Task64* t) {
+    if (!t) return 0;
+    if (t->state == TASK64_FREE || t->state == TASK64_DEAD) return 0;
+    return t->kill_req ? 1 : 0;
+}
+
+// 兜底判据（表级，自检也用它）：kill_req 已过截止 tick 且还没 DEAD -> 必须强杀。
+static int task64_kill_expired_in64(const Task64* t, uint64_t now) {
+    if (!t) return 0;
+    if (t->state == TASK64_FREE || t->state == TASK64_DEAD) return 0;
+    if (!t->kill_req || !t->kill_deadline_tick) return 0;
+    return (now >= t->kill_deadline_tick) ? 1 : 0;
+}
+
+// 强杀一个槽：置 DEAD + 挂回收队列，但打上 kill_forced —— 回收路径据此**绝不 kfree 内核栈**。
+// ★ 代价与理由（写清楚，别让后来人"顺手修掉"这个泄漏）：
+//   kill_req 发出后 2 秒还没走到安全点，说明这条任务没能协作退栈（阻塞在 hlt 里没被唤醒 /
+//   在 ring3 自旋不调系统调用 / 卡在某个不可中断的等待）。它的调用帧**还压在**那块 32 KiB 内核栈上，
+//   而这块栈又是唯一能"退栈"的地方。kfree 它 = 以后任何一次恢复都是 use-after-free（本内核踩过
+//   三重故障级）。所以这里选择**泄漏 32 KiB**：置 DEAD 之后它永远不会再被 pick_next_in 选中，
+//   那块内存从此不再被任何东西引用，安全但不回收。日志里如实打 stack_leaked=1。
+static void task64_force_dead64(int slot, const char* why) {
+    const uint64_t if_save = dbg64_irq_save64();
+    Task64* t = &g_tasks[slot];
+    const uint32_t tid = t->id;
+    t->kill_req           = 1;
+    t->kill_forced        = 1;              // 回收路径：跳过 kfree（见 task_drain_reap 的分支）
+    t->kill_deadline_tick = 0;
+    t->state              = TASK64_DEAD;
+    t->frame              = 0;
+    task64_release_ring3_slot64(slot);
+    task_queue_reap(slot);
+    dbg64_irq_restore64(if_save);
+    dbg64_line_begin64();
+    dbg64_str("[TASK64] kill force id=");
+    dbg64_dec(tid);
+    dbg64_str(" name=");
+    dbg64_str(t->name);
+    dbg64_str(" stack_leaked=1 why=");
+    dbg64_str(why ? why : "?");
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+// 每 TASK64_MAINT_PERIOD 次 drain 跑一次的**任务上下文**维护：kill 超时强杀 + 孤儿进程回收。
+// ★ 为什么只能在这里做（不能放 IRQ）：两条路都会进内核堆/锁 ——
+//   proc64_destroy64 要关 fd 表、放页表、调 flock64_proc_release64（都会拿锁/碰堆）；
+//   task64_force_dead64 会挂回收队列（回收路径的 kfree 也在任务上下文里）。
+//   task_drain_reap 的调用点只有 task_yield64（任务上下文），是既有代码里最合适的节拍。
+static void task64_maintenance64() {
+    const uint64_t now = g_ticks64;
+    for (int i = 0; i < TASK64_MAX; i++) {
+        if (i == g_cur) continue;                  // 自己绝不强杀：正站在这块栈上
+        if (!task64_kill_expired_in64(&g_tasks[i], now)) continue;
+        task64_force_dead64(i, "deadline");
+    }
+    // ★ 任务 1：ppid==0 的孤儿进程（app64 用 proc64_start_elf64 拉起的那些）没有父进程 wait4，
+    //   退出后槽位会一直是 PROC64_EXITED。回收必须由内核自己做（详见 proc64_reap_orphans64）。
+    //   弱引用：安装介质内核不链 proc64.cpp（判空即可；task64.cpp 本身也不进安装内核）。
+    if (proc64_reap_orphans64) (void)proc64_reap_orphans64();
+    // ★ 本批（收尾竞态）：协作式终止下"最后一个线程"不可判定（组长常最先退），只死自己的那些
+    //   线程把退出语义记进了 p->exit_pending。这里在"确实没有活任务"时补做进程收尾 ——
+    //   同一条节拍、同一份任务上下文纪律（会关 fd 表/放页表/调 flock64 等回收钩子）。
+    //   顺序放在孤儿回收之后：先收僵尸槽，再补收尾（两者互不重叠：孤儿只认 EXITED，
+    //   兜底只认 state != EXITED）。
+    if (proc64_finish_pending_exits64) (void)proc64_finish_pending_exits64();
+}
+
+// 真正回收（只在任务上下文调用）
+static uint32_t g_maint_tick64 = 0;
+static const uint32_t TASK64_MAINT_PERIOD64 = 64;   // 64 次 drain ≈ 256 ms（250 Hz 下）
+
+static void task_drain_reap() {
+    // ★ 维护节拍放在最前面：回收队列为空（绝大多数 tick）时也要到期执行。
+    //   限速理由：每次维护要扫 128 个任务槽（超时判定）+ 128 个进程槽（孤儿回收），
+    //   每 tick（4 ms）全表扫是浪费；256 ms 的响应对"2 秒兜底"与僵尸槽回收绰绰有余。
+    bool maint = false;
+    if (++g_maint_tick64 >= TASK64_MAINT_PERIOD64) { g_maint_tick64 = 0; maint = true; }
+
+    if (g_reap_count > 0) {
+        for (int i = 0; i < g_reap_count; i++) {
+            // ★ 一个槽的"判状态 + 打印 + kfree + 清零 + 置 FREE + 计数"必须是**不可被抢占的一步**。
+            //   为什么（真缺陷，压力路径下必现）：原来这段是 IF=1 的，PIT 可以在判定之后 / 打印
+            //   之后 / kfree 之后 / memset 中间把回收者切走；回收者回来时槽位可能**已经被别的回收者
+            //   处理掉、并且已被新任务复用** —— 过期的那半截于是会 kfree 掉**新任务正在使用的栈**
+            //   （use-after-free），而新任务的帧就在那段内存里：下一次切入它的 iretq 弹到的就是
+            //   垃圾 cs/ss（= task_switch_iret64 的 iretq 上 #GP、err 是个不像错误码的选择子）。
+            //   它同时修掉"同一个槽被回收两遍"（重复 reap 日志 + g_task_count 双减 + 状态错写）。
+            // ★ 本批：先把这个任务的 futex 等待槽摘掉（**在关中断之前**做：futex64 的表锁是
+            //   自旋锁，若在 IF=0 里等别的 CPU 放锁会把中断关很久）。tid 只当过滤键用，
+            //   tid 单调分配不复用，读racy一点也没有副作用（摘错一个不存在的 tid 是空操作）。
+            //   ★ 只对**真的 DEAD** 的槽摘：队列里可能有过期项、槽也可能已被复用 —— 那两条都不许
+            //   把一条活任务的等待槽摘掉（否则它的 FUTEX_WAKE 就永远等不到了）。
+            //   幂等：futex64_thread_exit64 只摘 used && tid 匹配的槽，重复调用是空操作。
+            {
+                const int rs = g_reap_slot[i];
+                if (rs >= 0 && rs < TASK64_MAX && g_tasks[rs].state == TASK64_DEAD)
+                    futex64_thread_exit64(g_tasks[rs].id);
+            }
+            const uint64_t if_save = dbg64_irq_save64();
+            const int slot = g_reap_slot[i];
+            Task64* t = &g_tasks[slot];
+            if (t->state == TASK64_DEAD && slot != g_cur) {
+                // ★ 批次 B：先把该槽的 ring3 状态清干净，再回收 TCB（缺陷根治，见文件首的说明）。
+                //   必须在 tz_memset 之前、在同一个关中断临界区里做。
+                task64_release_ring3_slot64(slot);
+#ifndef VIMTU_INSTALLER_MEDIA
+                if (t->quiet) stress_reap_pad64();   // 压力放大镜：只对压力子任务、且只在可被中断时放大
+#endif
+                if (!t->quiet) {
+                    dbg64_line_begin64();
+                    dbg64_str("[TASK64] reap name=");
+                    dbg64_str(t->name);
+                    dbg64_str(" id=");
+                    dbg64_dec(t->id);
+                    dbg64_str(" stack_bytes=");
+                    dbg64_dec((uint64_t)TASK64_STACK_BYTES);
+                    if (t->kill_forced) dbg64_str(" stack_leaked=1");   // 强杀：栈故意不回收（见 task64_force_dead64）
+                    dbg64_nl();
+                    dbg64_line_end64();
+                }
+                // ★ 本批：真正的回收门控。kill_forced=1 = 这条任务**没能协作退栈**，
+                //   它的调用帧可能还压在这块栈上（阻塞的 hlt / 另一颗核）—— 绝不 kfree，
+                //   32 KiB + 线程帧块就泄漏掉（换取"绝不恢复一块已释放的栈"）。理由见 task64_force_dead64。
+                if (!t->kill_forced) {
+                    if (t->mt) { kfree_64(t->mt); t->mt = nullptr; }   // ★ 本批：线程的帧块（mt64 kmalloc 的）
+                    if (t->stack_base) kfree_64((void*)(uintptr_t)t->stack_base);
+                }
+#ifndef VIMTU_INSTALLER_MEDIA
+                if (t->quiet) stress_inc64(&g_stress_reap);   // 压力子任务的回收计数
+#endif
+                tz_memset(t, 0, sizeof(Task64));
+                t->state = TASK64_FREE;
+                if (g_task_count > 0) g_task_count--;
+            }
+            dbg64_irq_restore64(if_save);
+        }
+        // 清队列也原子化：不然可能把别的上下文刚挂上来的槽丢掉（丢了还能靠下一个 tick 的
+        // schedule64 重扫补回来，但不该靠兜底）。
+        const uint64_t if_save2 = dbg64_irq_save64();
+        g_reap_count = 0;
+        dbg64_irq_restore64(if_save2);
+    }
+
+    if (maint) task64_maintenance64();
 }
 
 // ==================== 中断里的调度钩子 ====================
@@ -631,6 +774,9 @@ static int task_create_ex64(const char* name, void (*entry)(void*), void* arg, u
     t->clear_child_tid = 0;
     t->is_thread       = 0;                  // 只有 mt64_clone_thread64 出来的任务自己置 1
     t->want_group_exit = 0;
+    t->kill_req        = 0;                  // ★ 本批：协作式终止（kill_req / 截止 tick / 强杀标记）
+    t->kill_forced     = 0;
+    t->kill_deadline_tick = 0;
     t->mt              = nullptr;
     t->stack_base = (uint64_t)(uintptr_t)stk;
     t->stack_top  = (t->stack_base + TASK64_STACK_BYTES) & ~(uint64_t)0xF;
@@ -1009,6 +1155,12 @@ void task_sleep64(uint32_t ms) {
             g_tasks[g_cur].state = TASK64_READY;      // 兜底（万一错过唤醒扫描）
         }
     }
+    // ★ 本批：**安全点**。这里覆盖 sleep 型等待（fd64 的 pipe/poll、sock64、flock64、
+    //   proc64 wait4 的轮询都在 task_sleep_ms64 上）。为什么在这里而不是只靠 syscall 出口：
+    //   exit_group 杀掉的兄弟可能正卡在"醒了以后再访问一次用户内存"的循环里；在那之前退栈，
+    //   就不会用到一个已经被 p64_exit64 拆掉的地址空间。
+    //   没有 kill_req 时它只多一次 load + 分支（热路径可以接受）。
+    task64_kill_safepoint64();
 }
 
 [[noreturn]] void task_exit64() {
@@ -1018,7 +1170,12 @@ void task_sleep64(uint32_t ms) {
     const int me = g_cur;
     Task64* c = &g_tasks[me];
 
-    if (!c->quiet) {                          // 压力子任务安静退出（原因见下面 kstress 段的"为什么安静"）
+    // ★ 本批：被**协作式 kill** 的任务不再打 `[TASK64] exit` —— 它的"退栈证据"已经是
+    //   task64_kill_proc64 打的那条 `[TASK64] kill id=… name=thr`（kill_req 就是这个标记）。
+    //   为什么必须二选一：tests/mt64_test.py 的 R18 用不变量 `reap == exit + kill` 判"线程栈
+    //   没泄漏"；同一条线程若既打 kill 又打 exit，两边各 +1 会让 n_treap 少算，判据假红。
+    //   注意：只跳过 exit 行，reap 行照样打（quiet 不动），泄漏仍然可观测。
+    if (!c->quiet && !c->kill_req) {          // 压力子任务安静退出（原因见下面 kstress 段的"为什么安静"）
         dbg64_line_begin64();
         dbg64_str("[TASK64] exit name=");
         dbg64_str(c->name);
@@ -1239,7 +1396,51 @@ int task_selftest64() {
         if ((aligned - 8) % 16 != 8) fail |= 8;
     }
 
-    if (fail == 0) { dbg64_line_begin64(); dbg64_str("[TASK64] selftest PASS\n"); dbg64_line_end64(); }
+    // ---- bit4（★ 本批）：协作式终止的状态机（表级，不建真任务）----
+    //   验的是这条链：kill_req -> wake -> 安全点自杀 -> 才 DEAD/reap。
+    //   只要有一条不成立就说明"杀掉兄弟之后立刻回收栈"的窗口又回来了。
+    {
+        Task64 t;
+        tz_memset(&t, 0, sizeof(t));
+        t.id    = 0x7100u;                       // 假 tid：绝不与真任务撞
+        t.state = TASK64_SLEEP;
+        t.wake_tick = 1234;
+        t.kill_req  = 1;                         // 模拟 task64_kill_proc64 的请求
+        // ① 请求 + 唤醒之后必须是 READY（能被调度到），且**仍然不是 DEAD** ——
+        //    "唤醒"不等于"已经退栈"，此时回收路径绝不能碰它的栈。
+        if (task64_wake_in64(&t, 1, t.id) != 1) fail |= 16;
+        if (t.state != TASK64_READY) fail |= 16;
+        if (t.state == TASK64_DEAD) fail |= 16;
+        // ② 安全点判据：有 kill_req -> 必须自杀；没有 -> 绝不许自杀。
+        if (!task64_safepoint_action_in64(&t)) fail |= 16;
+        t.kill_req = 0;
+        if (task64_safepoint_action_in64(&t)) fail |= 16;
+        // ③ 自杀之后才轮到 DEAD（task_exit64 的产物）；DEAD 之后安全点不再动作。
+        t.kill_req = 1;
+        t.state    = TASK64_DEAD;
+        t.frame    = 0;
+        if (task64_safepoint_action_in64(&t)) fail |= 16;
+        // ④ 兜底判据：未到截止 tick 不许强杀；到了才许；已经 DEAD 的绝不再强杀。
+        Task64 q;
+        tz_memset(&q, 0, sizeof(q));
+        q.state = TASK64_SLEEP;
+        q.kill_req = 1;
+        q.kill_deadline_tick = 100;
+        if (task64_kill_expired_in64(&q, 99)) fail |= 16;
+        if (!task64_kill_expired_in64(&q, 100)) fail |= 16;
+        q.state = TASK64_DEAD;
+        if (task64_kill_expired_in64(&q, 500)) fail |= 16;      // 已 DEAD：不许二次强杀
+        q.state = TASK64_READY;
+        q.kill_req = 0;
+        if (task64_kill_expired_in64(&q, 500)) fail |= 16;      // 没有请求：不许强杀
+    }
+    if (fail & 16) {
+        dbg64_line_begin64();
+        dbg64_str("[TASK64] kill-gate selftest FAIL mask=16\\n");
+        dbg64_line_end64();
+    }
+
+    if (fail == 0) { dbg64_line_begin64(); dbg64_str("[TASK64] selftest PASS\\n"); dbg64_line_end64(); }
     return fail;
 }
 
@@ -1303,8 +1504,11 @@ int task64_block64(uint64_t deadline_tick) {
     while (g_tasks[me].state == TASK64_SLEEP) {
         task_yield64();                            // 让出到下一个 tick（内部 sti;hlt + 回收）
     }
-    // state 已经不是 SLEEP 了：被 task64_wake64 显式唤醒（wake_tick=0）、超时唤醒（wake_tick=deadline）、
-    // 或者被杀（DEAD）。只有第一种算"被唤醒"。
+    // ★ 本批：安全点。futex WAIT 被 task64_wake64 唤醒之后就走这里退栈（不再回到
+    //   futex64_wait64 的摘链/统计代码）—— 即使调用方还没回到 syscall 出口也安全。
+    task64_kill_safepoint64();
+    // state 已经不是 SLEEP 了：被 task64_wake64 显式唤醒（wake_tick=0）、超时唤醒（wake_tick=deadline）。
+    //   只有第一种算"被唤醒"。（"或者被杀（DEAD）"那一支现在由上面的安全点接管，不会再落到这里。）
     return (g_tasks[me].wake_tick == 0) ? 0 : 1;
 }
 
@@ -1319,17 +1523,47 @@ void task64_sleep_arm64(uint64_t deadline_tick) {
 }
 
 int task64_wake64(uint32_t id) {
-    for (int i = 0; i < TASK64_MAX; i++) {
-        Task64* t = &g_tasks[i];
-        if (t->state == TASK64_FREE || t->state == TASK64_DEAD) continue;
-        if (t->id != id) continue;
-        if (t->state != TASK64_SLEEP) return 0;    // 醒着/READY：没什么可唤醒的
-        t->state     = TASK64_READY;
-        t->wake_tick = 0;                          // 0 = 这次醒来是"被唤醒"（见 task64_block64 的口径）
-        return 1;
-    }
-    return 0;                                      // 没这条任务
+    // ★ 本批：真表与自检共用表级助手（自检要验"kill_req -> wake -> 安全点 -> 才 reap"这条链，
+    //   但不许建真任务，所以判据必须只依赖传入的表）。
+    return task64_wake_in64(g_tasks, TASK64_MAX, id);
 }
+
+// ==================== ★ 本批：协作式终止的安全点 ====================
+uint32_t task64_current_kill_req64(void) {
+    if (g_cur < 0) return 0;
+    return g_tasks[g_cur].kill_req ? 1u : 0u;
+}
+
+// 安全点：**只在自己的上下文里**退栈。没有 kill_req 时立即返回（热路径只有一次 load + 分支）。
+// ★ 为什么必须在这里而不是让 kill 方替它收尾：kill 方替它置 DEAD + kfree 栈的时候，
+//   这条任务可能还阻塞在内核里（futex/sleep/poll），栈一 free 再恢复就是 use-after-free。
+// 退出路径与 mt64 的尾巴同源：futex 摘链（幂等）-> proc64_thread_exit64 的统一门控 -> task_exit64。
+//   * proc64_thread_exit64 末尾一定是 task_exit64（不返回），所以本函数只有"不该死"时才返回；
+//   * 先清 want_group_exit：组退出是**发起者**的事（它已经按 proc 指针把兄弟都请求了一遍），
+//     被请求者只该死自己，不许再按组杀一遍。
+extern "C" void task64_kill_safepoint64(void) {
+    if (g_cur < 0) return;
+    Task64* c = &g_tasks[g_cur];
+    if (!task64_safepoint_action_in64(c)) return;
+
+    const uint32_t tid = c->id;
+    c->want_group_exit    = 0;
+    c->kill_deadline_tick = 0;
+    // ★ kill_req **故意不清**：task_exit64 靠它识别"这条线程的退栈证据是 kill 行，
+    //   不要再打 [TASK64] exit"（见 task_exit64 里那段解释，tests/mt64_test.py R18 依赖它）。
+    dbg64_line_begin64();
+    dbg64_str("[TASK64] kill self id=");
+    dbg64_dec(tid);
+    dbg64_str(" name=");
+    dbg64_str(c->name);
+    dbg64_str(" reason=safepoint");
+    dbg64_nl();
+    dbg64_line_end64();
+    futex64_thread_exit64(tid);          // 幂等：先把可能还挂着的等待槽摘掉
+    proc64_thread_exit64(0, 0);          // 统一门控（others>0 只死自己 / 否则完整收尾），内部不返回
+    task_exit64();                       // 防御：没有进程上下文时（不该发生）也必须退栈
+}
+
 
 uint32_t task64_current_tid64() { return task_current_id64(); }
 
@@ -1370,45 +1604,68 @@ int task64_bind_mt64(uint32_t id, void* mt) {
     return 0;
 }
 
-// 杀同一个进程的全部任务（进程销毁 / exit_group）。规则与 task_kill64 同源，多两条：
+// ==================== ★ 本批：协作式 kill（统一起点）====================
+// 公共扫描骨架：护栏与 task_kill64 同源（idle / 当前任务 / critical / FREE / DEAD / except_tid）。
+// 返回 1 = 这个槽可以动；0 = 跳过（critical 已在此打点）。
+static int task64_kill_candidate64(int i, void* proc, uint32_t except_tid) {
+    Task64* t = &g_tasks[i];
+    if (t->state == TASK64_FREE || t->state == TASK64_DEAD) return 0;
+    if (t->proc != proc) return 0;
+    if (t->id == 0) return 0;                  // idle 不可杀（同 task_kill64 的护栏）
+    if (except_tid && t->id == except_tid) return 0;
+    if (i == g_cur) return 0;                  // 自己：交给调用方的 task_exit64
+    if (t->critical) {                         // 关键任务：拒绝并留痕（照 task_kill64 的口径）
+        dbg64_line_begin64();
+        dbg64_str("[TASK64] kill denied reason=critical id=");
+        dbg64_dec(t->id);
+        dbg64_str(" name=");
+        dbg64_str(t->name);
+        dbg64_nl();
+        dbg64_line_end64();
+        return 0;
+    }
+    return 1;
+}
+
+// 杀同一个进程的全部任务（exit_group / 回收门控）—— **协作式**。
 //   * 按 **proc 指针**筛（线程解耦后一个进程有多条任务，pid/tgid 不再一一对应）；
-//   * 不杀自己（当前任务由调用方走 task_exit64 的顺序收尾 —— 在这里把自己置 DEAD 会让
-//     调用方之后的任何一次 yield 都切不回来）。
+//   * 只置 kill_req + deadline 并唤醒，**不**改 state / **不**清帧 / **不** kfree 任何东西；
+//   * 真正的退栈由被杀任务自己走到 task64_kill_safepoint64 完成（栈的 kfree 只在
+//     task_drain_reap 里、且只在它 state == DEAD 之后 —— 这就把"杀兄弟之后立刻自由栈"的
+//     use-after-free 从根上删掉了）。
 int task64_kill_proc64(void* proc, uint32_t except_tid) {
     if (!proc) return 0;
     int killed = 0;
+    // 兜底截止：2 秒（250Hz -> 500 tick）。过了这个点还不自杀的，由 task64_maintenance64
+    // 强制置 DEAD（并**泄漏**它的内核栈，见 task64_force_dead64 的代价说明）。
+    const uint64_t deadline = g_ticks64 + (uint64_t)PIT_HZ_64 * 2ULL;
     for (int i = 0; i < TASK64_MAX; i++) {
+        if (!task64_kill_candidate64(i, proc, except_tid)) continue;
         Task64* t = &g_tasks[i];
-        if (t->state == TASK64_FREE || t->state == TASK64_DEAD) continue;
-        if (t->proc != proc) continue;
-        if (t->id == 0) continue;                  // idle 不可杀（同 task_kill64 的护栏）
-        if (except_tid && t->id == except_tid) continue;
-        if (i == g_cur) continue;                  // 自己：交给调用方的 task_exit64
-        if (t->critical) {                         // 关键任务：拒绝并留痕（照 task_kill64 的口径）
-            dbg64_line_begin64();
-            dbg64_str("[TASK64] kill denied reason=critical id=");
-            dbg64_dec(t->id);
-            dbg64_str(" name=");
-            dbg64_str(t->name);
-            dbg64_nl();
-            dbg64_line_end64();
-            continue;
-        }
-        // "置 DEAD + 清帧 + 清 ring3 槽 + 挂回收队列"必须一步完成（与 task_kill64 同一条竞态口径）
+        if (t->kill_req) continue;             // 已经请求过：不重复打点、不刷新截止时间
+        const uint32_t tid = t->id;
+        // 置请求 + 唤醒必须一步完成（PIT 若落在中间，SLEEP 的那条会错过这次唤醒）。
         const uint64_t if_save = dbg64_irq_save64();
-        const uint32_t tid     = t->id;
-        t->state = TASK64_DEAD;
-        t->frame = 0;
-        task64_release_ring3_slot64(i);
-        task_queue_reap(i);
+        t->kill_req           = 1;
+        t->kill_deadline_tick = deadline;
+        (void)task64_wake_in64(g_tasks, TASK64_MAX, tid);   // 只改 state/wake_tick，不分配/不打点
         dbg64_irq_restore64(if_save);
-        dbg64_line_begin64();
-        dbg64_str("[TASK64] kill id=");
-        dbg64_dec(tid);
-        dbg64_str(" name=");
-        dbg64_str(t->name);
-        dbg64_str(" reason=proc-exit\n");
-        dbg64_line_end64();
+        task64_kill_log64(t, "proc-exit");
+        killed++;
+    }
+    return killed;
+}
+
+// **强杀**变体（只有 proc64 的两条"立刻拆地址空间"路径用，理由见 task64.h）。
+// 与协作式的唯一差别：立刻置 DEAD + 挂回收队列，并打上 kill_forced —— 回收路径**不 kfree 内核栈**。
+int task64_kill_proc_force64(void* proc, uint32_t except_tid) {
+    if (!proc) return 0;
+    int killed = 0;
+    for (int i = 0; i < TASK64_MAX; i++) {
+        if (!task64_kill_candidate64(i, proc, except_tid)) continue;
+        Task64* t = &g_tasks[i];
+        task64_kill_log64(t, "proc-exit");     // 先打"请求已发出"（判据要它）
+        task64_force_dead64(i, "proc-teardown");
         killed++;
     }
     return killed;
@@ -1515,6 +1772,22 @@ int task64_proc_threads64(uint32_t main_task_id) {
         //   （它的 proc 指针可能指向已被复用的 Proc64 结构 —— 计进去会把线程数/CPU‰ 算大）。
         if (g_tasks[i].state == TASK64_FREE || g_tasks[i].state == TASK64_DEAD) continue;
         if (g_tasks[i].proc == pr) n++;
+    }
+    return n;
+}
+
+// ★ 本批：按 **proc 指针**数"还活着"的任务（FREE/DEAD 不算；与上面同一口径）。
+//   为什么需要（真缺陷）：线程组的组长通常最先退出、先被 task_drain_reap 回收 —— 槽位一变 FREE，
+//   task64_proc_threads64(p->task_id) 就因 task_slot_of_id64 返回 -1 而**直接返回 0**，而兄弟
+//   线程还活着。proc64 的兜底收尾（proc64_finish_pending_exits64）若据此判"没人了"，就会把兄弟
+//   正在用的地址空间/fd 表拆掉 —— 它们下一次访存立刻 #PF。proc 指针在 TCB 释放前是稳定的键。
+//   与 task64_proc_threads64 的唯一差别：**筛选用指针，不经过 task_id -> 槽位**。
+int task64_proc_live64(void* proc) {
+    if (!proc) return 0;
+    int n = 0;
+    for (int i = 0; i < TASK64_MAX; i++) {
+        if (g_tasks[i].state == TASK64_FREE || g_tasks[i].state == TASK64_DEAD) continue;
+        if (g_tasks[i].proc == proc) n++;
     }
     return n;
 }

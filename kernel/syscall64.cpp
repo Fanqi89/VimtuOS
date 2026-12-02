@@ -274,6 +274,15 @@ void     task64_set_clear_child_tid64(uint64_t va) __attribute__((weak));
 uint32_t task64_current_tid64() __attribute__((weak));
 void     task64_set_want_group_exit64(uint32_t v) __attribute__((weak));
 
+// ★ 本批（协作式终止）：syscall 出口的**安全点**。定义在 task64.cpp 的
+//   extern "C" void task64_kill_safepoint64(void)（task64.h 里是同一行声明）——
+//   extern "C" 保证链接名不受 C++ 重整影响（这是本项目最常踩的静默失效点）。
+//   安装介质内核不链 task64.cpp -> 弱引用为 0 -> 判空跳过（那里没有调度器/进程）。
+//   为什么必须在出口调一次：futex WAIT 被唤醒、sleep/poll 返回之后，这里是**回 ring3 之前的
+//   最后一个内核位置**；被杀的任务只有在这里（或 task_sleep64/task64_block64 的返回点）
+//   才能在自己的上下文里退栈 —— 否则回收路径就要在它仍站在内核栈上时 kfree，就是 use-after-free。
+extern "C" void task64_kill_safepoint64(void) __attribute__((weak));
+
 // ★ 本批：两个新模块（kernel/mt64.cpp / kernel/futex64.cpp）。
 //   它们**自带**安装介质空实现（VIMTU_INSTALLER_MEDIA 分支），所以这里可以是强引用：
 //   头文件是唯一真源，链接名不可能写错（这正是上个批次静默失效的教训）。
@@ -4071,6 +4080,12 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
         //   已释放的内核栈）。
         g_syscall64_exit_to_kernel64 = 0;
         r->rax = (uint64_t)ret;
+        // ★ 本批：**安全点**（最高优先级覆盖点）。futex WAIT 被唤醒后一定经过这里；
+        //   当前任务若是被 exit_group 请求终止的兄弟线程，就在这里走自己的退栈路径
+        //   （task_exit64 不返回）—— 回收路径因此只在它真的 DEAD 之后才 kfree 它的内核栈。
+        //   放在 sig64_deliver64 之前：被杀的任务不该再往用户栈写信号帧（用户区可能马上要被拆）。
+        //   弱引用（安装介质内核没有 task64.cpp）：判空后调用。
+        if (task64_kill_safepoint64) task64_kill_safepoint64();
         sig64_deliver64(r, "syscall");                              // ★ A4-5：回用户态前投递未决信号
         return;
     }
@@ -4334,6 +4349,10 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
         break;
     }
     r->rax = (uint64_t)ret;
+    // ★ 本批：int 0x80 出口的**安全点**（与 syscall 指令路径同一处语义）。
+    //   自有 ABI 的 sleep/poll/futex 都走这条路径；被杀的任务在这里退栈，绝不带着
+    //   "还会被调度的内核帧"回到已被拆掉的地址空间。
+    if (task64_kill_safepoint64) task64_kill_safepoint64();
     // ★ A4-5：int 0x80 路径也一样 —— 系统调用出口是"阻塞在 sleep/wait4 里的进程"最先能收到
     //   信号的地方（帧是中断帧，iretq 会照改后的 rip/rsp 回到 handler 或内核蹦床）。
     sig64_deliver64(r, "syscall-int80");
