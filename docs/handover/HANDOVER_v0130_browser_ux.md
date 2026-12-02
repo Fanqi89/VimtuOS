@@ -169,15 +169,15 @@ Tab 栏支持 `+`（新建空白页）/ `×`（关闭）/ 省略号；`vimtu_she
 
 | 项 | 值 |
 |---|---|
-| tag | `v0.13.0`（annotated）= `__TAG_COMMIT__` → `__TAG_OBJ__` |
-| Release | `__REL_ID__` |
-| ISO | `vimtu64-64.iso` __ISO_SIZE__ B — `__ISO_SHA__` |
-| IMG | `vimtu64-64.img` __IMG_SIZE__ B — `__IMG_SHA__` |
+| tag | `v0.13.0`（annotated）= `162d5777` → `4dfb27ef` |
+| Release | `466160159` |
+| ISO | `vimtu64-64.iso` 98,555,904 B — `c9f48ecb…` |
+| IMG | `vimtu64-64.img` 47,780,864 B — `d4e0da76…` |
 | 旧版 v0.12.22 附件 | id/size/digest/updated_at **全等未动** |
 
 本批提交：`850ea73f`（交接单）、`4cd7036e`（三件套）、`17a01631`（键盘+表单）、
 `d2339fe5`（flex 补丁固化）、`76a28912` / `eac0c2e7`（v0.12.22 本体与文档）；
-发版提交 = `__REL_COMMIT__`（版本号 `0.12.22 → 0.13.0`）。远端 main 已同步。
+发版提交 = `162d5777`（版本号 `0.12.22 → 0.13.0`）。远端 main 已同步。
 
 产物：`browser.elf` **2,891,528 B**、`kernel64_os.bin` **3,720,624 B**、
 ISO **98,555,904 B**、IMG **47,780,864 B**（`kernel64_os.bin` 比上一版少 16 B：
