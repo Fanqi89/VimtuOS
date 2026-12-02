@@ -39,9 +39,21 @@ struct vimtu_app {
     bool can_forward;
     bool can_reload;
     bool throbber;                       /* 正在加载（↻ 按钮画成高亮） */
-
-    bool url_editing;                    /* 地址栏编辑态（v0.12.6：已接真键盘输入） */
-    bool url_fresh;                      /* 刚点进地址栏：第一个字符把旧 URL 清掉（像 Edge 的"全选"） */
+    /* ★ v0.13：二态焦点。键盘事件的**唯一**分派依据。
+     *   为什么要有它：v0.12.6 的隐式聚焦规则（"只要来了可打印键就抢进地址栏"）让
+     *   网页里的输入框永远收不到字母 —— 前端必须先说清"这一次按键归谁"。
+     *   迁移点只有一处：vimtu_focus_set()（vimtu_main.c，原型见文件末尾）。 */
+    enum vimtu_focus {
+        VIMTU_FOCUS_ADDR = 0,            /* 地址栏吃键（URL 编辑） */
+        VIMTU_FOCUS_PAGE = 1             /* 页面吃键（转给 browser_window_key_press） */
+    } focus;
+    bool url_editing;                    /* 派生量：恒等于 (focus == VIMTU_FOCUS_ADDR)，
+                                          * 只由 vimtu_focus_set() 写，别处只读 */
+    bool url_fresh;                      /* 刚进地址栏：第一个字符把旧 URL 清掉（像 Edge 的"全选"） */
+    bool addr_dirty;                     /* ★ v0.13：用户真的动过地址栏的文字（打字/退格）。
+                                          * 只有它为真时 set_url 才不许改写地址栏 —— 原来是拿
+                                          * url_editing 当这个条件；改成二态焦点后 url_editing
+                                          * 一直是真，地址栏就再也显示不出导航后的真实 URL。 */
     bool quit;
     bool sb_drag;                        /* 正在拖竖直滚动条（v0.12.15） */
 };
@@ -49,6 +61,10 @@ struct vimtu_app {
 extern struct vimtu_app g_app;
 /* ---- vimtu_main.c ---- */
 void vimtu_log(const char *fmt, ...);
+/* ★ v0.13：**焦点迁移的唯一入口**（实现和全部调用点都在 vimtu_main.c）。
+ *   reason 只用于串口打点，取值口径见 docs/browser_kbd_v013.md：
+ *   start / click-addr / click-page / tab / esc / nav。 */
+void vimtu_focus_set(enum vimtu_focus f, const char *reason);
 
 /* ---- vimtu_table.c ---- */
 nserror vimtu_table_register(void);        /* 填 netsurf_table 并 netsurf_register() */

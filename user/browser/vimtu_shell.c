@@ -117,6 +117,32 @@ static void icon_more(struct vimtu_canvas *c, int cx, int cy, uint32_t col)
     }
 }
 
+/* ★ v0.13：一段 UTF-8 文本画出来有多宽（**前缀宽度**，给地址栏光标定位用）。
+ * 为什么不能按等宽硬算：字模是抗锯齿的，advance 要按码点取
+ *   （vimtu_font_advance_cp：ASCII 9px、汉字 18px），而且必须与 vimtu_canvas_text()
+ *   内部的推进**同一个函数** —— 否则"画到哪"和"光标画在哪"会差出几个像素，
+ *   这正是 st_text_w() 那类前缀宽度算法的口径（NetSurf 核心自己的 textarea 也这么做）。 */
+static int text_prefix_w(const struct plot_font_style *fstyle, const char *txt, size_t len)
+{
+    int w = 0;
+    size_t off = 0;
+
+    if (txt == NULL || len == 0) {
+        return 0;
+    }
+    while (off < len) {
+        uint32_t ucs4 = 0;
+        size_t nxt = vimtu_font_utf8_next(txt, len, off, &ucs4);
+
+        if (nxt <= off) {
+            break;                          /* 兜底：任何情况下都不许原地打转 */
+        }
+        w += vimtu_font_advance_cp(fstyle, ucs4);
+        off = nxt;
+    }
+    return w;
+}
+
 /* ---- 工具条绘制 ---- */
 
 void vimtu_shell_draw(struct vimtu_app *app)
@@ -179,6 +205,22 @@ void vimtu_shell_draw(struct vimtu_app *app)
             len = maxchars;                     /* 右侧截断：地址栏不做横向滚动 */
         }
         vimtu_canvas_text(c, &fstyle, ax0 + 6, baseline, txt, len);
+
+        /* ★ v0.13：地址栏的**光标竖线**（原来根本没有 —— 打字时看不到插入点）。
+         *   位置 = 文字笔位 + 画出来的那段前缀宽度（按码点量，见 text_prefix_w）。
+         *   地址栏只在尾部追加/删尾，所以光标恒在"画出来的文本末尾"。
+         *   文本被 maxchars 截断时夹在框内右边界上（不做横向滚动，也不假装有滚动）。 */
+        if (app->focus == VIMTU_FOCUS_ADDR) {
+            int cx = ax0 + 6 + text_prefix_w(&fstyle, txt, len);
+
+            if (cx > ax1 - 2) {
+                cx = ax1 - 2;
+            }
+            if (cx < ax0 + 6) {
+                cx = ax0 + 6;
+            }
+            vimtu_canvas_fill(c, cx, ay0 + 4, 1, (ay1 - ay0) - 8, COL_ADDR_TEXT);
+        }
     }
 
     /* 右边"⋯" */
@@ -231,13 +273,14 @@ bool vimtu_shell_click(struct vimtu_app *app, int x, int y)
         return true;
     }
 
-    /* 地址栏：键盘输入没接（见 [BROWSER] address input UNVERIFIED） */
+    /* 地址栏：★ v0.13 命中就把焦点交给地址栏（焦点迁移的唯一入口是 vimtu_focus_set） */
     {
         int ax0, ay0, ax1, ay1;
         addr_rect(&ax0, &ay0, &ax1, &ay1);
         if (x >= ax0 && x < ax1 && y >= ay0 && y < ay1) {
-            app->url_editing = true;
-            app->url_fresh = true;          /* 第一个字符把旧 URL 清掉 */
+            /* 原来这里直接写 app->url_editing = true / url_fresh = true；
+             * 现在 url_editing 是派生量，只能由 vimtu_focus_set() 改。 */
+            vimtu_focus_set(VIMTU_FOCUS_ADDR, "click-addr");
             vimtu_log("[BROWSER] address edit start\n");
             return true;
         }

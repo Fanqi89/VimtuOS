@@ -469,11 +469,15 @@ static nserror vimtu_window_set_url(struct gui_window *gw, struct nsurl *url)
     if (s == NULL) {
         return NSERROR_OK;
     }
-    /* ★ v0.12.15：**地址栏正在编辑时，页面 URL 不许改写它**。
+    /* ★ v0.12.15：**用户正在地址栏打字时，页面 URL 不许改写它**。
      *   现场（v0.12.14 实机）：首页 data: 页解析完成时 NetSurf 回调 set_url，把 511 字节
      *   的 data: URL 塞满地址栏缓冲；之后每个按键都因 n+1 >= sizeof(url) 被丢弃，
-     *   用户看到的是"地址栏只吃进 2 个字符，回车却回到内建页"。 */
-    if (g_app.url_editing) {
+     *   用户看到的是"地址栏只吃进 2 个字符，回车却回到内建页"。
+     * ★ v0.13：判据从 url_editing 改成 addr_dirty。
+     *   url_editing 现在是"焦点在地址栏"的派生量（光标在那里就会一直是真），拿它当
+     *   "用户在打字"会使导航后（focus 按契约回到地址栏）真实 URL 永远写不进去；
+     *   addr_dirty 只在真的按过字/退格时为真，正好是这条保护想要的语义。 */
+    if (g_app.url_editing && g_app.addr_dirty) {
         refresh_chrome_state();
         g_app.need_paint = true;
         return NSERROR_OK;
@@ -884,6 +888,10 @@ void vimtu_window_paint(void)
     ctx.plot = &plot;
     ctx.priv = c;
 
+
+    /* ★ v0.13：每帧复位 [PLOT] 打点的计数（否则页面背景每帧吃一个名额，
+     *   8 帧之后真正的元素永远打不出来 —— 键盘验收就是被这个坑卡住的）。 */
+    vimtu_plot_frame_begin();
     if (g_app.bw != NULL) {
         (void)browser_window_redraw(g_app.bw,
                                    -gw->scrollx,                    /* 文档原点的画布坐标 */

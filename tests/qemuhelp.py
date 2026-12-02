@@ -194,3 +194,97 @@ def vnc_login_desktop(log, port, proc=None, timeout=180, count=2, gap=0.8):
         return vnc_press(port, count=count, gap=gap)
     except OSError:
         return False
+
+
+# ---------------------------------------------------------------- 键盘：逐键校验 + 重试
+# ★ 为什么必须校验：QEMU `sendkey` 在 1 fps 的 GUI 下会**丢键**
+#   （docs/handover/HANDOVER_v01216_net_rx.md §9 的结论：同一条 21 字符 URL
+#    实测出现过 0/21、7/21、14/21、21/21；盲发 11 个键可能一个都没落地）。
+#   所以"打出去"不等于"客人收到"：每次注入后都要等**该键自己的打点**计数增加，
+#   没增加就重发（默认最多 3 次），并把重试次数交给调用方写进报告。
+# 这两个函数只读 mon / 只调 press，不改动本文件既有函数的任何行为。
+SENDKEY_NAMES = {
+    " ": "spc",
+    ".": "dot",
+    ",": "comma",
+    "/": "slash",
+    "-": "minus",
+    "=": "equal",
+    "_": "shift-minus",
+    ":": "shift-semicolon",
+    ";": "semicolon",
+    "'": "apostrophe",
+    "?": "shift-slash",
+    "\\": "backslash",
+    "[": "bracket_left",
+    "]": "bracket_right",
+    "@": "shift-2",
+    "+": "shift-equal",
+    "%": "shift-5",
+    "&": "shift-7",
+    "#": "shift-3",
+    "~": "shift-grave_accent",
+}
+
+KEYMAP = SENDKEY_NAMES          # 别名：与 tests/store64_test.py 的 KEYMAP 同名同义
+
+
+def sendkey_name(ch):
+    """字符 -> QEMU sendkey 名。小写字母/数字原样；大写走 `shift-`；标点查 SENDKEY_NAMES。
+
+    不认识的字符直接抛 ValueError —— 宁可脚本早失败，也别把键悄悄吞掉。
+    """
+    if "0" <= ch <= "9":
+        return ch
+    if "a" <= ch <= "z":
+        return ch
+    if "A" <= ch <= "Z":
+        return "shift-" + ch.lower()
+    if ch in SENDKEY_NAMES:
+        return SENDKEY_NAMES[ch]
+    raise ValueError("sendkey 不支持该字符：%r（加进 qemuhelp.SENDKEY_NAMES）" % ch)
+
+
+def type_verified(mon, text, counter, max_tries=3, key_wait=2.0, step=0.25, settle=0.3):
+    """逐键注入 + **落地校验 + 重试**（sendkey 在 1 fps GUI 下会丢键）。
+
+    参数
+    ----
+    mon       : monitor 壳（有 key(name, wait=) 或 send(cmd, wait=)，与 press() 同口径）
+    text      : 要敲的字符串（每个字符都过一次 sendkey_name）
+    counter   : **无参可调用**，返回"该键已经落地的打点条数"（例如该串口上匹配
+                `[BROWSER] addr key` 的行数）。每发一个键后轮询它是否变大。
+    max_tries : 同一个键最多发几次（含第一次）。默认 3。
+
+    返回 dict：
+        typed   已经确认落地的字符数（出错时 < len(text)）
+        retries [(下标, 字符, 实际发了几次), ...]  只记重试过的键
+        miss    None，或第一个彻底没落地的 (下标, 字符)
+
+    为什么 key_wait 默认 2.0s：客人 1 fps，一次注入可能落在一帧的缝隙里；
+    重试靠的是"计数没涨就重发"，盲目加长等待只会让整条验收超时。
+    """
+    typed = 0
+    retries = []
+    for idx, ch in enumerate(text):
+        name = sendkey_name(ch)
+        base = counter()
+        ok = False
+        tries = 0
+        while tries < max(1, int(max_tries)) and not ok:
+            tries += 1
+            press(mon, name, wait=0.02)
+            t0 = time.time()
+            while time.time() - t0 < key_wait:
+                if counter() > base:
+                    ok = True
+                    break
+                time.sleep(step)
+            if not ok:
+                time.sleep(settle)
+        if tries > 1:
+            retries.append((idx, ch, tries))
+        if not ok:
+            return {"typed": typed, "retries": retries, "miss": (idx, ch)}
+        typed += 1
+    return {"typed": typed, "retries": retries, "miss": None}

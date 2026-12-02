@@ -63,6 +63,15 @@ void vimtu_canvas_frame(struct vimtu_canvas *c, int x, int y, int w, int h, int 
 void vimtu_canvas_blit(struct vimtu_canvas *c, int x, int y, int w, int h,
                        const uint32_t *src, int src_w, int src_h, bool opaque);
 
+/* ★ v0.13：每帧绘制前调用一次，复位 [PLOT] text/bitmap/rect 三条打点的计数。
+ * 不复位的话页面背景每帧先吃一个名额，8 帧之后真正的元素永远打不出来
+ * （v0.13 的键盘验收就是被这个坑卡住的）。实现见 vimtu_plot.c。 */
+void vimtu_plot_frame_begin(void);
+
+/* ★ v0.13：让**下一帧**完整打印 [PLOT] text/bitmap/rect 的前 8 笔。
+ * 在 "[BROWSER] render …" 之后调用 —— 那一帧才是有内容的帧（前几帧页面还空着）。 */
+void vimtu_plot_log_next_frame(void);
+
 /* 文字：x = 笔位左端，baseline = 基线 y（NetSurf plotter 的 y 就是基线）。
  * 字形只覆盖 ASCII，其余字符画一个"缺字块"，不假装有字形。 */
 void vimtu_canvas_text(struct vimtu_canvas *c, const struct plot_font_style *fstyle,

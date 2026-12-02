@@ -38,6 +38,36 @@ static unsigned g_plot_text_n;
 static unsigned g_plot_bitmap_n;
 static unsigned g_plot_rect_n;
 
+/* ★ v0.13：这三个计数器原来**跨帧从不复位** —— 页面背景每帧先画一次，
+ *   8 个名额在 8 帧之后就全被它吃光，真正的元素（比如表单输入框的色块）永远打不出来。
+ *   但"每帧都打"会刷屏，"只打前 3 帧"又没用（那 3 帧页面还没加载完，实测只有一条白底）。
+ *   所以改成**由排版完成来开窗**：`vimtu_plot_log_next_frame()` 被调用后，
+ *   只在**下一帧**完整打印前 8 笔 text/bitmap/rect —— 那一帧才是真有内容的那一帧。
+ *   `[BROWSER] render …` 打完就调它（见 vimtu_main.c）。 */
+static unsigned g_plot_frame_n;
+static int g_plot_arm;              /* 1 = 下一帧要完整打印 */
+static int g_plot_log_this_frame;   /* 本帧是否打印（frame_begin 里从 arm 取） */
+
+void vimtu_plot_log_next_frame(void)
+{
+    g_plot_arm = 1;
+}
+
+void vimtu_plot_frame_begin(void)
+{
+    g_plot_frame_n++;
+    g_plot_text_n = 0;
+    g_plot_bitmap_n = 0;
+    g_plot_rect_n = 0;
+    g_plot_log_this_frame = g_plot_arm;
+    g_plot_arm = 0;
+}
+
+static int plot_should_log(void)
+{
+    return g_plot_log_this_frame;
+}
+
 /* ctx->priv 放画布指针（我们自己创建 redraw_context 时总是这么填）；
  * 核心内部另起的 redraw_context（缩略图渲染）priv 是空的，退回到活动画布。 */
 static struct vimtu_canvas *cv_of(const struct redraw_context *ctx)
@@ -185,7 +215,7 @@ static nserror vimtu_plot_rectangle(const struct redraw_context *ctx, const plot
     }
 
     g_plot_rect_n++;
-    if (g_plot_rect_n <= 8u) {
+    if (plot_should_log() && g_plot_rect_n <= 8u) {
         vimtu_log("[PLOT] rect n=%u %d,%d..%d,%d fill=%d c=%06X\n", g_plot_rect_n,
                   r->x0, r->y0, r->x1, r->y1, (int)pstyle->fill_type,
                   (unsigned)(pstyle->fill_colour & 0xFFFFFFu));
@@ -301,7 +331,7 @@ static nserror vimtu_plot_bitmap(const struct redraw_context *ctx, struct bitmap
 
     (void)bg;
     g_plot_bitmap_n++;
-    if (g_plot_bitmap_n <= 8u) {
+    if (plot_should_log() && g_plot_bitmap_n <= 8u) {
         vimtu_log("[PLOT] bitmap n=%u x=%d y=%d w=%d h=%d flags=%u null=%d\n",
                   g_plot_bitmap_n, x, y, width, height, (unsigned)flags,
                   bitmap == NULL ? 1 : 0);
@@ -368,7 +398,7 @@ static nserror vimtu_plot_text(const struct redraw_context *ctx, const plot_font
         return NSERROR_OK;
     }
     g_plot_text_n++;
-    if (g_plot_text_n <= 8u) {
+    if (plot_should_log() && g_plot_text_n <= 8u) {
         vimtu_log("[PLOT] text n=%u x=%d y=%d len=%u fg=%06X size=%d\n",
                   g_plot_text_n, x, y, (unsigned)length,
                   (unsigned)(fstyle != NULL ? (fstyle->foreground & 0xFFFFFFu) : 0u),

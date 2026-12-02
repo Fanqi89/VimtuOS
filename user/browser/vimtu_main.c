@@ -78,6 +78,23 @@
 #define NAV_LEFT  0xFBu
 #define NAV_RIGHT 0xFCu
 
+/* ★ v0.13：事件的修饰键掩码（kernel/input64.h:84 EV64_MOD_SHIFT64）。
+ *   为什么需要它：kernel/input.cpp 的 kbd_map 与 kbd_map_shift 在 Tab（扫描码 0x0F）
+ *   这个位置给的都是 '\t'，所以"Tab"与"Shift+Tab"的 code 完全一样（0x09），
+ *   只能靠 mods 区分 —— 没有它就没法从页面焦点切回地址栏。 */
+#define EV_MOD_SHIFT 0x1u
+
+/* ★ v0.13：内核特殊键码（kernel/input.h:26-30，与 NAV_* 同一约定，落在 0xF7..0xFA）。
+ *   PageUp/PageDown/Delete 只有 E0 扩展键才有，映射成这三个码后由 map_key() 翻成
+ *   NetSurf 的 NS_KEY_PAGE_UP / NS_KEY_PAGE_DOWN / NS_KEY_DELETE_RIGHT。
+ *   注意 Home/End（E0 47 / E0 4F）**内核没有映射**（kernel/input.cpp:218-226 只特判了
+ *   0x49/0x51/0x53），所以前端拿不到、也就不能假装能处理 —— NS_KEY_LINE_START/LINE_END
+ *   留着不用。 */
+#define KBD_KEY_PAGEDOWN 0xF7u
+#define KBD_KEY_PAGEUP   0xF8u
+#define KBD_KEY_F2       0xF9u
+#define KBD_KEY_DELETE   0xFAu
+
 /* 全局表（desktop/gui_factory.c 定义）；输入换算要借 window->get_scroll 读滚动量 */
 extern struct netsurf_table *guit;
 
@@ -221,6 +238,12 @@ static void handle_page_pointer(int x, int y, browser_mouse_state state, bool cl
 /* navigate_to 的定义在文件后半（第 ⑤ 段之前），键盘事件处理要用它 */
 static bool navigate_to(struct browser_window *bw, const char *url_str);
 
+/* 内核键码 -> NetSurf 的 enum input_key（third_party/netsurf/include/netsurf/keypress.h:30-72）。
+ * ★ v0.13：补上 PageUp/PageDown/Delete 与显式 NL。
+ *   枚举名逐个对过那个头文件，不猜：NS_KEY_NL=10、NS_KEY_TAB=9、NS_KEY_CR=13、
+ *   NS_KEY_ESCAPE=27、NS_KEY_DELETE_LEFT=8、NS_KEY_DELETE_RIGHT=127、
+ *   NS_KEY_PAGE_UP=136、NS_KEY_PAGE_DOWN=137（按 128 起的顺序数出来的）。
+ *   没接 Home/End：内核根本没把它们送出来（见 KBD_KEY_* 段的注释）。 */
 static uint32_t map_key(uint32_t code)
 {
     switch (code) {
@@ -232,6 +255,14 @@ static uint32_t map_key(uint32_t code)
         return NS_KEY_LEFT;
     case NAV_RIGHT:
         return NS_KEY_RIGHT;
+    case KBD_KEY_PAGEUP:
+        return NS_KEY_PAGE_UP;
+    case KBD_KEY_PAGEDOWN:
+        return NS_KEY_PAGE_DOWN;
+    case KBD_KEY_DELETE:
+        return NS_KEY_DELETE_RIGHT;
+    case 0x0Au:
+        return NS_KEY_NL;
     case 0x0Du:
         return NS_KEY_CR;
     case 0x1Bu:
@@ -244,6 +275,173 @@ static uint32_t map_key(uint32_t code)
         return NS_KEY_TAB;
     default:
         return code;                  /* 可打印 ASCII 原样当 UCS4 */
+    }
+}
+
+/* ================================================== ★ v0.13：二态焦点 + 键盘分派 */
+
+void vimtu_focus_set(enum vimtu_focus f, const char *reason)
+{
+
+    g_app.focus = f;
+    /* url_editing 降级为派生量：**全程序唯一的写入点就在这里**（原来散在 shell/main 三处） */
+    g_app.url_editing = (f == VIMTU_FOCUS_ADDR);
+    if (f == VIMTU_FOCUS_ADDR) {
+        /* 进地址栏（也含"本来就在地址栏又点了一下"）：下一个字符清掉旧 URL，
+         * 像 Edge 的"全选"；并把"用户动过字"的真值复位。
+         * ★ 注意启动路径：g_app 是零初始化的，focus 一开始就等于 VIMTU_FOCUS_ADDR，
+         *   所以这里**不能**只在"状态发生变化"时做 —— 否则启动后第一次打字会把
+         *   地址栏里已有的 URL（set_url 写进来的）当成前缀，敲出来的 URL 就多了一段。 */
+        g_app.url_fresh = true;
+        g_app.addr_dirty = false;
+    }
+    /* ★ 契约行：[BROWSER] focus addr|page reason=... （每次迁移都打，测试按它判焦点） */
+    vimtu_log("[BROWSER] focus %s reason=%s\n",
+              (f == VIMTU_FOCUS_ADDR) ? "addr" : "page",
+              (reason != NULL) ? reason : "?");
+    g_app.need_paint = true;
+}
+
+/* ---- 窗口在屏幕上的原点（page rect 打点用）----
+ * 客户端**没有**查自己窗口位置的系统调用（23 号 wl_surface_export 只允许合成器调，
+ * kernel/wl64.cpp:1318-1321 的 wl64_is_wm64 门禁），但鼠标事件里两个坐标系同时存在：
+ *   se.ev.x/ev.y = 屏幕坐标（kernel/input.cpp:502 传的是 mouse_x/mouse_y）
+ *   se.sx/sy     = 相对本 surface 的坐标（kernel/wl64.cpp:1215-1216 e->x - rh->x）
+ * 两者相减就是窗口原点。键事件的 sx/sy 是 -1（kernel/wl64.cpp:1182），不能拿来算。
+ * 还拿不到之前 page rect 打 x0=-1 y0=-1，绝不编。 */
+static bool g_win_origin_known;
+static int g_win_origin_x;
+static int g_win_origin_y;
+
+static void page_rect_log(void)
+{
+    int x0 = -1;
+    int y0 = -1;
+
+    if (g_win_origin_known) {
+        x0 = g_win_origin_x;                    /* 画布原点 = 窗口原点 */
+        y0 = g_win_origin_y + VIMTU_PAGE_Y;     /* 页面区再往下 25 + 44 行 */
+    }
+    /* ★ 契约行：[BROWSER] page rect x0=%d y0=%d w=%d h=%d（屏幕坐标） */
+    vimtu_log("[BROWSER] page rect x0=%d y0=%d w=%d h=%d\n",
+              x0, y0, VIMTU_PAGE_W, VIMTU_PAGE_H);
+}
+
+static void note_window_origin(const struct Wl64SeatEvent *se)
+{
+    int ox;
+    int oy;
+
+    if (se->sx < 0 || se->sy < 0) {
+        return;                                  /* 键事件 / 不在窗口内：坐标系不可用 */
+    }
+    ox = (int)se->ev.x - se->sx;
+    oy = (int)se->ev.y - se->sy;
+    if (g_win_origin_known && ox == g_win_origin_x && oy == g_win_origin_y) {
+        return;
+    }
+    g_win_origin_known = true;
+    g_win_origin_x = ox;
+    g_win_origin_y = oy;
+    /* 窗口移动/尺寸变化（以及"第一次知道原点"）：重打一次 page rect */
+    page_rect_log();
+}
+
+/* ---- 键盘焦点申请 ----
+ * ★ v0.13：不再每 2 秒无条件重申请（那会从终端/商店手里把键盘抢走）。
+ *   现在的时机：启动一次 + 自己的窗口被按下一次。本 ABI 没有"焦点被抢走"的通知，
+ *   所以没有第三条路。 */
+static void request_kbd_focus(const char *reason)
+{
+    struct V64Event dummy[1];
+
+    (void)v64_input_poll(dummy, 0, 1u);          /* flags=1 = V64_EV_FLAG_FOCUS */
+    vimtu_log("[BROWSER] kbd focus request reason=%s\n",
+              (reason != NULL) ? reason : "?");
+}
+
+/* ---- 地址栏吃键（FOCUS_ADDR 的唯一输入口）----
+ * 行为与 v0.12.6 一致：可打印 ASCII 插入、退格删尾、回车导航、Esc 收尾；
+ * 只多了契约打点与 addr_dirty（"用户真的动过字"的真值，给 set_url 用）。 */
+static void addr_key(uint32_t code)
+{
+    size_t n = strlen(g_app.url);
+
+    if (code == 0x1Bu) {                              /* Esc：结束本次编辑（焦点仍在地址栏） */
+        vimtu_log("[BROWSER] address edit cancel\n");
+        /* 文本保持不动（像 Edge 的"退出编辑"），也不重新进地址栏：
+         * 所以这里**不调** vimtu_focus_set()（那会把 url_fresh 置真 -> 下一个字符清空 URL）。 */
+        g_app.addr_dirty = false;
+        g_app.url_fresh = false;
+    } else if (code == 0x0Du || code == 0x0Au) {      /* 回车：发起导航 */
+        char target[600];
+
+        g_app.url_fresh = false;
+        /* 没写协议就补 https://（真浏览器都这么干；不然 nsurl 会判非法 URL） */
+        if (n > 0 && strstr(g_app.url, "://") == NULL) {
+            snprintf(target, sizeof(target), "https://%s", g_app.url);
+        } else {
+            snprintf(target, sizeof(target), "%s", g_app.url);
+        }
+        if (n == 0) {
+            vimtu_log("[BROWSER] address nav empty ignored\n");
+        } else {
+            /* ★ 契约行：[BROWSER] addr nav url=%s —— "地址栏回车发起了导航" */
+            vimtu_log("[BROWSER] addr nav url=%s\n", target);
+            if (g_app.bw != NULL && navigate_to(g_app.bw, target)) {
+                snprintf(g_app.url, sizeof(g_app.url), "%s", target);
+                g_app.addr_dirty = false;
+                /* 焦点回到地址栏（reason=nav）由 navigate_to() 统一做，见那边的注释 */
+            } else {
+                vimtu_log("[BROWSER] address nav FAILED url=%s\n", target);
+            }
+        }
+    } else if (code == 0x08u || code == 0x7Fu) {      /* 退格 */
+        if (n > 0) {
+            g_app.url[n - 1] = '\0';
+            g_app.addr_dirty = true;
+        }
+    } else if (code >= 0x20u && code < 0x7Fu) {       /* 可打印 ASCII */
+        if (g_app.url_fresh) {                        /* 第一个字符：清掉旧 URL */
+            g_app.url_fresh = false;
+            g_app.url[0] = '\0';
+            n = 0;
+        }
+        if (n + 1 < sizeof(g_app.url)) {
+            g_app.url[n] = (char)code;
+            g_app.url[n + 1] = '\0';
+            g_app.addr_dirty = true;
+        } else {
+            /* ★ v0.12.15：缓冲区满了必须留证据，不能静默丢弃 */
+            vimtu_log("[BROWSER] address key drop full len=%u\n", (unsigned)n);
+        }
+    }
+    /* 其它键（方向键/PageUp/Delete/F2…）在地址栏里不做动作，但**仍然算被地址栏吃掉**，
+     * 下面这一行照打 —— 否则"按了键却没有任何 [BROWSER] 行"就没法判案。 */
+    g_app.need_paint = true;
+    /* ★ 契约行：[BROWSER] addr key code=0x%02X len=%d url=%s（每次吃键后打） */
+    vimtu_log("[BROWSER] addr key code=0x%02X len=%d url=%s\n",
+              (unsigned)code, (int)strlen(g_app.url), g_app.url);
+}
+
+/* ---- 页面吃键（FOCUS_PAGE 的唯一输入口）----
+ * 转给核心：browser_window_key_press -> desktop/textinput.c -> html_keypress()
+ *   -> box_textarea_keypress()（回车在里面会自动 form_submit()）。 */
+static void page_key(uint32_t code)
+{
+    bool handled = false;
+    const uint32_t mapped = map_key(code);
+
+    if (g_app.bw != NULL) {
+        handled = browser_window_key_press(g_app.bw, mapped);
+    }
+    /* ★ 契约行：[BROWSER] page key code=0x%02X handled=%d
+     *   code 打的是**内核送来的原始键码**（可与 kernel/input.cpp 的映射表逐条对账），
+     *   handled 是 browser_window_key_press() 的返回值。 */
+    vimtu_log("[BROWSER] page key code=0x%02X handled=%d\n",
+              (unsigned)code, handled ? 1 : 0);
+    if (handled) {
+        g_app.need_paint = true;
     }
 }
 
@@ -279,31 +477,48 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
     int y;
 
     if (se->surf == 0 || se->inside == 0) {
-        return;                       /* 指针不在我们这扇窗口上 */
+        return;                       /* 指针不在我们这扇窗口上（键事件靠 wl64_kbd_surface64 兜底，
+                                       * kernel/wl64.cpp:1186-1189 会给它填上我们的 surface，
+                                       * 所以这条过滤不会吃掉键盘） */
     }
     x = se->sx;
     y = se->sy;                       /* 已经含合成器标题栏的 25 行偏移 */
+
+    /* ★ v0.13：顺手学一下"窗口在屏幕上在哪"（page rect 打点要用）。键事件的 sx/sy = -1，
+     *   note_window_origin() 自己会挡住；永远拿不到就永远打 x0=-1 y0=-1。 */
+    if (se->ev.type != EV_KEY_DOWN && se->ev.type != EV_KEY_UP) {
+        note_window_origin(se);
+    }
 
     switch (se->ev.type) {
     case EV_MOUSE_DOWN:
         if (y < VIMTU_CONTENT_Y) {
             return;                   /* 标题栏归合成器，事件本来也不该投进来 */
         }
+        /* ★ v0.13：指针真的落在自己窗口上 -> 这时候才值得申请键盘焦点
+         *   （内核 input64.cpp:142-156 也正是在 MOUSE_DOWN 上迁移焦点）。 */
+        request_kbd_focus("click");
         if (y >= VIMTU_PAGE_Y && x >= VIMTU_PAGE_W - VIMTU_SB_W) {
             /* 滚动条按下：立刻跳到该位置（像 Windows/macOS 的"跳到此处"） */
+            vimtu_focus_set(VIMTU_FOCUS_PAGE, "click-page");   /* 滚动条属于页面区 */
             g_app.sb_drag = true;
             sb_drag_to(y);
             vimtu_log("[BROWSER] scrollbar press x=%d y=%d\n", x, y);
             break;
         }
         if (y >= VIMTU_PAGE_Y) {
+            /* ★ v0.13：页面区被点 -> 焦点到页面，**并且照旧把点击转给核心**
+             *   （核心要靠这次点击把 caret 放进 <input>/<textarea>：
+             *    interaction.c:927-958 textarea_mouse_action() -> html_set_focus）。 */
+            vimtu_focus_set(VIMTU_FOCUS_PAGE, "click-page");
             if (g_app.bw != NULL) {
                 handle_page_pointer(x, y, BROWSER_MOUSE_PRESS_1, true);
             }
         } else {
+            /* Chrome 区：地址栏命中会在 vimtu_shell_click() 里调
+             * vimtu_focus_set(VIMTU_FOCUS_ADDR, "click-addr")，按钮不迁移焦点。 */
             (void)vimtu_shell_click(&g_app, x, y);
         }
-        g_app.need_paint = true;
         break;
 
     case EV_MOUSE_UP:
@@ -380,88 +595,60 @@ static void handle_seat_event(const struct Wl64SeatEvent *se)
     }
 
     case EV_KEY_DOWN: {
-        bool handled = false;
-        uint32_t code = se->ev.code;
+        const uint32_t code = se->ev.code;
+        const uint32_t mods = se->ev.mods;
 
-        /* ★ v0.12.6：没有别的键盘消费者，所以**任意可打印键自动聚焦地址栏**
-         *   （像浏览器的"直接打字即搜索/导航"）。这让"启动后直接敲字"可用，
-         *   也免掉"必须先点一下地址栏"那一步 —— 本机还点不准鼠标。 */
-        if (!g_app.url_editing && code >= 0x20u && code < 0x7Fu) {
-            g_app.url_editing = true;
-            g_app.url_fresh = true;
-            vimtu_log("[BROWSER] address implicit focus\n");
-        }
+        /* ★ v0.13：隐式聚焦（"任何可打印键都抢进地址栏"）**已经删掉**。
+         *   那条规则是"网页输入框永远收不到字母"的根因：只要用户没点过地址栏，
+         *   每个字母都被地址栏吃掉，browser_window_key_press 一次都走不到。
+         *   现在的键盘分派只有一条路：看 g_app.focus。 */
 
-        if (g_app.url_editing) {
-            /* ★ v0.12.6：地址栏**真输入**。
-             *   code 就是可打印 ASCII（kernel/input64.h：KEY_DOWN 的 code = 键盘缓冲口径的 ASCII）。
-             *   回车 = 真导航（browser_window_navigate + BW_NAVIGATE_HISTORY，进历史，能后退回来）。 */
-            if (code == 0x1Bu) {                      /* ESC：取消编辑 */
-                g_app.url_editing = false;
-                vimtu_log("[BROWSER] address edit cancel\n");
-                g_app.need_paint = true;
-                break;
-            }
-            if (code == 0x0Du || code == 0x0Au) {     /* 回车：导航 */
-                size_t n = strlen(g_app.url);
-                char target[600];
-
-                g_app.url_editing = false;
-                /* 没写协议就补 https://（真浏览器都这么干；不然 nsurl 会判非法 URL） */
-                if (n > 0 && strstr(g_app.url, "://") == NULL) {
-                    snprintf(target, sizeof(target), "https://%s", g_app.url);
-                } else {
-                    snprintf(target, sizeof(target), "%s", g_app.url);
-                }
-                if (n == 0) {
-                    vimtu_log("[BROWSER] address nav empty ignored\n");
-                } else if (g_app.bw != NULL && navigate_to(g_app.bw, target)) {
-                    snprintf(g_app.url, sizeof(g_app.url), "%s", target);
-                    vimtu_log("[BROWSER] address nav url=%s\n", g_app.url);
-                } else {
-                    vimtu_log("[BROWSER] address nav FAILED url=%s\n", target);
-                }
-                g_app.need_paint = true;
-                break;
-            }
-            if (code == 0x08u || code == 0x7Fu) {     /* 退格 */
-                size_t n = strlen(g_app.url);
-
-                if (n > 0) {
-                    g_app.url[n - 1] = '\0';
-                    vimtu_log("[BROWSER] address key bs len=%u\n", (unsigned)(n - 1));
-                }
-                g_app.need_paint = true;
-                break;
-            }
-            if (code >= 0x20u && code < 0x7Fu) {      /* 可打印 ASCII */
-                size_t n = strlen(g_app.url);
-
-                if (g_app.url_fresh) {                /* 第一个字符：清掉旧 URL */
-                    g_app.url_fresh = false;
-                    g_app.url[0] = '\0';
-                    n = 0;
-                }
-                if (n + 1 < sizeof(g_app.url)) {
-                    g_app.url[n] = (char)code;
-                    g_app.url[n + 1] = '\0';
-                    vimtu_log("[BROWSER] address key '%c' len=%u url=%s\n",
-                              (char)code, (unsigned)(n + 1), g_app.url);
-                } else {
-                    /* ★ v0.12.15：缓冲区满了必须留证据。原来静默丢弃，现场表现是
-                     *   "地址栏敲不进字"，而串口上一条日志都没有 —— 无法判案。 */
-                    vimtu_log("[BROWSER] address key drop full len=%u\n", (unsigned)n);
-                }
-                g_app.need_paint = true;
-                break;
+        /* ---- 焦点切换键：Tab / Shift+Tab ----
+         * 为什么不选 F6：kernel/input.cpp:118-139 的 kbd_map / kbd_map_shift 里
+         *   F 键（扫描码 0x3B..0x44）全是 0，只有 F2（0x3C）在 :230 单独特判成
+         *   KBD_KEY_F2 —— 也就是说 F6 根本到不了前端。
+         * Tab 一定到得了：kbd_map[0x0F] = '\t'（kernel/input.cpp:119），shift 表同一位置
+         *   也是 '\t'（:131），所以两者 code 都是 0x09，只能靠 mods 的 Shift 位区分。
+         * 路由口径：地址栏里的 Tab -> 页面；页面里的 Shift+Tab -> 地址栏；
+         *   页面里的普通 Tab 照旧转给核心（表单字段切换 / 链接焦点）。 */
+        if (code == 0x09u) {
+            if (g_app.focus == VIMTU_FOCUS_ADDR) {
+                vimtu_focus_set(VIMTU_FOCUS_PAGE, "tab");
+            } else if ((mods & EV_MOD_SHIFT) != 0) {
+                vimtu_focus_set(VIMTU_FOCUS_ADDR, "tab");
+            } else {
+                page_key(code);
             }
             break;
         }
-        if (g_app.bw != NULL && code < 0x100u) {
-            handled = browser_window_key_press(g_app.bw, map_key(code));
+
+        /* ---- Esc 在页面焦点：先把 Esc 转给核心（textarea 靠它退出编辑），再回地址栏 ---- */
+        if (code == 0x1Bu && g_app.focus == VIMTU_FOCUS_PAGE) {
+            page_key(code);
+            vimtu_focus_set(VIMTU_FOCUS_ADDR, "esc");
+            break;
         }
-        if (handled) {
-            g_app.need_paint = true;
+
+        if (g_app.focus == VIMTU_FOCUS_ADDR) {
+            addr_key(code);
+        } else {
+            page_key(code);
+        }
+        break;
+    }
+
+    case EV_KEY_UP: {
+        /* ★ v0.13：KEY_UP **不**转给核心。
+         *   browser_window_key_press() 是"按下"语义（desktop/textinput.c:107 ->
+         *   html_keypress -> box_textarea_keypress 直接改文本框内容），把 UP 也转进去
+         *   等于每个字符打两遍、回车提交两次。
+         *   但也绝不能因此"以为是焦点丢了"：焦点只看 g_app.focus，与按键事件无关。
+         *   前 8 条留证据（证明键盘事件真的到过我们），之后静默以免刷屏。 */
+        static unsigned key_up_logged;
+
+        if (key_up_logged < 8u) {
+            key_up_logged++;
+            vimtu_log("[BROWSER] key up ignored code=0x%02X\n", (unsigned)se->ev.code);
         }
         break;
     }
@@ -768,6 +955,13 @@ static bool navigate_to(struct browser_window *bw, const char *url_str)
         vimtu_log("[BROWSER] navigate: refused err=%d\n", (int)err);
         return false;
     }
+    /* ★ v0.13：**每一次成功的导航都把焦点交回地址栏**（reason=nav）—— 这是焦点迁移的
+     *   唯一"导航"入口（地址栏回车 / watchdog 的内建页兜底都走这条）。
+     *   url_fresh / addr_dirty 的复位由 vimtu_focus_set() 统一做（它现在对"进地址栏"
+     *   无条件复位），这里不重复写，免得出现两个真源。
+     *   注意：页面里点链接**不**经过这里（那是 browser_window 内部直接导航），
+     *   所以点链接不会把焦点从页面抢走。 */
+    vimtu_focus_set(VIMTU_FOCUS_ADDR, "nav");
     return true;
 }
 
@@ -913,11 +1107,23 @@ static int vimtu_main(int argc, char **argv, char **envp)
     vimtu_log("[BROWSER] open url=%s\n", start_url);
     g_app.need_paint = true;
 
+    /* ★ v0.13：启动时的焦点/打点/键盘申请三件事（顺序固定）。
+     *   ① page rect：此刻还不知道窗口在屏幕哪（客户端没有查自己位置的号段，
+     *      23 号只允许合成器调），所以先如实打 x0=-1 y0=-1；等第一个鼠标事件
+     *      到了，note_window_origin() 会用"屏幕坐标 - 窗口内坐标"算出来再打一次。
+     *   ② focus：启动一定是地址栏（像所有浏览器），reason=start。
+     *   ③ 键盘申请：只在启动这一次 + 窗口被按下时各一次（见 request_kbd_focus）。 */
+    page_rect_log();
+    vimtu_focus_set(VIMTU_FOCUS_ADDR, "start");
+    request_kbd_focus("start");
+
+
     /* ---- ⑥ 事件循环 ---- */
     {
     uint64_t next_tick = now_ms() + 2000;
     uint64_t last_keepalive = now_ms();   /* 保活重贴的上一次时间 */
-    uint64_t last_focus_req = 0;          /* 上次申请键盘焦点的时间（0 = 还没申请过） */
+    /* ★ v0.13：这里原来有个 last_focus_req（每 2 秒无条件重申请键盘焦点）。
+     *   已经删掉：那会从终端/商店手里把键盘抢走（内核 input64.cpp 的焦点是单 pid 的）。 */
     uint64_t watchdog_at = now_ms() + WATCHDOG_MS;
     
 
@@ -938,16 +1144,9 @@ static int vimtu_main(int argc, char **argv, char **envp)
             timeout = 1000;
         }
 
-        /* ★ v0.12.6：**键盘焦点必须显式申请**（V64_EV_FLAG_FOCUS = 0x1）。
-         *   本内核只在客户端申请后把 PS/2 键事件路由到它的 surface；不申请就一个键都收不到
-         *   （现场：sendkey 敲 11 个字符，串口上一条 [BROWSER] address 都没有）。
-         *   每 2 s 重申一次：窗口被重新聚焦、合成器重建后能自愈。 */
-        if (now_ms() - last_focus_req > 2000) {
-            struct V64Event dummy[1];
-
-            last_focus_req = now_ms();
-            (void)v64_input_poll(dummy, 0, 1u);
-        }
+        /* ★ v0.13：不再在这里申请键盘焦点。申请时机只有两个：
+         *   启动一次（见上面 request_kbd_focus("start")）与窗口被按下时
+         *   （handle_seat_event 的 EV_MOUSE_DOWN 分支）。 */
 
         /* wl_dispatch 同时做两件事：把已 commit 的帧合成上屏、取 seat 事件。
          * max = 0 时它不等（timeout 由内核按 tick 处理），这里给满 32 条一批。 */
@@ -987,6 +1186,9 @@ static int vimtu_main(int argc, char **argv, char **envp)
                               count_boxes_type(bt, BOX_FLEX),
                               count_boxes_type(bt, BOX_INLINE_FLEX),
                               ew, eh);
+                    /* ★ v0.13：排版完成 → 让**下一帧**把 [PLOT] 前 8 笔完整打出来。
+                     *   不加这句，那 8 个名额会被前面几帧（页面还空着）的白底吃光。 */
+                    vimtu_plot_log_next_frame();
                 } else {
                     vimtu_log("[BROWSER] render boxes=0 type=%d\n", (int)content_get_type(h));
                 }
