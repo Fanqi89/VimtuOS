@@ -3509,40 +3509,8 @@ static int find_child(uint32_t dir, const char* name, uint32_t nlen, uint32_t* o
 //   * **新路径优先，失败回退原路径**：夹具卷（自建、没有 /usr/bin）继续按旧布局工作，
 //     不然 tests/ 里几十个夹具测试会集体失败 —— 那是把测试改坏，不是修好；
 //   * 映射后超长就放弃映射（按原路径处理），不静默截断。
-static const struct { const char* from; const char* to; } kPathAlias[] = {
-    // ---- 精确项：根目录那 13 个散落演示文件 -> /usr/share/demo ----
-    { "/musl_hello.elf",  "/usr/share/demo/musl_hello.elf" },
-    { "/dynhello.elf",    "/usr/share/demo/dynhello.elf" },
-    { "/filedemo.elf",    "/usr/share/demo/filedemo.elf" },
-    { "/proc64.elf",      "/usr/share/demo/proc64.elf" },
-    { "/pipe64.elf",      "/usr/share/demo/pipe64.elf" },
-    { "/xmmsse.elf",      "/usr/share/demo/xmmsse.elf" },
-    { "/evshm.elf",       "/usr/share/demo/evshm.elf" },
-    { "/sig64.elf",       "/usr/share/demo/sig64.elf" },
-    { "/epipe.elf",       "/usr/share/demo/epipe.elf" },
-    { "/hello.vap",       "/usr/share/demo/hello.vap" },
-    { "/hello.elf",       "/usr/share/demo/hello.elf" },
-    { "/spin.elf",        "/usr/share/demo/spin.elf" },
-    { "/hello",           "/usr/share/demo/hello" },
-    // ---- 精确项：/etc 里的打包资源 -> /System/icons ----
-    { "/etc/iconpack.bin",    "/System/icons/iconpack.bin" },
-    { "/etc/icon_mypc.bin",   "/System/icons/icon_mypc.bin" },
-    { "/etc/icon_term.bin",   "/System/icons/icon_term.bin" },
-    { "/etc/icon_start.bin",  "/System/icons/icon_start.bin" },
-    { "/etc/icon_recycle.bin", "/System/icons/icon_recycle.bin" },
-    { "/etc/logo.bin",        "/System/icons/logo.bin" },
-    // ---- 前缀项（长串在前）----
-    { "/Fonts-open/",  "/System/fonts/" },
-    { "/make-demo/",   "/usr/share/demo/make-demo/" },
-    { "/opt/vpkg/",    "/var/vpkg/" },
-    { "/Fonts/",       "/System/fonts/" },
-    { "/icons/",       "/System/icons/" },
-    { "/www/",         "/usr/share/www/" },
-    { "/tcc/",         "/usr/lib/tcc/" },
-    { "/bin/",         "/usr/bin/" },
-    { "/lib/",         "/usr/lib/" },
-};
-#define K_ALIAS_N ((uint32_t)(sizeof(kPathAlias) / sizeof(kPathAlias[0])))
+// 表体由 tools/vol_alias.py（唯一真源）生成 -> kernel/vol_alias_gen.h
+#include "vol_alias_gen.h"
 
 static uint32_t alias_slen64(const char* s) { uint32_t n = 0; while (s && s[n]) n++; return n; }
 

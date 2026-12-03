@@ -141,42 +141,13 @@ class Volume2(SV.Volume):
 # 同一套公式，本类继承 Volume2 就是为了共用），所以这里把装进来的字节覆盖回去、从位图重建
 # "已用块"集合、再按空闲 inode 槽继续分配 —— 不需要动格式里的任何一个字段定义。
 # ---------------------------------------------------------------------------
-# ==================== ★ v0.6.0：系统卷目录重排的落点映射 ====================
-# 与 kernel/vfs64.cpp 的 kPathAlias 一一对应。所有 pack 脚本都通过 VolumeEdit 写卷，
-# 所以这里做一次映射，20 多个 tools/*_pack_win.py 的字面落点**一行都不用改**。
-VOL_ALIAS = [
-    # ---- 精确项：根目录那 13 个散落演示文件 -> /usr/share/demo（与 kernel/vfs64.cpp 表一致）----
-    ("/musl_hello.elf", "/usr/share/demo/musl_hello.elf"),
-    ("/dynhello.elf",   "/usr/share/demo/dynhello.elf"),
-    ("/filedemo.elf",   "/usr/share/demo/filedemo.elf"),
-    ("/proc64.elf",     "/usr/share/demo/proc64.elf"),
-    ("/pipe64.elf",     "/usr/share/demo/pipe64.elf"),
-    ("/xmmsse.elf",     "/usr/share/demo/xmmsse.elf"),
-    ("/evshm.elf",      "/usr/share/demo/evshm.elf"),
-    ("/sig64.elf",      "/usr/share/demo/sig64.elf"),
-    ("/epipe.elf",      "/usr/share/demo/epipe.elf"),
-    ("/hello.vap",      "/usr/share/demo/hello.vap"),
-    ("/hello.elf",      "/usr/share/demo/hello.elf"),
-    ("/spin.elf",       "/usr/share/demo/spin.elf"),
-    ("/hello",          "/usr/share/demo/hello"),
-    ("/etc/iconpack.bin",     "/System/icons/iconpack.bin"),
-    ("/etc/icon_mypc.bin",    "/System/icons/icon_mypc.bin"),
-    ("/etc/icon_term.bin",    "/System/icons/icon_term.bin"),
-    ("/etc/icon_start.bin",   "/System/icons/icon_start.bin"),
-    ("/etc/icon_recycle.bin", "/System/icons/icon_recycle.bin"),
-    ("/etc/logo.bin",         "/System/icons/logo.bin"),
-    ("/Fonts-open/",          "/System/fonts/"),
-    ("/make-demo/",           "/usr/share/demo/make-demo/"),
-    ("/opt/vpkg/",            "/var/vpkg/"),
-    ("/Wallpapers/",          "/System/themes/wallpapers/"),
-    ("/Avatars/",             "/System/themes/avatars/"),
-    ("/Fonts/",               "/System/fonts/"),
-    ("/icons/",               "/System/icons/"),
-    ("/www/",                 "/usr/share/www/"),
-    ("/tcc/",                 "/usr/lib/tcc/"),
-    ("/bin/",                 "/usr/bin/"),
-    ("/lib/",                 "/usr/lib/"),
-]
+# ==================== 系统卷目录重排的落点映射 ====================
+# ★ v0.13.1 B2：表体已收口到唯一真源 tools/vol_alias.py（内核侧由它生成 kernel/vol_alias_gen.h）。
+#   原来这里手抄了一份，与内核 kPathAlias 脱节过（多了 /Wallpapers/ /Avatars/），从此不再可能漂移。
+import os as _os_vap
+import sys as _sys_vap
+_sys_vap.path.insert(0, _os_vap.path.dirname(_os_vap.path.abspath(__file__)))
+from vol_alias import ALIAS as VOL_ALIAS  # noqa: E402
 
 
 def alias_vol_path(path):

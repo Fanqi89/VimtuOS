@@ -345,6 +345,12 @@ cp build/icon_start_mini.bin "$BUILD/icon_start_mini.bin"
 cp logo/kaisi.png "$BUILD/kaisi.png"
 echo "    嵌入 logo/kaisi.png = $(stat -c%s logo/kaisi.png) 字节"
 
+# ★ v0.13.1 B2：别名表唯一真源 -> kernel/vol_alias_gen.h（**必须早于任何内核源文件编译**）
+#   表体不再是手抄的 kPathAlias[]（它已改成 #include "vol_alias_gen.h"）；真源只有 tools/vol_alias.py。
+#   生成器内部先跑 vol_alias.verify()，不通过就抛异常、不写盘 —— 宁可不构建，也别生成错的表。
+echo "==> 生成 kernel/vol_alias_gen.h（真源 tools/vol_alias.py）"
+"$PY" tools/gen_vol_alias.py || exit 1
+
 echo "==> 编译 64 位内核对象（两套：OS 与 安装程序）"
 # ★ v0.9.28（体积闸门）：**vfs64.cpp 单独用 -Os**。
 #   原因：它是全内核功能最多的翻译单元（v5 四个特性 + 旧卷兼容/迁移 + 五段自检），
@@ -1861,6 +1867,13 @@ if [ -f "$BUILD/store/store.elf" ] && [ -f "$BUILD/vpm/vpm.elf" ] && [ -f "$BUIL
 else
     echo "WARN: 缺 build64/store/store.elf（或 vpm 产物）—— 本次没有 /bin/store" >&2
 fi
+
+# ★ v0.13.1（B2）：FHS 标准目录（/usr/sbin /usr/local/… /var/log /var/cache /var/tmp）
+#   顺序纪律：**必须在 fhs_links 之前** —— `/sbin -> /usr/sbin` 的目标目录要先存在，
+#   否则那条链接就是悬空的（B1 时 `/usr/sbin` 还不存在，只能打 WARN）。
+#   本步只建 FHS 规定的空目录，**不碰任何既有目录与权限**；幂等（已存在就 SKIP）。
+echo "==> FHS 标准目录（v0.13.1 B2：/usr/sbin /usr/local/* /var/log /var/cache /var/tmp）"
+"$PY" tools/fhs_dirs_win.py --disk "$BUILD/sysdisk.img" || exit 1
 
 # ★ v0.13.1（B1）：FHS 基础软链接（/bin /sbin /lib /lib64）
 #   位置纪律：**必须排在所有 _pack_win.py 之后**。卷没有 dirent 表（目录 = "parent 相同的 inode 线性扫描"），

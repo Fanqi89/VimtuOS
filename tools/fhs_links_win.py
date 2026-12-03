@@ -7,7 +7,20 @@
   Makefile 里写的仍是 /bin、/lib、/sbin —— 内核**早就支持**软链接（kernel/vfs64.cpp:5328 的
   vfs64_symlink64，v0.7.0 起），只是宿主侧打包器一直不会造 type=3 inode。于是：
     /bin -> /usr/bin     /sbin -> /usr/sbin    /lib -> /usr/lib    /lib64 -> /usr/lib
-  这一批只造**链接**，不动任何现有目录（★ /usr/sbin 本批不建：那是 B 批的事，这里只打 WARN）。
+
+  ★ v0.13.1 B2 再追加 4 条**迁移**软链接（老名字 -> 新家；内容搬迁与旧目录消失归各 packer）：
+    /mpy       -> /usr/share/vimtu/mpy       （MicroPython 脚本与 .bin）
+    /pexcorpus -> /usr/share/vimtu/pexcorpus （PE 语料）
+    /Pictures  -> /usr/share/vimtu/samples   （系统样例图）
+    /opt/vpm   -> /var/lib/vpm               （原生包管理器本地仓库 -> FHS 的 /var）
+  两类链接的纪律**不同**：
+    * 4 条基础链接撞名（同名 type=1/2/3）= **失败**：真文件/真目录绝不能被链接遮住；
+    * 4 条迁移链接撞名 = **WARN 不失败**，因为那说明"迁移源还没腾空"（本次实测：/mpy、
+      /pexcorpus、/Pictures、/opt/vpm 在盘上仍是装着内容的真目录）。本工具**绝不覆盖**，
+      只把占用情况（inode / 类型）原样打印出来；等对应 packer 把内容写到新路径、旧目录不再
+      产生之后重跑，链接就自然建上了。`--strict` 可把这种 WARN 升级成失败（迁移完成后给 CI 用）。
+  本工具只造**链接**：不建、不改任何现有目录（/usr/sbin 等 8 个目录由 tools/fhs_dirs_win.py 建，
+  这里对"目标目录还没建"只打 WARN）。
 
 磁盘上的表示（唯一权威 = kernel/vfs64.cpp 的 vfs64_symlink64 / vfs64_readlink64）：
   inode: type=3、size=目标字符串**字节数**（1..511）、direct[0]=存目标的那个数据块
@@ -21,10 +34,13 @@
      这套解析路径，不复用写入时的对象），逐条打印 ok=1，任一不符退出码 1。
 
 用法：
-    py -3 tools/fhs_links_win.py                       # 默认 --disk build64/sysdisk.img（4 个链接）
+    py -3 tools/fhs_links_win.py                       # 默认 --disk build64/sysdisk.img（8 个链接）
     py -3 tools/fhs_links_win.py --only /bin           # 只造 /bin -> /usr/bin
+    py -3 tools/fhs_links_win.py --only /Pictures      # 迁移链接也能单独打（--only 对 8 条都生效）
     py -3 tools/fhs_links_win.py --vol-lba 32584       # 覆盖 MBR 自动探测
-退出码：0 = 全部就位（WARN 不算失败）；1 = 校验失败 / 撞名 / 卷不可用；2 = 参数或输入问题。
+    py -3 tools/fhs_links_win.py --strict              # 迁移源仍被占用时按失败处理（默认只 WARN）
+退出码：0 = 该打的都到位（WARN 不算失败：目标目录未建 / 迁移源未腾空）；
+        1 = 回读不符 / 基础链接撞名 / 卷不可用（或 --strict 下有迁移源被占用）；2 = 参数或输入问题。
 """
 import argparse
 import importlib.util
@@ -39,13 +55,29 @@ SECTOR = 512
 PART_ENTRY_OFF = 0x1BE          # MBR 第一个分区项（16 B/项）：lba@+8、sectors@+12
 PART_ENTRY_BYTES = 16
 
-# 默认的 4 条 FHS 链接（/usr/sbin 本批**不建** —— 只打 WARN，绝不改现有目录结构）
-DEFAULT_LINKS = (
+# ---- 4 条 FHS 基础链接（B1 落地，本批**不改动**）：撞名 = 失败（真目录/真文件不能被链接遮住）----
+FHS_LINKS = (
     ("/bin",   "/usr/bin"),
     ("/sbin",  "/usr/sbin"),
     ("/lib",   "/usr/lib"),
     ("/lib64", "/usr/lib"),
 )
+
+# ---- ★ B2：4 条**迁移**链接（老名字 -> 新家）。撞名只 WARN、绝不覆盖 ----
+#   第三列只是注释，纯给人看（不进任何判定）。
+#   为什么可能撞名：这些老目录今天是装着内容的真目录（实测 /mpy /pexcorpus /Pictures /
+#   /opt/vpm 全是 type=2），要等对应 packer 把内容写到新路径、旧目录不再产生之后，名字才腾空。
+MIGRATION_LINKS = (
+    ("/mpy",       "/usr/share/vimtu/mpy",       "MicroPython 脚本与 .bin"),
+    ("/pexcorpus", "/usr/share/vimtu/pexcorpus", "PE 语料"),
+    ("/Pictures",  "/usr/share/vimtu/samples",   "系统样例图"),
+    ("/opt/vpm",   "/var/lib/vpm",               "原生包管理器本地仓库 -> FHS 的 /var"),
+)
+
+DEFAULT_LINKS = FHS_LINKS + tuple((p, t) for p, t, _ in MIGRATION_LINKS)
+
+# 迁移链接的名字集合：区分"撞名 = 失败"（基础链接）与"撞名 = WARN"（迁移链接）
+MIGRATION_PATHS = frozenset(p for p, _, _ in MIGRATION_LINKS)
 
 
 def _load_tcc_pack():
@@ -125,11 +157,13 @@ def _find_entry(vol, path, inodes):
     return hit
 
 
-def verify_links(vol, expect, inodes):
+def verify_links(vol, expect, inodes, blocked=()):
     """**独立回读自证**：逐条打印 `[FHS] link path=... target=... type=3 size=N ok=1`。
 
     返回 (全部 ok?, ok 条数)。判定口径与内核 readlink 完全一致：type 必须是 3、
     目标必须是 rec_link_target() 从 direct[0] 块前 size 字节里解出来的那个字符串。
+    ★ `blocked` = 本轮因为"迁移源还被占用"而**故意没打**的路径；它们照样打印 ok=0（事实如此），
+      但不算失败（`--strict` 时才由调用方升级成失败）。文案里点明 blocked，避免和"打链接失败"混淆。
     """
     all_ok = True
     n_ok = 0
@@ -144,12 +178,17 @@ def verify_links(vol, expect, inodes):
         size = struct.unpack_from("<I", rec, TP.VFS_I_SIZE)[0]
         got = TP.rec_link_target(vol, rec)
         ok = (typ == TP.VFS64_TYPE_LINK and got == want)
+        if ok:
+            note = ""
+        elif path in blocked:
+            note = " (blocked: 源路径已被占用，未打链接 inode=%d type=%d)" % (ino, typ)
+        else:
+            note = " (got=%r inode=%d)" % (got, ino)
         print("[FHS] link path=%s target=%s type=%d size=%d ok=%d%s"
-              % (path, want, typ, size, 1 if ok else 0,
-                 "" if ok else " (got=%r inode=%d)" % (got, ino)))
+              % (path, want, typ, size, 1 if ok else 0, note))
         if ok:
             n_ok += 1
-        else:
+        elif path not in blocked:
             all_ok = False
     return all_ok, n_ok
 
@@ -183,9 +222,11 @@ def main():
     ap.add_argument("--disk", default=os.path.join(ROOT, "build64", "sysdisk.img"),
                     help="完整盘镜像（MBR + 主分区 = VimtuFS2 卷）；默认 build64/sysdisk.img")
     ap.add_argument("--only", action="append", default=None,
-                    help="只处理指定链接（可重复；默认全部 4 条）")
+                    help="只处理指定链接（可重复；默认全部 8 条）")
     ap.add_argument("--vol-lba", type=int, default=None,
                     help="覆盖 MBR 自动探测的主分区起始 LBA")
+    ap.add_argument("--strict", action="store_true",
+                    help="迁移链接的源路径仍被占用时按失败处理（默认只 WARN；迁移完成后给 CI 用）")
     args = ap.parse_args()
 
     if not os.path.exists(args.disk):
@@ -218,6 +259,7 @@ def main():
 
     vol = TP.VolumeEdit(total)
     vol.load(raw)
+    used_before = inode_usage(bytes(vol.buf), inodes)[0]
 
     # ---- 父目录检查：这 4 条链接都指向 /usr/*，/usr 不在就说明卷布局不对 ----
     if _find_entry(bytes(vol.buf), "/usr", inodes) is None:
@@ -229,10 +271,12 @@ def main():
             sys.stderr.write("[FHS] %s 的父目录 /%s 不存在，拒绝继续\n" % (path, parent))
             return 1
 
-    # ---- 逐条：SKIP / 撞名报错 / 真造（任何一条失败都**不写盘**）----
+    # ---- 逐条：SKIP / 撞名（基础链接=失败，迁移链接=WARN 不失败）/ 真造（失败一律不写盘）----
     n_skip = 0
     n_new = 0
+    blocked = []          # 迁移源还被占用、本条故意没打链接的路径
     for path, target in plan:
+        mig = path in MIGRATION_PATHS
         hit = _find_entry(bytes(vol.buf), path, inodes)
         if hit is not None:
             ino, rec = hit
@@ -243,13 +287,21 @@ def main():
                     print("[FHS] SKIP %s -> %s (已存在，inode %d)" % (path, target, ino))
                     n_skip += 1
                     continue
-                sys.stderr.write("[FHS] 拒绝改写：%s 已是软链接但目标是 %r（要 %r，inode %d）；"
-                                 "本工具不静默改目标\n" % (path, cur_target, target, ino))
-                return 1
-            sys.stderr.write("[FHS] 拒绝覆盖：%s 已是 %s（inode %d），绝不把真文件/真目录用链接遮住\n"
-                             % (path, "type=1(文件)" if typ == TP.VFS64_TYPE_FILE else
-                                ("type=2(目录)" if typ == TP.VFS64_TYPE_DIR else "type=%d" % typ),
-                                ino))
+                msg = ("%s %s：已是软链接但目标是 %r（要 %r，inode %d）；本工具不静默改目标"
+                       % ("[FHS] WARN" if mig else "[FHS] 拒绝改写", path, cur_target, target, ino))
+            else:
+                msg = ("%s %s：已被 %s 占用（inode %d）%s"
+                       % ("[FHS] WARN" if mig else "[FHS] 拒绝覆盖", path,
+                          "type=1(文件)" if typ == TP.VFS64_TYPE_FILE else
+                          ("type=2(目录)" if typ == TP.VFS64_TYPE_DIR else "type=%d" % typ),
+                          ino,
+                          "；迁移源还没腾空，等对应 packer 写到新路径、旧目录消失后重跑（本工具不覆盖）"
+                          if mig else "，绝不把真文件/真目录用链接遮住"))
+            if mig:
+                print(msg)
+                blocked.append(path)
+                continue
+            sys.stderr.write(msg + "\n")
             return 1
         try:
             # no_alias=True：FHS 链接要的是**字面**路径（否则 /bin、/lib 会被 v0.6.0 的落点
@@ -283,15 +335,28 @@ def main():
 
     # ---- 独立回读自证（吃的是**最终写回的字节**，不复用写入时的对象）----
     fraw = bytes(disk)[base:base + len(out)]
-    ok_all, n_ok = verify_links(fraw, plan, inodes)
-    used, tot = inode_usage(fraw, inodes)
-    print("[FHS] links n=%d ok=%d" % (len(plan), n_ok))
-    print("[FHS] inodes used=%d/%d" % (used, tot))
+    ok_all, n_ok = verify_links(fraw, plan, inodes, blocked)
+    used_after, tot = inode_usage(fraw, inodes)
+    print("[FHS] links n=%d ok=%d%s" % (len(plan), n_ok,
+                                        "" if not blocked else " blocked=%d" % len(blocked)))
+    print("[FHS] inodes used=%d/%d (before %d, delta %+d)"
+          % (used_after, tot, used_before, used_after - used_before))
 
-    # ---- /usr/sbin 缺失只提示、不算失败（B 批才建它）----
-    if any(t == "/usr/sbin" for _, t in plan):
-        if _find_entry(fraw, "/usr/sbin", inodes) is None:
-            print("[FHS] note /sbin -> /usr/sbin but /usr/sbin missing (B2 will create)")
+    # ---- 目标目录缺失只 WARN、不算失败（同 B1 对 /usr/sbin 的处理）----
+    #   迁移链接的目标（/usr/share/vimtu/{mpy,pexcorpus,samples}、/var/lib/vpm）由各
+    #   *_pack_win.py 经 alias_vol_path() + mkdirs() 建；只跑本工具、或某个 packer 被跳过时
+    #   它们就是缺的 —— 那是"目标还没建"，**不是**"打链接失败"，所以不返回失败。
+    for path, target in plan:
+        if _find_entry(fraw, target, inodes) is None:
+            print("[FHS] WARN %s -> %s: 目标目录尚未建立（不是打链接失败；由对应 packer 建，"
+                  "建好后重跑本工具即可）%s"
+                  % (path, target,
+                     "（/usr/sbin 由 tools/fhs_dirs_win.py 建）" if target == "/usr/sbin" else ""))
+    if blocked:
+        print("[FHS] note %d 条迁移链接因源路径仍被占用而未打（见上面的 WARN）" % len(blocked))
+    if args.strict and blocked:
+        sys.stderr.write("[FHS] --strict：%d 条迁移链接被占用，按失败处理\n" % len(blocked))
+        return 1
     return 0 if ok_all else 1
 
 

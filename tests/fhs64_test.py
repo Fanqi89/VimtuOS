@@ -179,6 +179,100 @@ def check_vol_links(tag, path):
 
 
 # ---------------------------------------------------------------------------
+# ② v0.13.1 B2：标准目录 + 私有目录迁移落点
+#    同样只吃卷字节（独立解析器），不 import 任何写方。
+#    ★ 口径提醒：inode 里的名字是**裸名**，路径要靠 parent 链逐段走（B1 踩过"裸名比路径"的坑）。
+# ---------------------------------------------------------------------------
+B2_DIRS = {
+    "/usr/sbin":        0o755,
+    "/usr/local":       0o755,
+    "/usr/local/bin":   0o755,
+    "/usr/local/lib":   0o755,
+    "/usr/local/share": 0o755,
+    "/var/log":         0o755,
+    "/var/cache":       0o755,
+    "/var/tmp":         0o777,      # 与 Linux 1777 的已知差异：我们没有 sticky 位
+    "/opt":             0o755,      # /opt/vpm 迁走后 /opt 会成为空目录，必须显式建
+}
+B2_MIGRATE_LINKS = {
+    "/mpy":       "/usr/share/vimtu/mpy",
+    "/pexcorpus": "/usr/share/vimtu/pexcorpus",
+    "/Pictures":  "/usr/share/vimtu/samples",
+    "/opt/vpm":   "/var/lib/vpm",
+}
+# 迁移后**内容必须真的在新位置**（各 packer 经 alias_vol_path 写过去）
+B2_CONTENT = [
+    "/usr/share/vimtu/mpy/snake.py",          # tools/micropython_pack_win.py 写的 /mpy/snake.py
+    "/usr/share/vimtu/samples/redblue.png",    # tools/viewer_pack_win.py 写的 /Pictures/redblue.png
+    "/usr/share/vimtu/pexcorpus/tiny.exe",     # tools/peinfo_pack_win.py 写的 /pexcorpus/tiny.exe
+    "/var/lib/vpm/repo/Packages",              # tools/vpm_pack_win.py 写的 /opt/vpm/repo/Packages
+]
+
+
+def find_by_path(ents, root_ino, path):
+    """沿 parent 链逐段找（卷没有 dirent 表，只能这样走）。返回 ino 或 None。"""
+    cur = root_ino
+    for nm in [p for p in path.split("/") if p]:
+        hit = None
+        for ino, (t, n, tgt, size, mode, parent) in ents.items():
+            if parent == cur and n == nm:
+                hit = ino
+                break
+        if hit is None:
+            return None
+        cur = hit
+    return cur
+
+
+def check_b2_layout(tag, path):
+    if not os.path.exists(path):
+        check("%s（B2）文件存在" % tag, False, "缺文件")
+        return
+    vols = volumes_of(path)
+    if not vols:
+        check("%s（B2）能解析出卷" % tag, False, "")
+        return
+    off, sb, ents = max(vols, key=lambda v: len(root_links(v[2], v[1]["root"])))
+    root = sb["root"]
+
+    # ---- 9 个 FHS 标准目录 ----
+    for d, want_mode in sorted(B2_DIRS.items()):
+        ino = find_by_path(ents, root, d)
+        if ino is None:
+            check("%s 目录 %s 存在" % (tag, d), False, "缺")
+            continue
+        t, nm, tgt, size, mode, parent = ents[ino]
+        check("%s 目录 %s 是 type=2 且权限 %04o" % (tag, d, want_mode),
+              t == TYPE_DIR and (mode & 0o7777) == want_mode,
+              "type=%d mode=0o%o" % (t, mode))
+
+    # ---- 4 条迁移软链接（旧路径 -> 新位置）----
+    for old, new in sorted(B2_MIGRATE_LINKS.items()):
+        ino = find_by_path(ents, root, old)
+        if ino is None:
+            check("%s 迁移链接 %s 存在" % (tag, old), False, "缺")
+            continue
+        t, nm, tgt, size, mode, parent = ents[ino]
+        check("%s %s 是 type=3 且 target=%s" % (tag, old, new),
+              t == TYPE_LINK and tgt == new, "type=%d target=%r" % (t, tgt))
+
+    # ---- 内容真的在新位置 ----
+    for p in B2_CONTENT:
+        ino = find_by_path(ents, root, p)
+        ok_here = ino is not None and ents[ino][0] == TYPE_FILE
+        check("%s 迁移后内容在 %s" % (tag, p), ok_here,
+              ("type=%d" % ents[ino][0]) if ino is not None else "没这个路径")
+
+    # ---- 旧路径**不再是真目录**（否则说明 packer 还在往老位置写）----
+    for old in sorted(B2_MIGRATE_LINKS):
+        ino = find_by_path(ents, root, old)
+        if ino is None:
+            continue
+        check("%s 旧路径 %s 已不是真目录（迁移彻底）" % (tag, old),
+              ents[ino][0] != TYPE_DIR, "type=%d" % ents[ino][0])
+
+
+# ---------------------------------------------------------------------------
 # 反向控制：把副本卷根目录里某条 link 的 type 改成 0（= 删掉）
 # ---------------------------------------------------------------------------
 def kill_link(img_path, bare_name):
@@ -268,6 +362,11 @@ def main():
     print("\n--- ① 宿主侧：根目录真有 4 条 type=3 软链接 ---")
     check_vol_links("sysdisk", sysdisk)
     check_vol_links("system", system)
+
+    # ---------- ② v0.13.1 B2：标准目录 + 私有目录迁移落点 ----------
+    print("\n--- ② 宿主侧：9 个 FHS 目录 + 4 条迁移链接 + 内容已在新位置 ---")
+    check_b2_layout("sysdisk", sysdisk)
+    check_b2_layout("system", system)
 
     if not qemu or not os.path.exists(sysdisk):
         print("\n环境问题：qemu=%r sysdisk=%r -> 跳过 QEMU 部分"

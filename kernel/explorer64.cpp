@@ -1057,6 +1057,10 @@ static int exp_ensure_volume() {
     }
     return d.vol;                                          // 返回**统一卷号**（FAT 卷 >= FS64_VOL_FAT_BASE）
 }
+// ★ v0.13.1（B2）：前向声明 —— 下面 `exp_refresh_dir` 的 `[UI] explorer item` 打点要用它
+//   （实现放在 `exp_build_path` 之后，因为它要拼完整路径再 stat）
+static bool exp_is_dir64(const Fs64Dirent64* d);
+
 static void exp_refresh_dir() {
     exp_sync_volume();                                   // ★ 多卷：目录内容必须来自界面上的盘
     g_items = 0;
@@ -1091,7 +1095,7 @@ static void exp_refresh_dir() {
         dbg64_str(" name=");
         dbg64_str(g_ents[i].name);
         dbg64_str(" type=");
-        dbg64_str(g_ents[i].type == VFS64_TYPE_DIR ? "dir" : "file");
+        dbg64_str(exp_is_dir64(&g_ents[i]) ? "dir" : "file");
         dbg64_str(" size=");
         dbg64_dec(g_ents[i].size);
         dbg64_str(" mtime=");
@@ -1294,8 +1298,26 @@ static void exp_build_path(char* out, int cap, const char* dir, const char* name
     if (e_strlen(dir) > 1) e_strcat(out, "/", cap);
     e_strcat(out, name, cap);
 }
-static int exp_assoc(uint32_t type, uint32_t kind) {
-    if (type == VFS64_TYPE_DIR) return ASSOC_DIR;
+// ★ v0.13.1（B2）：目录判断要认得"**指向目录的软链接**"。
+//   背景：B2 把 `/Pictures` `/mpy` `/pexcorpus` `/opt/vpm` 迁到 `/usr/share/vimtu/*` 与
+//   `/var/lib/vpm`，旧路径留的是 type=3 的软链接。旧实现只看 dirent 的 `type==2`，
+//   于是这些链接被当成**文件**：双击进不去、`[UI] explorer item … type=file` 打点也对不上 ——
+//   实测 `viewer64_test` 的"找到 Pictures 目录"与"/Pictures 里列出全部样例"直接红。
+//   Linux 语义下 symlink 到目录是可以 cd / ls 的，所以这里对 type==3 做一次 stat 跟随确认。
+//   代价：只在真的遇到 type==3 条目时多一次 stat（根目录 8 条链接，可忽略）。
+//   ★ 有意**没有**去改 `exp_copy_tree`（复制目录树）那处判断：复制时"跟随链接复制目标内容"
+//     还是"复制链接本身"是个产品决策（`cp -r` 默认不跟随），B2 不在这里下结论，已记入交接单。
+static bool exp_is_dir64(const Fs64Dirent64* d) {
+    if (!d) return false;
+    if (d->type == VFS64_TYPE_DIR) return true;
+    if (d->type != VFS64_TYPE_LINK) return false;
+    char full[VFS64_PATH_MAX];
+    exp_build_path(full, (int)sizeof(full), g_path, d->name);
+    Fs64Stat64 si;
+    return fs64_stat64(-1, full, &si) == 0 && si.type == VFS64_TYPE_DIR;
+}
+static int exp_assoc(uint32_t type, uint32_t kind, bool is_dir) {
+    if (is_dir || type == VFS64_TYPE_DIR) return ASSOC_DIR;
     if (kind == VFS64_KIND_VAP) return ASSOC_VAP;
     if (kind == VFS64_KIND_ELF) return ASSOC_ELF;
     if (kind == VFS64_KIND_TEXT) return ASSOC_TEXT;
@@ -2601,7 +2623,7 @@ static int exp_openwith_click(int cx, int cy) {
 static void exp_open_item(int i) {
     if (i < 0 || i >= g_items || i >= EXP_MAX_ITEMS) return;
     const Fs64Dirent64* d = &g_ents[i];
-    const int a = exp_assoc(d->type, d->kind);
+    const int a = exp_assoc(d->type, d->kind, exp_is_dir64(d));
     const char* kstr = vfs64_kind_str64(d->kind);
     char full[VFS64_PATH_MAX];
     exp_build_path(full, (int)sizeof(full), g_path, d->name);
@@ -3060,7 +3082,7 @@ static void draw_content(void) {
             else fmt_bytes64(d->size, size, (int)sizeof(size));
             txt_clip(ax + EXP_COL_NAME_X + 3, ry + 3, d->name, C_EXP_TEXT, EXP_COL_NAME_W - 6);
             txt(ax + EXP_COL_DATE_X + 3, ry + 3, date, C_EXP_DIM);
-            txt_clip(ax + EXP_COL_TYPE_X + 3, ry + 3, exp_assoc_name(exp_assoc(d->type, d->kind)),
+            txt_clip(ax + EXP_COL_TYPE_X + 3, ry + 3, exp_assoc_name(exp_assoc(d->type, d->kind, exp_is_dir64(d))),
                       C_EXP_DIM, EXP_COL_TYPE_W - 6);
             txt(ax + EXP_COL_SIZE_X + 3, ry + 3, size, C_EXP_DIM);
         }
