@@ -274,10 +274,10 @@ if (ver != 5u && ver != 4u && ver != 3u) return 0;   // ← 当前卷是 v6，�
 
 | 项 | 值 |
 |---|---|
-| tag | `__TAG_COMMIT__`（annotated → `__TAG_OBJ__`） |
-| Release | `__REL_ID__` |
-| ISO | __ISO_SIZE__ B — `__ISO_SHA__` |
-| IMG | __IMG_SIZE__ B — `__IMG_SHA__` |
+| tag | `5e79781c`（annotated → `49f706e3`） |
+| Release | `467312772` |
+| ISO | 98,555,904 B — `463e5e91…` |
+| IMG | 47,780,864 B — `cc454842…` |
 | 旧版 v0.13.0 附件 | id/size/digest/updated_at **全等未动** |
 
 产物：`kernel64_os.bin` 3,743,056 B、`browser.elf` 2,891,528 B。
