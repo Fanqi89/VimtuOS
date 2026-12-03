@@ -12,7 +12,8 @@
     /opt/vpm/repo/*.vpm             包本体
     /var/lib/vpm/                   状态库/日志/列表/缓存/备份 的父目录（0777，见下）
     /var/lib/vpm/{lists,backup,cache}/        （0777）
-    /home/vimtu、/home/vimtu/Downloads       （uid=1000 gid=1000 0755，**幂等**；见 HOME_PRESET_DIRS）
+    /home/vimtu/{Desktop,Documents,Downloads,Music,Pictures,Videos,Public,Templates} + /home
+                                （XDG 八件套；uid=1000 gid=1000 0755，**幂等**；见 HOME_PRESET_DIRS）
 
 为什么 /var/lib/vpm 与它的子目录要 0777：
   本仓库的桌面会话跑在 uid=1000 下，而 VimtuFS2 的目录默认 root:0755。
@@ -149,26 +150,38 @@ def verify_vol(vol_bytes, files):
     return True
 
 
-# ==================== ★ v0.13：预置 /home/vimtu{,/Downloads}（下载落盘的**前置条件**）====================
+# ==================== ★ v0.13：预置 /home/vimtu + XDG 八件套（桌面程序落盘的**前置条件**）====================
 # 为什么必须在这里建（实机证据 + 宿主侧读卷取证，别删这段注释）：
-#   * 浏览器以 uid=1000 跑，而 /home 是 root:0755 —— 它自己 mkdir("/home/vimtu") 必然 EPERM。
+#   * 浏览器/桌面程序以 uid=1000 跑，而 /home 是 root:0755 —— 它自己 mkdir("/home/vimtu") 必然 EPERM。
 #     串口实测（v0.13 第一轮）：
 #       [DL] dir mkdir=/home/vimtu rc=-1
 #       [DL] dir mkdir=/home/vimtu/Downloads rc=-1
 #       [DL] open FAILED path=/home/vimtu/Downloads/dl.bin rc=-28   ← 父目录不在，被 fd64 报成 ENOSPC
 #   * 用 tests/volreloc64_test.py 的 Vol 读 build64/sysdisk.img（主分区 LBA 32584）的实测结果：
 #     "/" 在（ino=0 root:0755），而 /home、/home/vimtu、/home/vimtu/Desktop、/root、
-#     /root/Desktop **全部 MISSING** —— 这些目录只在**开机时**由 kernel/userdb64.cpp:512 的
+#     /root/Desktop **全部 MISSING** —— 这些目录只在**开机时**由 kernel/userdb64.cpp 的
 #     ensure_dir64("/home") 现建，首启时序上根本不能依赖（浏览器先跑就必然撞 EPERM）。
+#   ★ 同一条纪律也适用于 XDG 八件套（Desktop/Documents/Downloads/Music/Pictures/Videos/Public/Templates）：
+#     /home 是开机时内核以 root:0755 建的，**用户态 uid=1000 建不了它下面的目录**（B1 时踩过：
+#     浏览器下载目录就是这么失败的）。所以八件套也必须在**构建期**就在卷里建好 ——
+#     内核开机时只是"已存在就跳过"（kernel/userdb64.cpp 的 ensure_user_dirs64），不会替你补建权限。
 # 所以按本仓库既有的"给系统卷预置目录"口径（本文件 STATE_DIRS、tools/store_pack_win.py 的
-# --writable-roots 同一条纪律）在**建卷时**就把这两级建好，属主 = 桌面会话身份（不是 0777）。
-HOME_UID = 1000                     # kernel/userdb64.cpp:478-499 的 vimtu 用户
+# --writable-roots 同一条纪律）在**建卷时**就把这些目录建好，属主 = 桌面会话身份（不是 0777）。
+HOME_UID = 1000                     # kernel/userdb64.cpp 的 vimtu 用户
 HOME_GID = 1000
 # (卷内路径, uid, gid, mode) —— 顺序必须从根往下（每一项的父目录必须先存在）
 HOME_PRESET_DIRS = [
-    ("/home",                 0,        0,        0o755),    # 与内核 userdb64.cpp:512-517 同口径
-    ("/home/vimtu",           HOME_UID, HOME_GID, 0o755),    # 下载要能往里写：给属主，不给 0777
-    ("/home/vimtu/Downloads", HOME_UID, HOME_GID, 0o755),
+    ("/home",                   0,        0,        0o755),   # 与内核 userdb64.cpp 的 init 同口径
+    ("/home/vimtu",             HOME_UID, HOME_GID, 0o755),   # 下载要能往里写：给属主，不给 0777
+    # ★ XDG 八件套（顺序与 kernel/userdb64.cpp 的 kXdgDirs64 一致，便于两侧逐条对照）
+    ("/home/vimtu/Desktop",     HOME_UID, HOME_GID, 0o755),
+    ("/home/vimtu/Documents",   HOME_UID, HOME_GID, 0o755),
+    ("/home/vimtu/Downloads",   HOME_UID, HOME_GID, 0o755),
+    ("/home/vimtu/Music",       HOME_UID, HOME_GID, 0o755),
+    ("/home/vimtu/Pictures",    HOME_UID, HOME_GID, 0o755),
+    ("/home/vimtu/Videos",      HOME_UID, HOME_GID, 0o755),
+    ("/home/vimtu/Public",      HOME_UID, HOME_GID, 0o755),
+    ("/home/vimtu/Templates",   HOME_UID, HOME_GID, 0o755),
 ]
 
 
@@ -366,7 +379,7 @@ def main():
 
     for d in STATE_DIRS:
         vol.mkdirs(d, mode=0o777)
-    # ★ v0.13：预置用户下载目录（/home/vimtu、/home/vimtu/Downloads = uid 1000 gid 1000 0755）。
+    # ★ v0.13：预置 /home + /home/vimtu + XDG 八件套（uid 1000 gid 1000 0755，/home 是 root:0755）。
     #   幂等：卷里已经有的目录原样保留（本工具在卷链里跑两次）。见 HOME_PRESET_DIRS 的注释。
     preset_home_dirs(vol)
     if args.writable_roots:
@@ -396,8 +409,10 @@ def main():
     if bad:
         sys.stderr.write("目录预置自检失败：%s\n" % "；".join(bad))
         return 1
-    print("    [home] 目录自检 OK：/home(root:0755)、/home/vimtu(1000:1000 0755)、"
-          "/home/vimtu/Downloads(1000:1000 0755)")
+    # ★ 打印口径也从 HOME_PRESET_DIRS 生成：以后加目录不会忘记同步这句谎话。
+    print("    [home] 目录自检 OK：%d 项（%s）"
+          % (len(HOME_PRESET_DIRS), "、".join("%s(%d:%d %04o)" % (p, u, g, m)
+                                              for p, u, g, m in HOME_PRESET_DIRS)))
 
     if args.fixture_img:
         if not args.system:

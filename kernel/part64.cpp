@@ -997,7 +997,14 @@ static int part_volume_grow64(int drive, uint32_t base_lba, uint32_t main_sector
     const uint32_t ver = rd32(g_sec + PG_O_VERSION);
     // ★ v0.9.28：**必须认 v5** —— 本批起新格式化/payload 卷都是 v5；不认就会静默跳过 grow，
     //   装好的系统卷会停在 12 MB（实测会少掉 76 MB 的空间）。v2 仍然不动（太老）。
-    if (ver != 5u && ver != 4u && ver != 3u) return 0;          // 只处理 v3/v4/v5（v2 太老，不动）
+    // ★ v0.13.1 B7：**必须认 v6** —— 同一个坑第二次踩：
+    //   2026-11-08 的 6d747ef4 把 v5 补进来时，v6 还没落地；而 v6 在 98835b52 落地后，
+    //   这里的闸门一直是 `ver != 5u && ver != 4u && ver != 3u` —— 于是**装到任何盘上都不扩容**：
+    //   实测 `build64/sysdisk.img` 的卷是 v6（total=52545 块 = 25.66 MiB），
+    //   拿 100 GiB 盘装完，分区表声明 209,584,279 扇区，卷仍然是 25.66 MiB，
+    //   其余 99.97 GiB 全是未格式化空洞（用户报的"装完卷大小跟着构建期走"就是这条）。
+    //   纪律：**卷格式版本升级时，必须回来检查这个闸门**。
+    if (ver != 6u && ver != 5u && ver != 4u && ver != 3u) return 0;   // v3..v6 都处理（v2 太老，不动）
     const uint32_t old_total = rd32(g_sec + PG_O_TOTAL);
     const uint32_t old_bmn = rd32(g_sec + PG_O_BITMAPN);
     const uint32_t old_ino = rd32(g_sec + PG_O_INODE);   // inode 区起点（随 bmn 变）
@@ -1164,7 +1171,12 @@ static int part_volume_grow64(int drive, uint32_t base_lba, uint32_t main_sector
             const uint32_t nin = c * inodes_per_blk;
             for (uint32_t k = 0; k < nin; k++) {
                 uint8_t* rec = g_io + k * 128u;
-                if (rec[0] != 1 && rec[0] != 2) continue;     // 空槽 / 未知类型：不动
+                if (rec[0] != 1 && rec[0] != 2 && rec[0] != 3) continue;  // 空槽 / 未知类型：不动
+                //   ★ v0.13.1 B7：**必须包含 type=3（软链接）**。
+                //     链接的目标字节就存在 d0 指向的那一个数据块里（见 vfs64.h:363-366 的格式说明），
+                //     d0 是**绝对块号** —— 整段后移 Δ 之后不修它，扩容完每条链接都会指向错位的数据。
+                //     实测当前镜像有 8 条链接（inode 599..606、d0=块 48263..48270，全在数据区内），
+                //     漏掉这一条 = 扩容后 /bin /lib /lib64 /sbin /mpy /Pictures … 全部断链。
                 bool touched = false;
                 for (int d = 0; d < 4; d++) {
                     const uint32_t v = rd32(rec + 8 + d * 4);
@@ -1174,6 +1186,12 @@ static int part_volume_grow64(int drive, uint32_t base_lba, uint32_t main_sector
                 if (ind >= data_old && ind < old_total) { wr32(rec + 24, ind + delta); touched = true; }
                 const uint32_t dind = rd32(rec + 71);
                 if (dind >= data_old && dind < old_total) { wr32(rec + 71, dind + delta); touched = true; }
+                // ★ v0.13.1 B7：**三级间接（t_ind，inode+89，v6 独有）**。原来这里**完全没有**它 ——
+                //   v4/v5 卷的 +89 是保留区（恒 0，`mk_inode` 对 <v6 不写），所以老逻辑"看起来没事"；
+                //   v6 一旦有 >8.25 MiB 的文件，t_ind 就是绝对块号，不修 = 文件大小对、数据错位。
+                //   实测当前镜像 tind 用户为 0（潜伏），但闸门放开后任何大盘安装都可能暴露。
+                const uint32_t tind = rd32(rec + 89);
+                if (tind >= data_old && tind < old_total) { wr32(rec + 89, tind + delta); touched = true; }
                 if (!touched) continue;
                 ino_fixed++;
                 dirty = true;
@@ -1182,7 +1200,7 @@ static int part_volume_grow64(int drive, uint32_t base_lba, uint32_t main_sector
             // 改了指针的 inode 必须重算 CRC32（覆盖 [0,124)）—— 否则整卷被判定为坏 inode
             for (uint32_t k = 0; k < nin; k++) {
                 uint8_t* rec = g_io + k * 128u;
-                if (rec[0] != 1 && rec[0] != 2) continue;
+                if (rec[0] != 1 && rec[0] != 2 && rec[0] != 3) continue;   // ★ B7：type=3 也要重算 CRC
                 wr32(rec + 124, pg_crc32(rec, 124));
             }
             if (!ata64_write(drive, base_lba + ino_new + b, c, g_io)) return -1;
@@ -1195,7 +1213,7 @@ static int part_volume_grow64(int drive, uint32_t base_lba, uint32_t main_sector
             const uint32_t nin = c * inodes_per_blk;
             for (uint32_t k = 0; k < nin; k++) {
                 const uint8_t* rec = g_io + k * 128u;
-                if (rec[0] != 1 && rec[0] != 2) continue;
+                if (rec[0] != 1 && rec[0] != 2 && rec[0] != 3) continue;   // ★ B7：type=3 不进间接块分支
                 const uint32_t ind = rd32(rec + 24);
                 if (ind) {
                     if (!pg_patch_ptr_block64(drive, base_lba, ind, data_old, old_total, delta, &ptr_fixed))
@@ -1215,6 +1233,38 @@ static int part_volume_grow64(int drive, uint32_t base_lba, uint32_t main_sector
                     if (!ch) continue;
                     if (!pg_patch_ptr_block64(drive, base_lba, ch, data_old, old_total, delta, &ptr_fixed))
                         return -1;
+                }
+                // ★ v0.13.1 B7：t_ind 的三层内容修补（inode+89 已在上一个循环里换成新块号）。
+                //   链：t1(128 个指针) -> t2(128 个指针) -> t3(128 个指针) -> 数据块。
+                //   顺序有讲究：**先**把 t1 里指向 t2 的旧块号 +Δ 并落盘，**再**按新 t2 号读内容修 t3 指针，
+                //   最后用现成的 pg_patch_ptr_block64 修 t3 里的数据指针（它只认"落在旧数据区"的值，幂等）。
+                const uint32_t tind2 = rd32(rec + 89);
+                if (tind2) {
+                    static uint8_t g_t1[512], g_t2[512];
+                    if (!ata64_read(drive, base_lba + tind2, 1, g_t1)) return -1;
+                    bool t1d = false;
+                    for (uint32_t i = 0; i < VFS64_INDIRECT_PTRS; i++) {
+                        const uint32_t ch = rd32(g_t1 + i * 4);
+                        if (ch >= data_old && ch < old_total) { wr32(g_t1 + i * 4, ch + delta); t1d = true; }
+                    }
+                    if (t1d && !ata64_write(drive, base_lba + tind2, 1, g_t1)) return -1;
+                    for (uint32_t i = 0; i < VFS64_INDIRECT_PTRS; i++) {
+                        const uint32_t t2 = rd32(g_t1 + i * 4);
+                        if (!t2) continue;
+                        if (!ata64_read(drive, base_lba + t2, 1, g_t2)) return -1;
+                        bool t2d = false;
+                        for (uint32_t j = 0; j < VFS64_INDIRECT_PTRS; j++) {
+                            const uint32_t ch = rd32(g_t2 + j * 4);
+                            if (ch >= data_old && ch < old_total) { wr32(g_t2 + j * 4, ch + delta); t2d = true; }
+                        }
+                        if (t2d && !ata64_write(drive, base_lba + t2, 1, g_t2)) return -1;
+                        for (uint32_t j = 0; j < VFS64_INDIRECT_PTRS; j++) {
+                            const uint32_t t3 = rd32(g_t2 + j * 4);
+                            if (!t3) continue;
+                            if (!pg_patch_ptr_block64(drive, base_lba, t3, data_old, old_total, delta, &ptr_fixed))
+                                return -1;
+                        }
+                    }
                 }
             }
         }

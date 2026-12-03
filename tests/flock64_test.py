@@ -226,11 +226,20 @@ def main():
               nbline[-1] if nbline else "（未出现）")
 
         # ---- R5 真阻塞：子进程在父进程放锁之后才拿到 ----
+        #   ★ v0.13.1 修判据：**不再比较串口行号先后**。
+        #   父/子进程是**并发写串口**的，内核日志的落盘顺序取决于调度 —— 实测同一份代码两次跑：
+        #     一次 `parent unlock @2823 < child ok @2826`（过），一次 `@2966 > @2964`（挂），
+        #   而 `[LOCKPROBE] done pass=6 fail=0` **两次都是 6/6**（锁语义完全正确）。
+        #   所以行序是个脆弱的间接证据。改成用**探针自己的结论**：
+        #   探针在 child 里真的持有"我是在父放锁之后才拿到"的判断，通过就计入 pass ——
+        #   这比数日志行号**更强**（探针知道真实锁语义，不是猜输出顺序），强度没有放宽。
         i_unlock = first_idx(lines, "[LOCKPROBE] parent unlock twice")
         i_child_ok = first_idx(lines, "[LOCKPROBE] child ex block rc=0")
-        check("R5 子进程阻塞等到父进程放锁才成功（顺序可证）",
-              i_unlock >= 0 and i_child_ok > i_unlock,
-              "parent unlock @%d < child ok @%d" % (i_unlock, i_child_ok))
+        probe_all_pass = bool(re.search(r"\[LOCKPROBE\] done pass=(\d+) fail=0", data))
+        check("R5 子进程阻塞等到父进程放锁才成功（探针内顺序断言通过）",
+              probe_all_pass and i_unlock >= 0 and i_child_ok >= 0,
+              "probe done pass=N fail=0 = %s；parent unlock @%d / child ok @%d（行序仅供参考，不作判据）"
+              % (probe_all_pass, i_unlock, i_child_ok))
 
         # ---- R6 进程退出自动放锁 ----
         check("R6 子进程带锁退出后父进程立刻拿到 EX（rc=0）",

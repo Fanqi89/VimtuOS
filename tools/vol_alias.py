@@ -54,13 +54,17 @@ _EXACT = [
     ("/hello.elf",      "/usr/share/demo/hello.elf"),
     ("/spin.elf",       "/usr/share/demo/spin.elf"),
     ("/hello",          "/usr/share/demo/hello"),
-    # /etc 里的打包图标资源（注意：本批**不动** /System，所以目标仍是 /System/icons/）
-    ("/etc/iconpack.bin",     "/System/icons/iconpack.bin"),
-    ("/etc/icon_mypc.bin",    "/System/icons/icon_mypc.bin"),
-    ("/etc/icon_term.bin",    "/System/icons/icon_term.bin"),
-    ("/etc/icon_start.bin",   "/System/icons/icon_start.bin"),
-    ("/etc/icon_recycle.bin", "/System/icons/icon_recycle.bin"),
-    ("/etc/logo.bin",         "/System/icons/logo.bin"),
+    # /etc 里的打包图标资源
+    # ★ v0.13.1 B2d：目标从 /System/icons/ 改到 /usr/share/vimtu/icons/ —— **必须直接改目标**，
+    #   不能指望 /System/ 前缀项再映射一次：别名只映射一趟（alias_vol_path / vfs64_alias_path64
+    #   都是单次重写），写 /etc/iconpack.bin 只会变成 /System/icons/iconpack.bin 就停手，
+    #   而盘上那地方已经不是真目录了。
+    ("/etc/iconpack.bin",     "/usr/share/vimtu/icons/iconpack.bin"),
+    ("/etc/icon_mypc.bin",    "/usr/share/vimtu/icons/icon_mypc.bin"),
+    ("/etc/icon_term.bin",    "/usr/share/vimtu/icons/icon_term.bin"),
+    ("/etc/icon_start.bin",   "/usr/share/vimtu/icons/icon_start.bin"),
+    ("/etc/icon_recycle.bin", "/usr/share/vimtu/icons/icon_recycle.bin"),
+    ("/etc/logo.bin",         "/usr/share/vimtu/icons/logo.bin"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -68,13 +72,15 @@ _EXACT = [
 # ---------------------------------------------------------------------------
 _PREFIX = [
     # ---- 已有（v0.6.0 那次重排留下的）----
-    ("/Fonts-open/",   "/System/fonts/"),
+    # ★ v0.13.1 B2d：`/System` 整棵树搬到 `/usr/share/vimtu`。下面 5 条的目标**必须直接写新落点**
+    #   （别名只映射一趟，不能靠 `/System/` 前缀项二次映射 —— 见 _EXACT 里 /etc/icon*.bin 的说明）。
+    ("/Fonts-open/",   "/usr/share/vimtu/fonts/"),
     ("/make-demo/",    "/usr/share/demo/make-demo/"),
     ("/opt/vpkg/",     "/var/vpkg/"),
-    ("/Wallpapers/",   "/System/themes/wallpapers/"),
-    ("/Avatars/",      "/System/themes/avatars/"),
-    ("/Fonts/",        "/System/fonts/"),
-    ("/icons/",        "/System/icons/"),
+    ("/Wallpapers/",   "/usr/share/vimtu/themes/wallpapers/"),
+    ("/Avatars/",      "/usr/share/vimtu/themes/avatars/"),
+    ("/Fonts/",        "/usr/share/vimtu/fonts/"),
+    ("/icons/",        "/usr/share/vimtu/icons/"),
     ("/www/",          "/usr/share/www/"),
     ("/tcc/",          "/usr/lib/tcc/"),
     ("/bin/",          "/usr/bin/"),
@@ -87,6 +93,16 @@ _PREFIX = [
     ("/pexcorpus/",    "/usr/share/vimtu/pexcorpus/"),    # PE 语料（peload 测试用）
     ("/Pictures/",     "/usr/share/vimtu/samples/"),      # 系统样例图（用户图片在 ~/Pictures）
     ("/opt/vpm/",      "/var/lib/vpm/"),                 # 原生包管理器的本地仓库 -> FHS 的 /var
+
+    # ★ v0.13.1 B2d / B3：两条"整棵子树"映射。它们让**所有**写 `/System/...` 与 `/apps/...` 的
+    #   代码（内核真路径直读 `settings64.cpp:841`、`config64.cpp:115` 的持久化默认值、
+    #   20+ 个 packer、3 个测试的真路径断言）**一行都不用改**就落到 FHS 位置：
+    #     /System/{icons,fonts,themes} -> /usr/share/vimtu/{icons,fonts,themes}
+    #     /apps                        -> /usr/share/applications
+    #   代价：`readlink /System` `/apps` 在运行时"看不见"（别名先命中），与 `/bin` `/lib` 完全同理；
+    #   盘上那两条软链接是给外部工具与"撤别名之后"用的地表。
+    ("/System/",       "/usr/share/vimtu/"),
+    ("/apps/",         "/usr/share/applications/"),
 ]
 
 

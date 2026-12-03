@@ -1,4 +1,4 @@
-"""tests/fhs64_test.py —— ★ v0.13.1（B1）FHS 基础软链接的验收
+"""tests/fhs64_test.py —— ★ v0.13.1（B1 + B2 + B2d/B3）FHS 软链接 / 标准目录树 / 私有目录迁移的验收
 
 被测目标：系统卷**根目录**里 `/bin` `/sbin` `/lib` `/lib64` 四条 **type=3 软链接**，
 以及内核 `path_resolve_raw` 新增的**中间段**链接展开能力。
@@ -208,6 +208,30 @@ B2_CONTENT = [
     "/var/lib/vpm/repo/Packages",              # tools/vpm_pack_win.py 写的 /opt/vpm/repo/Packages
 ]
 
+# ★ v0.13.1 B2d + B3：/System 与 /apps 纳入 FHS 标准树
+#   与 B2 同一套纪律：老名字 -> 新落点（**整棵子树**），判据按 (parent, name) 沿 parent 链逐段走。
+B2D_MIGRATE_LINKS = {"/System": "/usr/share/vimtu", "/apps": "/usr/share/applications"}
+# 迁移后**内容必须真的在新位置**：(路径, 期望类型)。前两个与 .lnk 是 type=1，fonts 是 type=2。
+B2D_CONTENT = [
+    ("/usr/share/vimtu/icons/iconpack.bin",      TYPE_FILE),   # 原 /System/icons/iconpack.bin（图标包）
+    ("/usr/share/vimtu/icons/icon_mypc.bin",     TYPE_FILE),   # assets_pack 写的 /etc/icon_mypc.bin（经精确项）
+    ("/usr/share/vimtu/fonts",                   TYPE_DIR),    # 字体目录（原 /System/fonts）
+    # ★ 实测修正：`/usr/share/applications/` 与里面的 4 个 .lnk **在所有构建产物里都不存在** ——
+    #   它们是 app64.cpp 在**开机时**建的（`vfs64_mkdir64("/apps")` 经别名 -> 真的建出
+    #   /usr/share/applications，再播种 image-viewer/browser/micropython/text-editor 四个 .lnk）。
+    #   构建期跑的是 packer，不执行内核代码。：
+    #     * 原来把 `/usr/share/applications/image-viewer.lnk` 放进本表 -> 断言恒假（实测红）；
+    #     * 换成 `/usr/share/applications` 目录**同样恒假**（目标目录本身也是开机才建）。
+    #   它由 startmenu/appstore 那条链覆盖（`[APP] /apps dir ok` 与 `[APP] reg load n=` 打点）。
+    #   ★ 连带事实：构建产物里 `/apps -> /usr/share/applications` 这条软链接的目标**暂时不存在**
+    #     （悬空），开机第一次 mkdir 就被填补。与 B1 时 `/sbin -> /usr/sbin` 完全同类，
+    #     区别是这个链接有别名层（`/apps/`）兜底，所以运行期不受影响。
+]
+# 跟着搬过去的目录：壁纸目录必须在 FHS 落点上是真目录
+B2D_DIRS = {"/usr/share/vimtu/themes/wallpapers": TYPE_DIR}
+# 只在**运行时**才出现的路径（app64 开机播种）：构建期的安装介质镜像里没有 -> 只提示、不判失败
+B2D_RUNTIME_ONLY = frozenset(["/usr/share/applications/image-viewer.lnk"])
+
 
 def find_by_path(ents, root_ino, path):
     """沿 parent 链逐段找（卷没有 dirent 表，只能这样走）。返回 ino 或 None。"""
@@ -270,6 +294,63 @@ def check_b2_layout(tag, path):
             continue
         check("%s 旧路径 %s 已不是真目录（迁移彻底）" % (tag, old),
               ents[ino][0] != TYPE_DIR, "type=%d" % ents[ino][0])
+
+
+# ---------------------------------------------------------------------------
+# ★ v0.13.1 B2d + B3：/System 与 /apps 纳入 FHS 标准树
+#   与 B2 同一套纪律：老名字 -> 新落点（整棵子树），判据一律按 (parent, name) 沿 parent 链
+#   逐段走（find_by_path），**不按裸名比较** —— 卷没有 dirent 表，裸名会串（B1 栽过）。
+# ---------------------------------------------------------------------------
+def check_b2d_layout(tag, path, runtime_only=frozenset()):
+    """2 条新迁移链接 + 内容真的在新落点 + 旧路径不再是真目录 + 壁纸目录跟着搬。"""
+    if not os.path.exists(path):
+        check("%s（B2d）文件存在" % tag, False, "缺文件")
+        return
+    vols = volumes_of(path)
+    if not vols:
+        check("%s（B2d）能解析出卷" % tag, False, "")
+        return
+    off, sb, ents = max(vols, key=lambda v: len(root_links(v[2], v[1]["root"])))
+    root = sb["root"]
+
+    # ---- 2 条新迁移软链接：type=3 且 target 逐字节正确（size == len(target)）----
+    for old, new in sorted(B2D_MIGRATE_LINKS.items()):
+        ino = find_by_path(ents, root, old)
+        if ino is None:
+            check("%s 迁移链接 %s 存在" % (tag, old), False, "缺")
+            continue
+        t, nm, tgt, size, mode, parent = ents[ino]
+        check("%s %s 是 type=3 且 target=%s" % (tag, old, new),
+              t == TYPE_LINK and tgt == new and size == len(new),
+              "type=%d target=%r size=%d" % (t, tgt, size))
+
+    # ---- 4 条内容真的落在 FHS 新路径（类型也要对：文件 vs 目录）----
+    for p, want_t in B2D_CONTENT:
+        ino = find_by_path(ents, root, p)
+        if ino is None:
+            if p in runtime_only:
+                print("  [SKIP] %s 内容在 %s（运行时才播种，构建期镜像里没有）" % (tag, p), flush=True)
+                continue
+            check("%s 迁移后内容在 %s" % (tag, p), False, "没这个路径")
+            continue
+        t = ents[ino][0]
+        kind = "type=1(文件)" if want_t == TYPE_FILE else ("type=2(目录)" if want_t == TYPE_DIR else "type=%d" % want_t)
+        check("%s 迁移后内容在 %s（%s）" % (tag, p, kind), t == want_t, "type=%d" % t)
+
+    # ---- 跟着搬过去的目录（壁纸目录必须是 type=2）----
+    for p, want_t in sorted(B2D_DIRS.items()):
+        ino = find_by_path(ents, root, p)
+        check("%s 目录 %s 是 type=%d" % (tag, p, want_t),
+              ino is not None and ents[ino][0] == want_t,
+              ("type=%d" % ents[ino][0]) if ino is not None else "没这个路径")
+
+    # ---- 旧路径**不再是真目录**（否则说明 packer 还在往老位置写）----
+    for old in sorted(B2D_MIGRATE_LINKS):
+        ino = find_by_path(ents, root, old)
+        if ino is None:
+            continue
+        t = ents[ino][0]
+        check("%s 旧路径 %s 已不是真目录（迁移彻底）" % (tag, old), t != TYPE_DIR, "type=%d" % t)
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +448,12 @@ def main():
     print("\n--- ② 宿主侧：9 个 FHS 目录 + 4 条迁移链接 + 内容已在新位置 ---")
     check_b2_layout("sysdisk", sysdisk)
     check_b2_layout("system", system)
+
+    # ---------- ②b ★ v0.13.1 B2d + B3：/System 与 /apps 纳入 FHS 标准树 ----------
+    print("\n--- ②b 宿主侧：/System -> /usr/share/vimtu、/apps -> /usr/share/applications ---")
+    check_b2d_layout("sysdisk", sysdisk)
+    # 安装介质那一份**没有运行时播种的 .lnk**（/apps/*.lnk 由 app64 开机写进系统卷），故只提示不判失败
+    check_b2d_layout("system", system, runtime_only=B2D_RUNTIME_ONLY)
 
     if not qemu or not os.path.exists(sysdisk):
         print("\n环境问题：qemu=%r sysdisk=%r -> 跳过 QEMU 部分"

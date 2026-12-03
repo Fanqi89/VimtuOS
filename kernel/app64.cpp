@@ -889,7 +889,16 @@ static int ar_reload_and_bump64(const char* why);
 int app64_boot_seed_shortcuts64() {
     const int sys = ar_sys_slot64();
     if (sys < 0) return 0;
-    (void)vfs64_mkdir64("/apps");                       // 幂等（已存在返回非 0）
+    // ★ v0.13.1 B2d：/apps 已被 kPathAlias **整棵子树**映射到 /usr/share/applications（FHS 落点），
+    //   那个目录由宿主打包器早就建好 -> 这里的 mkdir 正常就是"已存在"（返回非 0）。
+    //   返回值原本就**没被检查**（幂等语义，播种成败由下面逐条 stat->write 判定），所以本批只打点、
+    //   不改逻辑：mkdir 仍然保留 —— 老盘 / 夹具卷上 /apps 不存在，那时还得靠它把目录建出来。
+    const int apps_mkdir_rc = vfs64_mkdir64("/apps");
+    dbg64_line_begin64();
+    dbg64_str("[APP] /apps dir ok (aliased -> /usr/share/applications) mkdir_created=");
+    dbg64_dec((uint64_t)(apps_mkdir_rc == 0 ? 1 : 0));
+    dbg64_nl();
+    dbg64_line_end64();
     struct ScSeed64 { const char* path; const char* body; };
     static const ScSeed64 kSeeds[] = {
         { "/apps/image-viewer.lnk",

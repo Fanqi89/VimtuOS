@@ -6287,6 +6287,16 @@ struct TreeDumpCtx {
     int printed;
     bool over;
 };
+// ★ v0.13.1 B2d：`tree` 的下钻判断要认得"指向目录的软链接"。
+//   根目录现在有一堆 type=3 链接（`/bin` `/lib` `/lib64` `/sbin` `/System` `/apps` `/mpy` `/Pictures` `/opt/vpm`），
+//   旧实现只对 `type==DIR` 下钻 → `[VFS64] tree /` 打到 `/apps` 就停，
+//   `tests/fs_tree_test.py` 的"阶段 4 能看到 /apps 及其子文件"会红（B2d 实测预告）。
+//   Linux 的 `tree`/`ls -R` 对"指向目录的链接"也是会进去的，所以这不是放宽，是补齐语义。
+//   代价：只在真的遇到 type=3 条目时多一次 stat（根目录十来条，且 tree_dump 只在开机跑一次）。
+static bool tree_link_is_dir64(const char* full) {
+    Vfs64Info64 si;
+    return vfs64_stat64(full, &si) == 0 && si.type == VFS64_TYPE_DIR;
+}
 static void tree_walk(uint32_t dir, const char* prefix, int depth, TreeDumpCtx* ctx) {
     if (ctx->over) return;
     if (depth > ctx->max_depth) return;
@@ -6310,7 +6320,9 @@ static void tree_walk(uint32_t dir, const char* prefix, int depth, TreeDumpCtx* 
             dbg64_str("[VFS64] tree ");
             dbg64_str(full);
             dbg64_str(" type=");
-            dbg64_str((page[i].type == VFS64_TYPE_DIR) ? "dir" : (page[i].type == VFS64_TYPE_FILE) ? "file" : "?");
+            dbg64_str((page[i].type == VFS64_TYPE_DIR) ? "dir"
+                      : (page[i].type == VFS64_TYPE_FILE) ? "file"
+                      : (page[i].type == VFS64_TYPE_LINK) ? "link" : "?");
             dbg64_str(" size=");
             dbg64_dec(page[i].size);
             dbg64_str(" mtime=0x");
@@ -6332,7 +6344,9 @@ static void tree_walk(uint32_t dir, const char* prefix, int depth, TreeDumpCtx* 
             dbg64_nl();
             dbg64_line_end64();
             ctx->printed++;
-            if (page[i].type == VFS64_TYPE_DIR && depth < ctx->max_depth) {
+            if ((page[i].type == VFS64_TYPE_DIR ||
+                 (page[i].type == VFS64_TYPE_LINK && tree_link_is_dir64(full))) &&
+                depth < ctx->max_depth) {
                 tree_walk(page[i].index, full, depth + 1, ctx);
                 if (ctx->over) return;
             }

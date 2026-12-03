@@ -18,6 +18,7 @@
 #include "debug64.h"
 #include "x86_64.h"
 #include "userconf64.h"   // ★ v0.12.13：bootstrap 用户名/口令取自安装向导写的 /etc/user.conf
+#include "rand64.h"       // ★ B7：$6$ 盐用 CSPRNG（不要再碰 sha256_64.h 里 rdtsc+xorshift 那套旧盐）
 
 // ==================== 打点（每类上限，防刷屏）====================
 enum { LOGK_INIT = 0, LOGK_LOGIN, LOGK_CMD, LOGK_ERR, LOGK_N };
@@ -205,28 +206,65 @@ static User64Entry* find_ptr64(const char* name) {
 }
 
 // ---- 目录：存在就不建（避免 vfs64 的 "already exists" 失败打点刷屏）----
-static void ensure_dir64(const char* path) {
+//   ★ B7：返回值改成 1 = 这次真的建了 / 0 = 本来就在（调用方要打 made/skipped 计数）
+static int ensure_dir64(const char* path) {
     const int slot = sys_slot64();
-    if (slot < 0) return;
+    if (slot < 0) return 0;
     uint32_t t = 0, sz = 0;
-    if (vfs64_stat_on64(slot, path, &t, &sz) == 0) return;
+    if (vfs64_stat_on64(slot, path, &t, &sz) == 0) return 0;
     (void)vfs64_mkdir_on64(slot, path);
+    return 1;
 }
+// ★ B7：XDG 八件套（Linux 桌面程序普遍假设它们存在；顺序固定，打点也照这个顺序）
+static const char* kXdgDirs64[8] = {
+    "Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos", "Public", "Templates"
+};
+// 把 <home>/<sub> 拼进 out（不给堆、不给 strcat）
+static void home_sub64(char* out, const char* home, const char* sub) {
+    int i = 0;
+    for (; home && home[i] && i < USERDB64_PATH_MAX - 2; i++) out[i] = home[i];
+    if (i > 0 && out[i - 1] == '/') i--;               // home="/" 这种别拼出 "//"
+    if (i < USERDB64_PATH_MAX - 1) out[i++] = '/';
+    for (int k = 0; sub && sub[k] && i < USERDB64_PATH_MAX - 1; k++) out[i++] = sub[k];
+    out[i] = 0;
+}
+// ★ B7：主目录 + XDG 八件套，**root 用户（home=/root）也建**（很多 Linux 程序假设它们存在）。
+//   幂等：已存在就跳过。属主/权限：八件套 chown uid:gid + 0755 ——
+//   Templates/Public 也 0755，不搞特殊；最后仍然调 apply_home_perm64()，由它把 home 与 Desktop
+//   按 P4 的老口径收成 0700（"默认私有"这条既有验收不变）。
 static void ensure_user_dirs64(const User64Entry* e) {
-    ensure_dir64(e->home);
-    ensure_dir64(e->desktop);
-    // ★ v0.6.0：/home/<user>/Pictures —— 用户自己放壁纸/图片的地方
-    //   （系统预设壁纸已移到 /System/themes/wallpapers，那里是只读的）
-    {
-        char pics[USERDB64_PATH_MAX];
-        int i = 0;
-        for (; e->home[i] && i < USERDB64_PATH_MAX - 10; i++) pics[i] = e->home[i];
-        const char* t = "/Pictures";
-        for (int k = 0; t[k] && i < USERDB64_PATH_MAX - 1; k++) pics[i++] = t[k];
-        pics[i] = 0;
-        ensure_dir64(pics);
+    if (!e) return;
+    const int slot = sys_slot64();
+    const uint32_t uid = e->uid;
+    const uint32_t gid = gid_of64(e);
+    int made = 0, skipped = 0, failed = 0;
+    if (ensure_dir64(e->home)) made++; else skipped++;
+    char p[USERDB64_PATH_MAX];
+    for (int k = 0; k < 8; k++) {
+        home_sub64(p, e->home, kXdgDirs64[k]);
+        if (ensure_dir64(p)) made++; else skipped++;
+        if (slot >= 0 && vfs64_perm_fields64() == 1) {
+            (void)vfs64_chown_on64(slot, p, uid, gid);
+            const int rc = vfs64_chmod_on64(slot, p, VFS64_S_IFDIR | 0755u);
+            if (rc != 0) failed++;
+        }
     }
-    apply_home_perm64(e);                                  // ★ P4：属主 = 用户、0700（默认私有）
+    apply_home_perm64(e);                                  // ★ P4：属主 = 用户、home/Desktop 0700（默认私有）
+    if (log_ok64(LOGK_INIT)) {
+        dbg64_line_begin64();
+        dbg64_str("[USERDB] home dirs user=");
+        dbg64_str(e->name);
+        dbg64_str(" made=");
+        dbg64_dec((uint64_t)made);
+        dbg64_str(" skipped=");
+        dbg64_dec((uint64_t)skipped);
+        if (failed) {
+            dbg64_str(" perm_failed=");
+            dbg64_dec((uint64_t)failed);
+        }
+        dbg64_nl();
+        dbg64_line_end64();
+    }
 }
 
 // ==================== 序列化 / 解析 ====================
@@ -319,6 +357,285 @@ static int db_parse_line64(char* line, User64Entry* e) {
     return 0;
 }
 
+// ==================== ★ B7：/etc/passwd、/etc/shadow、/etc/group（**只写镜像**）====================
+// 架构裁决（已定，别再改）：
+//   * /etc/users.db 仍是**唯一权威真源**：内核登录、权限链、avatar/theme/wall 全绑在它上面。
+//     下面这三个文件是**只写镜像** —— 本文件对它们的全部操作只有 write / chmod / chown / stat（判存在），
+//     **没有任何一个字节是被读回来当依据用的**（读了就等于有两个真源，迟早不一致）。
+//   * 口令哈希：users.db 里仍是 SHA-256 × 1000（登录链路一个字都没改）；/etc/shadow 里写标准 $6$
+//     （sha512crypt），那是给 Linux 生态（su/login/PAM）认的。**同一个明文派生两份哈希**，改口令时一起重写。
+//   * $6$ 必须拿**明文**算，而 users.db 只存不可逆的 SHA-256。所以 $6$ 只在"明文真的出现过的那一刻"
+//     （passwd 命令 / 设置页 / 安装向导）派生一次，然后缓存在 g_cx_*（键 = 用户名 + users.db 的盐）。
+//     重启后缓存没了；此时若某个用户的口令已无法再派生 $6$：**不覆盖**盘上已有的 /etc/shadow
+//     （那是安装期或上一次有效 sync 写的、内容是对的），只打一行 warn。**绝不编一个假哈希糊上去**。
+#define USERDB64_PASSWD_MAX 4096
+#define USERDB64_SHADOW_MAX 4096
+#define USERDB64_GROUP_MAX  1024
+#define USERDB64_CRYPT_MAX  128     // "$6$" + 16 盐 + "$" + 86 = 106，留余量
+
+#define USERDB64_PASSWD_PATH "/etc/passwd"
+#define USERDB64_SHADOW_PATH "/etc/shadow"
+#define USERDB64_GROUP_PATH  "/etc/group"
+
+// sha512crypt 的实现**不在本文件**（kernel/crypt_sha512_64.cpp，另一个 agent 的）。
+// 按契约 extern 声明即可：两边可以并行写，链接期才需要它。
+//   成功返回写入字符数（不含 NUL），out 形如 "$6$<salt>$<86 字符>"；失败 -1。salt ≤16 字符。
+extern int crypt_sha512_64(const char* password, const char* salt, char* out, int cap);
+
+// sha512crypt 的 itoa64 字符集（64 个字符，与 crypt(3) 同序）
+static const char kCrypt64Set[65] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+// 16 字符盐：CSPRNG 取 16 字节 -> %64 映射。
+//   ★ 256 % 64 == 0，所以"取模"这一步**无偏**（不是有偏取模的坏做法）。
+//   ★ 熵源必须用 rand64（v0.12.3 的 CSPRNG，带 [RAND64] 自检）；
+//     不要用 sha256_64.h:155-171 里 rdtsc + xorshift 那套旧盐，不够随机，别再扩散。
+static void shadow_salt64(char* out) {
+    uint8_t b[16];
+    rand64_bytes64(b, (uint32_t)sizeof(b));
+    for (int i = 0; i < 16; i++) out[i] = kCrypt64Set[(int)(b[i] % 64u)];
+    out[16] = 0;
+    for (int i = 0; i < (int)sizeof(b); i++) b[i] = 0;
+}
+
+// $6$ 缓存（键 = 用户名 + users.db 里的盐十六进制：口令一改盐就变，旧串自动失效）
+static char g_cx_name[USERDB64_MAX_USERS][USERDB64_NAME_MAX];
+static char g_cx_salt[USERDB64_MAX_USERS][USERDB64_SALT_MAX];
+static char g_cx_sh[USERDB64_MAX_USERS][USERDB64_CRYPT_MAX];
+
+static const char* crypt_cached64(const char* name, const char* salt_hex) {
+    if (!name || !name[0] || !salt_hex || !salt_hex[0]) return nullptr;
+    for (int i = 0; i < USERDB64_MAX_USERS; i++) {
+        if (g_cx_name[i][0] && s_eq(g_cx_name[i], name) && s_eq(g_cx_salt[i], salt_hex)) return g_cx_sh[i];
+    }
+    return nullptr;
+}
+static void crypt_store64(const char* name, const char* salt_hex, const char* sh) {
+    if (!name || !name[0]) return;
+    int slot = -1;
+    for (int i = 0; i < USERDB64_MAX_USERS; i++) {          // 同名同槽（覆盖 = 旧哈希立刻失效）
+        if (g_cx_name[i][0] && s_eq(g_cx_name[i], name)) { slot = i; break; }
+    }
+    if (slot < 0) for (int i = 0; i < USERDB64_MAX_USERS; i++) if (!g_cx_name[i][0]) { slot = i; break; }
+    if (slot < 0) return;
+    s_cpy(g_cx_name[slot], USERDB64_NAME_MAX, name);
+    s_cpy(g_cx_salt[slot], USERDB64_SALT_MAX, salt_hex ? salt_hex : "");
+    s_cpy(g_cx_sh[slot], USERDB64_CRYPT_MAX, sh ? sh : "");
+}
+static void crypt_drop64(const char* name) {
+    if (!name) return;
+    for (int i = 0; i < USERDB64_MAX_USERS; i++) {
+        if (g_cx_name[i][0] && s_eq(g_cx_name[i], name)) {
+            for (int k = 0; k < USERDB64_CRYPT_MAX; k++) g_cx_sh[i][k] = 0;
+            g_cx_name[i][0] = 0;
+            g_cx_salt[i][0] = 0;
+        }
+    }
+}
+// 明文出现的那一刻调用：派生 $6$ 并存缓存。失败返回 nullptr（调用方如实降级，不编假哈希）。
+static const char* shadow_make64(const User64Entry* e, const char* pw) {
+    if (!e || !e->name[0] || !pw || !pw[0]) return nullptr;
+    char salt[17];
+    shadow_salt64(salt);
+    static char sh[USERDB64_CRYPT_MAX];
+    sh[0] = 0;
+    const int rc = crypt_sha512_64(pw, salt, sh, (int)sizeof(sh));
+    if (rc <= 0 || sh[0] != '$') { sh[0] = 0; return nullptr; }
+    crypt_store64(e->name, e->salt, sh);
+    return crypt_cached64(e->name, e->salt);
+}
+
+// ---- 文本拼接（无 libc）：够用就行的极小 string builder ----
+struct Sb64 {
+    char* o; int cap; int n; int bad;
+    void init(char* buf, int c) { o = buf; cap = c; n = 0; bad = 0; if (c > 0) buf[0] = 0; }
+    void s(const char* t) {
+        if (bad) return;
+        for (int i = 0; t && t[i]; i++) {
+            if (n >= cap - 1) { bad = 1; return; }
+            o[n++] = t[i];
+        }
+        o[n] = 0;
+    }
+    void d(uint32_t v) { char t[12]; u32_str(t, (int)sizeof(t), v); s(t); }
+};
+
+// 行顺序稳定：按 uid 升序（root=0 自然第一），插入排序（稳定、无堆、n ≤ 16）
+static int sorted_idx64(int* idx, int max) {
+    int n = 0;
+    for (int i = 0; i < g_count && n < max; i++) {
+        int k = n;
+        while (k > 0 && g_ent[idx[k - 1]].uid > g_ent[i].uid) { idx[k] = idx[k - 1]; k--; }
+        idx[k] = i;
+        n++;
+    }
+    return n;
+}
+
+// /etc/passwd：name:x:uid:gid:GECOS:home:/bin/sh
+//   GECOS：VimtuOS 的用户表里**没有**真实姓名/GECOS 字段（只有 name/uid/home/avatar/theme/wall…），
+//   所以普通用户统一 "Vimtu User"，root 用 "root"（Linux 侧只拿它当地址簿显示）。
+static int build_passwd64(char* out, int cap) {
+    Sb64 b; b.init(out, cap);
+    int idx[USERDB64_MAX_USERS];
+    const int n = sorted_idx64(idx, USERDB64_MAX_USERS);
+    for (int k = 0; k < n; k++) {
+        const User64Entry* e = &g_ent[idx[k]];
+        b.s(e->name);
+        b.s(":x:");
+        b.d(e->uid);
+        b.s(":");
+        b.d(gid_of64(e));
+        b.s(":");
+        b.s((e->flags & USERDB64_F_ROOT) ? "root" : "Vimtu User");
+        b.s(":");
+        b.s(e->home);
+        b.s(":/bin/sh\n");
+    }
+    return b.bad ? -1 : b.n;
+}
+
+// /etc/shadow：name:$6$<salt16>$<86>:0:0:99999:7:::
+//   没设口令（users.db 里 hash 为空 = 直接登录）-> 哈希字段留空（与 users.db 的语义一致）。
+//   派生不出 $6$ 的人力有不测：写 "!"（账号被禁），并把 unknown 计数交给调用方处置。
+static int build_shadow64(char* out, int cap, int* unknown) {
+    Sb64 b; b.init(out, cap);
+    if (unknown) *unknown = 0;
+    int idx[USERDB64_MAX_USERS];
+    const int n = sorted_idx64(idx, USERDB64_MAX_USERS);
+    for (int k = 0; k < n; k++) {
+        const User64Entry* e = &g_ent[idx[k]];
+        b.s(e->name);
+        b.s(":");
+        if (e->hash[0]) {
+            const char* sh = crypt_cached64(e->name, e->salt);
+            if (sh && sh[0]) b.s(sh);
+            else { b.s("!"); if (unknown) (*unknown)++; }
+        }
+        b.s(":0:0:99999:7:::\n");
+    }
+    return b.bad ? -1 : b.n;
+}
+
+// /etc/group：name:x:<gid>:    （本系统是"每个用户一个主组"口径，gid = uid，root = 0；见 gid_of64）
+static int build_group64(char* out, int cap) {
+    Sb64 b; b.init(out, cap);
+    int idx[USERDB64_MAX_USERS];
+    const int n = sorted_idx64(idx, USERDB64_MAX_USERS);
+    for (int k = 0; k < n; k++) {
+        const User64Entry* e = &g_ent[idx[k]];
+        b.s(e->name);
+        b.s(":x:");
+        b.d(gid_of64(e));
+        b.s(":\n");
+    }
+    return b.bad ? -1 : b.n;
+}
+
+static void sync_failed64(const char* path, int rc) {
+    if (!log_ok64(LOGK_ERR)) return;
+    dbg64_line_begin64();
+    dbg64_str("[USERDB] sync FAILED file=");
+    dbg64_str(path);
+    dbg64_str(" rc=");
+    if (rc < 0) dbg64_str("-");
+    dbg64_dec((uint64_t)(rc < 0 ? -rc : rc));
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+// 幂等写一个镜像文件。chg 的口径 = **与本次开机内上一次写进去的内容逐字节比较**：
+//   相同 -> 一个字节都不写（chg=0）；不同/首次 -> 写 + chmod/chown（chg=1）。
+//   ★ 比较基准是内存里的 prev 缓冲，不是从盘上读回来的内容 —— 守住"只写不读"。
+static int mirror_write64(const char* path, const char* text, int len, uint32_t mode,
+                          char* prev, int prev_cap, int* chg) {
+    if (chg) *chg = 0;
+    if (!path || !text || len <= 0) return -1;
+    if (prev && prev[0] && s_eq(prev, text)) return 0;      // 没变：不写盘
+    const int slot = sys_slot64();
+    if (slot < 0) return -1;
+    (void)vfs64_create_on64(slot, path);                    // 已存在且是文件 = 幂等成功
+    const int rc = vfs64_write_on64(slot, path, text, len);
+    if (rc < 0) return rc;
+    if (vfs64_perm_fields64() == 1) {
+        // shadow 必须 0600（安全含义见 .h/报告）：谁都别想看别人的哈希；旧卷没有字段，做了也没处存。
+        (void)vfs64_chown_on64(slot, path, 0u, 0u);          // root:root
+        (void)vfs64_chmod_on64(slot, path, VFS64_S_IFREG | mode);
+    }
+    if (prev && prev_cap > 0) s_cpy(prev, prev_cap, text);
+    if (chg) *chg = 1;
+    return 0;
+}
+
+// ★ B7 主入口：把 users.db（唯一真源）的当前内容镜像成三个 Linux 账号文件。
+//   幂等：userdb64_save64() 每次成功落盘后都调它一次；内容没变就一个字节都不写。
+//   失败**不许静默**：任何一个文件写失败都打 [USERDB] sync FAILED file=<path> rc=<n>（不 abort）。
+static void passwd_shadow_sync64(void) {
+    const int slot = sys_slot64();
+    if (slot < 0) return;
+    (void)ensure_dir64("/etc");
+
+    static char pw_txt[USERDB64_PASSWD_MAX];
+    static char sh_txt[USERDB64_SHADOW_MAX];
+    static char gr_txt[USERDB64_GROUP_MAX];
+    static char pw_prev[USERDB64_PASSWD_MAX];               // 本次开机内上一次写进去的内容
+    static char sh_prev[USERDB64_SHADOW_MAX];
+    static char gr_prev[USERDB64_GROUP_MAX];
+
+    int idx[USERDB64_MAX_USERS];
+    const int users = sorted_idx64(idx, USERDB64_MAX_USERS);
+    const int pw_n = build_passwd64(pw_txt, (int)sizeof(pw_txt));
+    int unknown = 0;
+    int sh_n = build_shadow64(sh_txt, (int)sizeof(sh_txt), &unknown);
+    const int gr_n = build_group64(gr_txt, (int)sizeof(gr_txt));
+
+    // 派生不出 $6$ 的用户存在、而盘上**已经**有 /etc/shadow（安装期写的或上一次有效 sync 写的）：
+    // 不覆盖它 —— 否则会拿 "!" 把正确的 $6$ 哈希换掉。只 stat 判存在，不读内容。
+    int sh_hold = 0;
+    if (unknown > 0) {
+        uint32_t t = 0, sz = 0;
+        if (vfs64_stat_on64(slot, USERDB64_SHADOW_PATH, &t, &sz) == 0) sh_hold = 1;
+    }
+
+    int chg_p = 0, chg_s = 0, chg_g = 0;
+    int rc_p = -1, rc_s = -1, rc_g = -1;
+    if (pw_n > 0) rc_p = mirror_write64(USERDB64_PASSWD_PATH, pw_txt, pw_n, 0644u,
+                                        pw_prev, (int)sizeof(pw_prev), &chg_p);
+    if (pw_n <= 0 || rc_p < 0) sync_failed64(USERDB64_PASSWD_PATH, pw_n <= 0 ? -1 : rc_p);
+    if (sh_hold) {
+        if (log_ok64(LOGK_CMD)) {
+            dbg64_line_begin64();
+            dbg64_str("[USERDB] sync shadow keep=1 reason=no-plaintext users=");
+            dbg64_dec((uint64_t)unknown);
+            dbg64_str(" (existing ");
+            dbg64_str(USERDB64_SHADOW_PATH);
+            dbg64_str(" preserved; $6$ needs the plaintext, users.db only keeps sha256)\n");
+            dbg64_line_end64();
+        }
+    } else if (sh_n > 0) {
+        rc_s = mirror_write64(USERDB64_SHADOW_PATH, sh_txt, sh_n, 0600u,
+                              sh_prev, (int)sizeof(sh_prev), &chg_s);
+        if (rc_s < 0) sync_failed64(USERDB64_SHADOW_PATH, rc_s);
+    } else {
+        sync_failed64(USERDB64_SHADOW_PATH, -1);
+    }
+    if (gr_n > 0) rc_g = mirror_write64(USERDB64_GROUP_PATH, gr_txt, gr_n, 0644u,
+                                        gr_prev, (int)sizeof(gr_prev), &chg_g);
+    if (gr_n <= 0 || rc_g < 0) sync_failed64(USERDB64_GROUP_PATH, gr_n <= 0 ? -1 : rc_g);
+
+    if (log_ok64(LOGK_CMD)) {
+        dbg64_line_begin64();
+        dbg64_str("[USERDB] sync passwd lines=");
+        dbg64_dec((uint64_t)(pw_n > 0 ? users : 0));
+        dbg64_str(" shadow lines=");
+        dbg64_dec((uint64_t)(sh_hold ? 0 : (sh_n > 0 ? users : 0)));
+        dbg64_str(" group lines=");
+        dbg64_dec((uint64_t)(gr_n > 0 ? users : 0));
+        dbg64_str(" chg=");
+        dbg64_dec((uint64_t)((chg_p || chg_s || chg_g) ? 1 : 0));
+        dbg64_nl();
+        dbg64_line_end64();
+    }
+}
 // ==================== 落盘 / 读取 ====================
 static int db_save64(const char* why) {
     if (sys_slot64() < 0) {
@@ -375,6 +692,9 @@ static int db_save64(const char* why) {
         dbg64_nl();
         dbg64_line_end64();
     }
+    // ★ B7：users.db 落盘成功之后，把三个 Linux 账号文件（**只写镜像**）同步一遍（幂等）。
+    //   放在 save 里而不是散落在 useradd/passwd/userdel：只有一个出口，谁都不会漏。
+    passwd_shadow_sync64();
     g_db_ok = 1;
     g_dirty = 0;
     return 0;
@@ -585,6 +905,8 @@ void userdb64_init64() {
 
     // 6) 落盘（首次建表 / root 补齐 / 目录变化都立即落盘）
     if (g_dirty || !g_db_loaded_from_disk) db_save64(g_db_loaded_from_disk ? "init" : "firstboot");
+    // ★ B7：老卷（users.db 已存在、这一轮不脏）也要把三个只写镜像补齐 —— 幂等，内容没变就不写盘。
+    else passwd_shadow_sync64();
 
     if (log_ok64(LOGK_INIT)) {
         dbg64_line_begin64();
@@ -723,6 +1045,7 @@ int userdb64_set_password64(int idx, const char* pw) {
     if (!pw || !pw[0]) {                       // 清除密码（直接登录）
         e->hash[0] = 0;
         e->salt[0] = 0;
+        crypt_drop64(e->name);                 // ★ B7：清口令 -> shadow 镜像里这条跟着变（哈希字段留空）
         db_save64("passwd-clear");
         if (log_ok64(LOGK_CMD)) {
             dbg64_line_begin64();
@@ -741,6 +1064,11 @@ int userdb64_set_password64(int idx, const char* pw) {
     hex_enc(e->hash, USERDB64_HASH_MAX, h, 32);
     for (int i = 0; i < 32; i++) h[i] = 0;
     for (int i = 0; i < USERDB64_SALT_BYTES; i++) salt[i] = 0;
+    // ★ B7：**明文只在这里出现一次** —— 同一份明文顺手派生 /etc/shadow 要的 $6$（sha512crypt）并缓存。
+    //   users.db 的 SHA-256 × 1000 一个字没动（上面那几行是原样保留的登录链路）；
+    //   这一句只是"把明文再喂给另一个算法"给 Linux 生态用，派生失败就如实降级（sync 里会打 warn）。
+    (void)shadow_make64(e, pw);
+    //   ps：$6$ 的盐**独立**于上面 users.db 的盐（两套哈希各用各的盐，谁也别复用谁的）。
     const int rc = db_save64("passwd");
     if (log_ok64(LOGK_CMD)) {
         dbg64_line_begin64();

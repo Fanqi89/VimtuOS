@@ -85,7 +85,7 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 # ★ 唯一真源护栏（v0.5.8 实测踩过）：这里**只能有一个** VIMTUOS_VERSION 定义。曾经因为编辑
 #   插行把旧版本号留在下面，后定义的 0.5.6 覆盖了 0.5.8 —— 内核串、设置页"关于"、ISO 的
 #   /VERSION 全都跟着错，而且构建照样 EXIT=0。下面这条断言让"多写一行"立刻构建失败。
-VIMTUOS_VERSION="0.13.0"   # ★ v0.13.0：浏览器现代能力三件套（多标签页 / 网页下载 / 键盘死角）+ 内核补 Home/End 键码（KBD_KEY_HOME 0xF6 / KBD_KEY_END 0xF5）+ 地址栏 caret 语义 + Tab 进网页首个输入框 + user/wm 键盘路由收口（只认内核焦点）+ 建卷时预置 /home/vimtu 与 /home/vimtu/Downloads（uid=1000，此前卷里根本没有 /home，浏览器下载必失败）
+VIMTUOS_VERSION="0.13.1"   # ★ v0.13.1：底层 FHS 彻底规范化 + Linux 账号体系。① B1：内核 path_resolve_raw 中间段软链接展开（此前只跟最后一级）+ 宿主打包器 type=3（_rec_name 放行，否则 link 会被后置 packer 静默丢弃）+ /bin /sbin /lib /lib64 四条链接；② B2：九个标准目录（/usr/sbin /usr/local/* /var/log /var/cache /var/tmp /opt）+ /mpy /pexcorpus /Pictures /opt/vpm 迁到 /usr/share/vimtu 与 /var/lib/vpm + 别名表收口成单一真源 tools/vol_alias.py（原来手抄两份且已脱节）；③ B2d/B3：/System -> /usr/share/vimtu、/apps -> /usr/share/applications（含 explorer 与 vfs tree 的 symlink->dir 语义修复）；④ B7：sha512crypt($6$) 真实现（openssl 11 组向量逐字节对拍）+ /etc/passwd|shadow|group 只写镜像双写 + XDG 八件套（运行期/构建期/安装期）+ 安装时按真实分区大小扩容（part_volume_grow64 此前只认 v3/v4/v5，v6 被静默跳过导致装完卷停在 25.66 MiB；同时补 type=3 与 t_ind 的块号重定位）
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，
@@ -133,6 +133,9 @@ SRCS_CORE="kernel/rand64.cpp kernel/flock64.cpp kernel/kernel64.cpp kernel/conso
 #   两份内核都必须在链接行里能解析到它；它只有"配置空间读写 + BAR 解码"这一小块，
 #   安装介质内核里不会被调用（那边没有 ring3），代价 ~1.5 KB。
 SRCS_CORE="$SRCS_CORE kernel/pci64.cpp"
+# ★ v0.13.1 B7：sha512crypt（$6$）。**必须进 SRCS_CORE** —— SRCS_OS 是 "$SRCS_CORE …" 的超集，
+#   所以加这一处两套内核都会编：系统内核（userdb64 写 /etc/shadow）与安装程序内核（setup64 装机时就写）。
+SRCS_CORE="$SRCS_CORE kernel/sha512_64.cpp kernel/crypt_sha512_64.cpp"
 # ★ v0.11.9：kernel/kpti64.cpp = KPTI（共享入口区 + 门重定向 + 双 PML4 配对 + 自检）。
 #   进 SRCS_CORE（两份内核都编）：kernel/x86_64.cpp（也在 CORE）的门安装/出口指针/TSS.rsp0
 #   都要问它；安装介质里它自己按 reason=installer-media 整层不启用（不映射、不改门）。
@@ -958,7 +961,7 @@ echo "      kernel/demo64.cpp -> $BUILD/demo64.o（路径/偏移/长度表；blo
 
 echo "==> 链接两个内核"
 $LD -m elf_x86_64 -o "$BUILD/kernel64.elf"    kernel/linker64.ld "$BUILD"/rand64.o "$BUILD"/kernel64.o "$BUILD"/console64.o "$BUILD"/x86_64.o \
-    "$BUILD"/fb.o "$BUILD"/font.o "$BUILD"/input.o "$BUILD"/input64.o "$BUILD"/mem64.o "$BUILD"/ata64.o "$BUILD"/part64.o "$BUILD"/setup64.o \
+    "$BUILD"/fb.o "$BUILD"/font.o "$BUILD"/input.o "$BUILD"/input64.o "$BUILD"/mem64.o "$BUILD"/ata64.o "$BUILD"/part64.o "$BUILD"/setup64.o "$BUILD"/sha512_64.o "$BUILD"/crypt_sha512_64.o \
     "$BUILD"/fat64.o "$BUILD"/fs64.o "$BUILD"/iso9660_64.o "$BUILD"/drive64.o \
     "$BUILD"/bootx64_efi.o "$BUILD"/uefi64_bin.o \
     "$BUILD"/hwinfo64.o "$BUILD"/acpi64.o "$BUILD"/edid64.o "$BUILD"/sysfs64.o "$BUILD"/vfs64.o "$BUILD"/fd64.o "$BUILD"/usermode64.o "$BUILD"/syscall64.o "$BUILD"/kpti64.o "$BUILD"/sig64.o "$BUILD"/pci64.o \
@@ -982,7 +985,7 @@ $LD -m elf_x86_64 -o "$BUILD/kernel64_os.elf" kernel/linker64.ld "$BUILD/os"/ran
     "$BUILD/os"/terminal64.o "$BUILD/os"/settings64.o "$BUILD/os"/taskmgr64.o "$BUILD/os"/explorer64.o \
     "$BUILD/os"/sysstate64.o "$BUILD/os"/config64.o "$BUILD/os"/session64.o "$BUILD/os"/panic64.o \
     "$BUILD/os"/theme64.o "$BUILD/os"/gfx64.o "$BUILD/os"/img64.o \
-    "$BUILD/os"/locklogin64.o "$BUILD/os"/userdb64.o \
+    "$BUILD/os"/locklogin64.o "$BUILD/os"/userdb64.o "$BUILD/os"/sha512_64.o "$BUILD/os"/crypt_sha512_64.o \
     "$BUILD/os"/wl64.o "$BUILD/os"/drm64.o \
     "$BUILD/os"/startmenu64.o "$BUILD/os"/panels64.o "$BUILD/os"/desktopops64.o "$BUILD/os"/dockmenu64.o \
     "$BUILD/os"/icons64.o "$BUILD/os"/trash64.o "$BUILD/os"/deskdir64.o "$BUILD/os"/iso64.o \
@@ -1069,7 +1072,7 @@ if [ "${VIMTU_BUILD_CR3EXP:-0}" = "1" ] || [ "$1" = "--cr3exp" ]; then
         "$BUILD/os"/terminal64.o "$BUILD/os"/settings64.o "$BUILD/os"/taskmgr64.o "$BUILD/os"/explorer64.o \
         "$BUILD/os"/sysstate64.o "$BUILD/os"/config64.o "$BUILD/os"/session64.o "$BUILD/os"/panic64.o \
         "$BUILD/os"/theme64.o "$BUILD/os"/gfx64.o "$BUILD/os"/img64.o \
-        "$BUILD/os"/locklogin64.o "$BUILD/os"/userdb64.o \
+        "$BUILD/os"/locklogin64.o "$BUILD/os"/userdb64.o "$BUILD/os"/sha512_64.o "$BUILD/os"/crypt_sha512_64.o \
         "$BUILD/os"/startmenu64.o "$BUILD/os"/panels64.o "$BUILD/os"/desktopops64.o "$BUILD/os"/dockmenu64.o \
         "$BUILD/os"/icons64.o "$BUILD/os"/trash64.o "$BUILD/os"/deskdir64.o "$BUILD/os"/iso64.o \
         "$BUILD/os"/preload64.o "$BUILD/os"/update64.o \

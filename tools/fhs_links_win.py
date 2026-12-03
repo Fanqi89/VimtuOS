@@ -13,12 +13,17 @@
     /pexcorpus -> /usr/share/vimtu/pexcorpus （PE 语料）
     /Pictures  -> /usr/share/vimtu/samples   （系统样例图）
     /opt/vpm   -> /var/lib/vpm               （原生包管理器本地仓库 -> FHS 的 /var）
+  ★ v0.13.1 B2d 再追加 2 条（把两个老"系统目录"纳入 FHS 标准树，同样是迁移链接）：
+    /System    -> /usr/share/vimtu           （原系统资源树：icons/fonts/themes 全在里面）
+    /apps      -> /usr/share/applications    （应用快捷方式目录，FHS 的标准落点）
+  合计 4 + 4 + 2 = 10 条。
   两类链接的纪律**不同**：
     * 4 条基础链接撞名（同名 type=1/2/3）= **失败**：真文件/真目录绝不能被链接遮住；
-    * 4 条迁移链接撞名 = **WARN 不失败**，因为那说明"迁移源还没腾空"（本次实测：/mpy、
-      /pexcorpus、/Pictures、/opt/vpm 在盘上仍是装着内容的真目录）。本工具**绝不覆盖**，
-      只把占用情况（inode / 类型）原样打印出来；等对应 packer 把内容写到新路径、旧目录不再
-      产生之后重跑，链接就自然建上了。`--strict` 可把这种 WARN 升级成失败（迁移完成后给 CI 用）。
+    * 6 条迁移链接撞名 = **WARN 不失败**，因为那说明"迁移源还没腾空"（本次实测：/mpy、
+      /pexcorpus、/Pictures、/opt/vpm 在盘上仍是装着内容的真目录；/System /apps 是老盘上的真目录）。
+      本工具**绝不覆盖**，只把占用情况（inode / 类型）原样打印出来；等对应 packer 把内容写到
+      新路径、旧目录不再产生之后重跑，链接就自然建上了。
+      `--strict` 可把这种 WARN 升级成失败（迁移完成后给 CI 用）。
   本工具只造**链接**：不建、不改任何现有目录（/usr/sbin 等 8 个目录由 tools/fhs_dirs_win.py 建，
   这里对"目标目录还没建"只打 WARN）。
 
@@ -34,9 +39,9 @@
      这套解析路径，不复用写入时的对象），逐条打印 ok=1，任一不符退出码 1。
 
 用法：
-    py -3 tools/fhs_links_win.py                       # 默认 --disk build64/sysdisk.img（8 个链接）
+    py -3 tools/fhs_links_win.py                       # 默认 --disk build64/sysdisk.img（10 个链接）
     py -3 tools/fhs_links_win.py --only /bin           # 只造 /bin -> /usr/bin
-    py -3 tools/fhs_links_win.py --only /Pictures      # 迁移链接也能单独打（--only 对 8 条都生效）
+    py -3 tools/fhs_links_win.py --only /System        # 迁移链接也能单独打（--only 对 10 条都生效）
     py -3 tools/fhs_links_win.py --vol-lba 32584       # 覆盖 MBR 自动探测
     py -3 tools/fhs_links_win.py --strict              # 迁移源仍被占用时按失败处理（默认只 WARN）
 退出码：0 = 该打的都到位（WARN 不算失败：目标目录未建 / 迁移源未腾空）；
@@ -72,6 +77,9 @@ MIGRATION_LINKS = (
     ("/pexcorpus", "/usr/share/vimtu/pexcorpus", "PE 语料"),
     ("/Pictures",  "/usr/share/vimtu/samples",   "系统样例图"),
     ("/opt/vpm",   "/var/lib/vpm",               "原生包管理器本地仓库 -> FHS 的 /var"),
+    # ---- ★ v0.13.1 B2d：两个"系统目录"纳入 FHS 标准树（同样只 WARN 不覆盖）----
+    ("/System",    "/usr/share/vimtu",            "系统资源树（icons/fonts/themes）-> FHS 的 /usr/share"),
+    ("/apps",      "/usr/share/applications",     "应用快捷方式 -> FHS 的 /usr/share/applications"),
 )
 
 DEFAULT_LINKS = FHS_LINKS + tuple((p, t) for p, t, _ in MIGRATION_LINKS)
@@ -222,7 +230,7 @@ def main():
     ap.add_argument("--disk", default=os.path.join(ROOT, "build64", "sysdisk.img"),
                     help="完整盘镜像（MBR + 主分区 = VimtuFS2 卷）；默认 build64/sysdisk.img")
     ap.add_argument("--only", action="append", default=None,
-                    help="只处理指定链接（可重复；默认全部 8 条）")
+                    help="只处理指定链接（可重复；默认全部 10 条）")
     ap.add_argument("--vol-lba", type=int, default=None,
                     help="覆盖 MBR 自动探测的主分区起始 LBA")
     ap.add_argument("--strict", action="store_true",

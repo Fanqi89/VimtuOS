@@ -112,7 +112,13 @@ def read_vol(img_path):
 
 
 def _subdir(TP, vol, inodes, path):
-    """按路径逐级找目录 inode；找不到返回 None。path 形如 '/System/themes/wallpapers'。"""
+    """按路径逐级找目录 inode；找不到返回 None。path 形如 '/System/themes/wallpapers'。
+
+    ★ v0.13.1 B2d：**先过别名表再下钻**。/System 整棵树已经搬到 /usr/share/vimtu
+    （别名是唯一真源 `tools/vol_alias.py`），硬编码老路径在这里会一律落空 ——
+    这一行让本文件所有 `_subdir(..., "/System/...")` 调用点自动跟上迁移，不用逐个改字面。
+    """
+    path = TP.alias_vol_path(path)
     ino = 0
     for seg in [s for s in path.split("/") if s]:
         hit = None

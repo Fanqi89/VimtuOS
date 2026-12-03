@@ -22,6 +22,11 @@
 #include "debug64.h"
 #include "vfs64.h"      // 安装收尾：把 /etc/user.conf 写进**目标盘的卷**（挂临时卷槽再写，不动分区逻辑）
 #include "userconf64.h"  // /etc/user.conf 的文本生成 + 口令加盐哈希（与登录侧共用同一份实现）
+#include "rand64.h"      // ★ B7：/etc/shadow 的 $6$ 盐用 CSPRNG（不要用 sha256_64.h 里 rdtsc+xorshift 的旧盐）
+
+// ★ B7：sha512crypt（$6$）的实现不在本文件（kernel/crypt_sha512_64.cpp）。
+//   按契约 extern 声明，链接期才需要它：成功返回写入字符数（不含 NUL），out 形如 "$6$<salt>$<86>"；失败 -1。
+extern int crypt_sha512_64(const char* password, const char* salt, char* out, int cap);
 // ==================== 调色板（对齐 Win10 安装程序）====================
 static const uint32_t C_BG      = 0xFF00549E;   // 深蓝背景 rgb(0,84,158)
 static const uint32_t C_BAR     = 0xFF003E78;   // 顶部标题条 rgb(0,62,120)
@@ -1272,6 +1277,135 @@ static void install_begin(int drive, int part_index) {
 //   三件套（宏内核里"按槽操作"的那一族：调用期间临时切到该槽、返回前切回、身份按 root）。
 //   自己再写一套"分配块 + 更新位图 + 写 inode + 算 CRC"的离线写入器属于重复实现、且极易与
 //   内核侧口径漂移 —— 这里坚决复用，也不碰任何分区/克隆逻辑。
+// ==================== ★ B7：安装期写 Linux 账号三件套（/etc/passwd、/etc/shadow、/etc/group）====================
+// 为什么必须在**安装期**写，而不是等首次开机由内核补（kernel/userdb64.cpp 的 passwd_shadow_sync64）：
+//   * 首次开机时 users.db 是空的，内核只能从 /etc/user.conf 搬那对 SHA-256（salt/hash）过去；
+//     而 /etc/shadow 要的是 $6$（sha512crypt），$6$ **必须拿明文算** —— 那一刻明文早就被抹掉了
+//     （本函数算完 users.db 的哈希就把 g_st.user_pw 清零）。
+//   * 所以"装的盘插到别的机器上、还没第一次开机之前这三个文件就该是对的"这条要求，只能安装期满足。
+// 口径与 kernel/userdb64.cpp 的 passwd_shadow_sync64() 逐字一致：
+//   同样的字段、同样的行序（root 第一行、向导用户 uid=1000 第二行）、末尾都有换行、
+//   权限 passwd/group 0644 root:root、shadow **0600** root:root（0600 是安全要求：口令哈希不能被任何
+//   非 root 会话读到，尤其本系统的日志/浏览器都跑在 uid=1000）。
+//   ★ 盐：用 kernel/rand64.h 的 CSPRNG（v0.12.3）取 16 字节 %64 映射到 "./0-9A-Za-z"
+//     （256 % 64 == 0，这一步无偏）；**不要**用 sha256_64.h 里 rdtsc + xorshift 那套旧盐。
+//   ★ 这个字符集在 kernel/userdb64.cpp 里也有一份（静态常量）。两份必须一致，改一处就要改两处
+//     （没有共享头文件可放：userdb64.cpp 只进系统内核，本文件只进安装程序内核）。
+static const char kAcctB64Set64[65] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+// 写一个账号文件：create（已存在幂等）-> write -> chown root:root -> chmod。失败如实打 rc。
+static int acct_write64(int slot, const char* path, const char* txt, int n, uint32_t mode, const char* mode_str) {
+    (void)vfs64_mkdir_on64(slot, "/etc");                  // 父目录在（user.conf 那步建过，这里幂等兜底）
+    (void)vfs64_create_on64(slot, path);                    // 已存在且是文件 = 幂等成功
+    const int wr = (n > 0) ? vfs64_write_on64(slot, path, txt, n) : -1;
+    const int cw = vfs64_chown_on64(slot, path, 0u, 0u);    // root:root（旧卷无字段时是 -1，无害）
+    const int md = vfs64_chmod_on64(slot, path, VFS64_S_IFREG | mode);
+    dbg64_line_begin64();
+    dbg64_str("[SETUP] acct write path=");
+    dbg64_str(path);
+    dbg64_str(" bytes=");
+    dbg64_dec((uint64_t)(n > 0 ? n : 0));
+    dbg64_str(" owner=0:0 mode=");
+    dbg64_str(mode_str);
+    dbg64_str(" chown=");
+    dbg64_dec((uint64_t)(cw == 0 ? 0 : 1));
+    dbg64_str(" chmod=");
+    dbg64_dec((uint64_t)(md == 0 ? 0 : 1));
+    dbg64_str(" write=");
+    dbg64_dec((uint64_t)wr);
+    dbg64_str(" rc=");
+    dbg64_dec((uint64_t)(wr >= 0 ? 0 : 1));
+    dbg64_nl();
+    dbg64_line_end64();
+    return wr;
+}
+
+// name = 向导里的用户名；pw = **明文**（调用方保证用完即抹）。pw 为空 = users.db 里"没设口令"。
+static void install_write_account_files64(int slot, const char* name, const char* pw) {
+    // 1) 用户名/主目录（与 userdb64 的 set_home64 同口径：/home/<name>；非法名回落 vimtu）
+    char uname[USERCONF64_USER_MAX + 1];
+    uc_cpy64(uname, (int)sizeof(uname), (name && uc_name_ok64(name)) ? name : "vimtu");
+    char home[USERCONF64_USER_MAX + 8];
+    home[0] = 0;
+    int hp = uc_put64(home, (int)sizeof(home), 0, "/home/");
+    if (hp > 0) hp = uc_put64(home, (int)sizeof(home), hp, uname);
+    if (hp < 0) uc_cpy64(home, (int)sizeof(home), "/home/vimtu");
+
+    // 2) $6$：**两个用户各用各的盐**（同一份明文派生两串哈希；不是复用同一串）。
+    //    明文只在这一刻用一次，算完由调用方把 pw 抹掉。
+    char salt_u[17], salt_r[17];
+    uint8_t rb[16];
+    rand64_bytes64(rb, (uint32_t)sizeof(rb));
+    for (int i = 0; i < 16; i++) salt_u[i] = kAcctB64Set64[(int)(rb[i] % 64u)];
+    salt_u[16] = 0;
+    rand64_bytes64(rb, (uint32_t)sizeof(rb));
+    for (int i = 0; i < 16; i++) salt_r[i] = kAcctB64Set64[(int)(rb[i] % 64u)];
+    salt_r[16] = 0;
+    for (int i = 0; i < (int)sizeof(rb); i++) rb[i] = 0;
+    char sh_u[128], sh_r[128];
+    sh_u[0] = 0;
+    sh_r[0] = 0;
+    if (pw && pw[0]) {
+        (void)crypt_sha512_64(pw, salt_u, sh_u, (int)sizeof(sh_u));
+        (void)crypt_sha512_64(pw, salt_r, sh_r, (int)sizeof(sh_r));
+    }
+    const int sh_ok = (sh_u[0] == '$' && sh_r[0] == '$') ? 1 : 0;
+    const char* fld_user = sh_ok ? sh_u : (pw && pw[0] ? "!" : "");   // 空字段 = 无需口令（同 users.db 语义）
+    const char* fld_root = sh_ok ? sh_r : (pw && pw[0] ? "!" : "");
+
+    // 3) /etc/passwd（0644）：name:x:uid:gid:GECOS:home:/bin/sh
+    //    GECOS：用户表里没有真实姓名字段 -> root 用 "root"，普通用户用 "Vimtu User"。
+    char pw_txt[512];
+    int at = uc_put64(pw_txt, (int)sizeof(pw_txt), 0, "root:x:0:0:root:/root:/bin/sh\n");
+    if (at >= 0) at = uc_put64(pw_txt, (int)sizeof(pw_txt), at, uname);
+    if (at >= 0) at = uc_put64(pw_txt, (int)sizeof(pw_txt), at, ":x:1000:1000:Vimtu User:");
+    if (at >= 0) at = uc_put64(pw_txt, (int)sizeof(pw_txt), at, home);
+    if (at >= 0) at = uc_put64(pw_txt, (int)sizeof(pw_txt), at, ":/bin/sh\n");
+    const int rc_pw = acct_write64(slot, "/etc/passwd", pw_txt, at, 0644u, "0644");
+
+    // 4) /etc/shadow（0600）：name:$6$salt$hash:0:0:99999:7:::
+    //    root 这一行：用户表里 root 没有独立口令，安装期能拿到的明文只有向导用户那一个 ——
+    //    按"装机管理员口令 = root 口令"的通行口径，用**同一份明文 + 独立盐**派生（绝不是复用同一串哈希）。
+    //    向导没设口令（pass_set=0）时两边都留空字段（= 无需口令），与 users.db 的语义一致。
+    //    $6$ 派生失败时写 "!"（账号禁用），并在下面一行如实打 warn —— 绝不编一个假哈希。
+    char sh_txt[512];
+    at = uc_put64(sh_txt, (int)sizeof(sh_txt), 0, "root:");
+    if (at >= 0) at = uc_put64(sh_txt, (int)sizeof(sh_txt), at, fld_root);
+    if (at >= 0) at = uc_put64(sh_txt, (int)sizeof(sh_txt), at, ":0:0:99999:7:::\n");
+    if (at >= 0) at = uc_put64(sh_txt, (int)sizeof(sh_txt), at, uname);
+    if (at >= 0) at = uc_put64(sh_txt, (int)sizeof(sh_txt), at, ":");
+    if (at >= 0) at = uc_put64(sh_txt, (int)sizeof(sh_txt), at, fld_user);
+    if (at >= 0) at = uc_put64(sh_txt, (int)sizeof(sh_txt), at, ":0:0:99999:7:::\n");
+    const int rc_sh = acct_write64(slot, "/etc/shadow", sh_txt, at, 0600u, "0600");
+
+    // 5) /etc/group（0644）：name:x:<gid>:（每个用户一个主组，gid = uid；root = 0）
+    char gr_txt[256];
+    at = uc_put64(gr_txt, (int)sizeof(gr_txt), 0, "root:x:0:\n");
+    if (at >= 0) at = uc_put64(gr_txt, (int)sizeof(gr_txt), at, uname);
+    if (at >= 0) at = uc_put64(gr_txt, (int)sizeof(gr_txt), at, ":x:1000:\n");
+    const int rc_gr = acct_write64(slot, "/etc/group", gr_txt, at, 0644u, "0644");
+
+    for (int i = 0; i < (int)sizeof(sh_u); i++) sh_u[i] = 0;
+    for (int i = 0; i < (int)sizeof(sh_r); i++) sh_r[i] = 0;
+    for (int i = 0; i < (int)sizeof(salt_u); i++) salt_u[i] = 0;
+    for (int i = 0; i < (int)sizeof(salt_r); i++) salt_r[i] = 0;
+    dbg64_line_begin64();
+    dbg64_str("[SETUP] acct files user=");
+    dbg64_str(uname);
+    dbg64_str(" home=");
+    dbg64_str(home);
+    dbg64_str(" shadow6=");
+    dbg64_dec((uint64_t)sh_ok);
+    dbg64_str(" rc=");
+    dbg64_dec((uint64_t)((rc_pw >= 0 && rc_sh >= 0 && rc_gr >= 0) ? 0 : 1));
+    dbg64_str(" files=/etc/passwd,/etc/shadow,/etc/group (Linux 格式；内核只写不读)\n");
+    dbg64_line_end64();
+    if (pw && pw[0] && !sh_ok) {
+        dbg64_line_begin64();
+        dbg64_str("[SETUP] acct warn reason=sha512crypt-failed -> /etc/shadow 用 \"!\" 占位（不编假哈希）\n");
+        dbg64_line_end64();
+    }
+}
 static void install_write_user_conf() {
     if (g_st.uc_written) return;
     g_st.uc_written = 1;                       // 只写一次（进度条每帧都会走到收尾分支）
@@ -1291,6 +1425,11 @@ static void install_write_user_conf() {
     const int n = userdb64_userconf_build64(txt, (int)sizeof(txt), g_st.user_name, g_st.user_pw,
                                             tz.zone, tz.off_min, g_st.lang);
     const int pass_set = (g_st.user_pw[0] != 0) ? 1 : 0;   // 抹掉明文前先记下"是否设了口令"
+    // ★ B7：/etc/shadow 的 $6$ 需要**明文**，而下面几行马上就把 g_st.user_pw 抹掉了 —— 先留一份局部拷贝，
+    //   等 /etc/passwd|shadow|group 写完立刻清零。明文不进日志、不进镜像（只变成哈希）。
+    char pw_keep[sizeof(g_st.user_pw)];
+    for (int i = 0; i < (int)sizeof(pw_keep); i++) pw_keep[i] = g_st.user_pw[i];
+    pw_keep[sizeof(pw_keep) - 1] = 0;
     // 明文口令用完立刻从内存里抹掉（它不进日志、不进镜像，只在这里变成哈希）
     for (int i = 0; i < (int)sizeof(g_st.user_pw); i++) g_st.user_pw[i] = 0;
     if (n <= 0) {
@@ -1380,6 +1519,13 @@ static void install_write_user_conf() {
     dbg64_dec((uint64_t)g_st.lang);
     dbg64_str(" (login reads this file at boot)\n");
     dbg64_line_end64();
+
+    // ★ B7：把 Linux 账号三件套也写进目标卷（/etc/passwd、/etc/shadow、/etc/group）。
+    //   为什么在这里：此刻"用户名 + 明文口令"都还在手上（pw_keep），$6$ 只能这一刻算；
+    //   装的盘插到别的机器上、还没第一次开机之前，这三个文件就该是**对的**。
+    //   卷槽用的还是同一个 slot（上一段刚 mount 好、/etc 已建），不重复 mount。
+    install_write_account_files64(slot, g_st.user_name, pw_keep);
+    for (int i = 0; i < (int)sizeof(pw_keep); i++) pw_keep[i] = 0;   // 明文用完立刻抹掉
 }
 static void progress_tick() {
     // 复制阶段：进度由**真实写入的扇区数**驱动（不是按时间假装）

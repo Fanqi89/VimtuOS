@@ -85,6 +85,7 @@ FORBIDDEN = [
     "FAILED mask=",
 ]
 KERNEL_TAGS = (
+    "USERDB",        # ★ v0.13.1 B7：/etc/passwd|shadow|group 镜像与 XDG 打点
     "SYSCALL", "TASK", "TASK64", "WD64", "UI", "TERM", "SH64", "PROC64", "ELF64", "FD64",
     "VFS64", "DRV64", "ICON64", "IMG64", "GUI64", "FONT64", "APP", "LOCK64", "START64",
     "DESK64", "DOCK64", "PANEL64", "VOL", "FAT64", "BIG64", "NET64", "INPUT64", "PRELOAD64",
