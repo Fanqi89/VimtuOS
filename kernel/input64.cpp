@@ -213,6 +213,17 @@ int ev64_current_pid64() {
     return proc64_current_pid64();
 }
 
+
+// ★ v0.14.0：内核代客户端设键盘焦点（新窗口创建时由 wl64 调用，见 input64.h 的说明）。
+//   与 ev64_poll64 的 EV64_FLAG_FOCUS64 走**同一条**状态与打点路径（reason 不同），
+//   所以"焦点表只有一份真源"这条没有被破坏。
+void ev64_focus_set64(int pid, const char* reason) {
+    if (pid <= 0) return;
+    if (g_ev64_focus64 == pid) return;               // 已经是它：不打点（避免每次建窗都刷一行）
+    const int prev = g_ev64_focus64;
+    g_ev64_focus64 = pid;
+    ev64_log_focus64(pid, prev, reason ? reason : "kernel-set");
+}
 void ev64_proc_release64(int pid) {
     if (pid <= 0) return;
     if (g_ev64_capture64 == pid) {

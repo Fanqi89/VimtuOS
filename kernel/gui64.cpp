@@ -31,6 +31,7 @@ static int g_hold_flip_anim = 0;
 #include "virtio_gpu64.h"   // ★ v0.5.5：硬件光标平面（cursor_on / cursor_move）
 #include "font.h"
 #include "input.h"
+#include "input64.h"     // ★ v0.14.0：ev64_focus_set64（appload 装载成功后把键盘焦点交给新应用）
 #include "debug64.h"
 #include "mem_64.h"
 #include "x86_64.h"
@@ -56,6 +57,7 @@ static int g_hold_flip_anim = 0;
 #include "desktopops64.h"     // ★ P5：桌面右键菜单 / 玻璃选择框 / 回收站 / 桌面图标集合
 #include "icons64.h"         // ★ 本批：外置图标包（真图标）—— 内核里不含图标字节，见 icons64.h
 #include "app64.h"            // ★ 应用注册表（/etc/apps.json）+ VAP64 启动器（app_launch_exec64 用）
+#include "notepad64.h"        // ★ v0.14.0：内核内记事本（builtin:notepad → notepad64_new64）
 #include "vfs64.h"            // 启动前读文件头判 ELF/VAP64
 #include "proc64.h"           // 用户应用以**真进程**跑（create + start_elf）
 #include "hda64.h"            // ★ 系统音效：startup/click/error 触发点 + 开机动画之外的既有驱动
@@ -3496,6 +3498,11 @@ void task_sleep64(uint32_t ms);
 #define APPLOAD_Q 4
 static char g_aload_exec[APPLOAD_Q][PROC64_PATH_MAX];
 static char g_aload_via[APPLOAD_Q][APPLOAD_VIA_MAX];
+// ★ v0.14.0：每个队列项再带一个 **arg1**（程序收到的 argv[1]）。为什么：资源管理器双击是
+//   `proc64_start_elf64_argv64(pid, path, av, 2)`（argv[1] = 文件绝对路径），而开始菜单/Dock
+//   只有 exec —— /bin/viewer 没有 argv[1] 就一个窗口都不开（用户报的"点不开"）。这里把
+//   **同一个** argv 通道补进来，装载口径与资源管理器那条完全一致。
+static char g_aload_arg[APPLOAD_Q][PROC64_PATH_MAX];
 static volatile int g_aload_head = 0;      // 哪一条在等（读）
 static volatile int g_aload_tail = 0;      // 下一个空位（写）
 static volatile int g_aload_pending = 0;   // 队列里的条数（持续跟踪，供诊断）
@@ -3508,42 +3515,109 @@ static void appload_copy(char* d, const char* s, int cap) {
     d[i] = 0;
 }
 
+// ==================== ★ v0.14.0：appload 链路的**实机取证**打点 ====================
+// 三行格式**勿改**（tests/clicklaunch64_test.py 与实机取证都按它 grep）：
+//   [APPREG64] launch exec=<exec> via=<via> arg=<arg|-> isolate=<0|1> queued=<0|1> rc=<n>
+//   [APPREG64] appload exec=<exec> pid=<n> kind=<elf|vap|builtin|fail> rc=<n> load_ms=<n> layout=<0|1> size=<bytes>
+//   [APPREG64] appload FAILED exec=<exec> stage=<create|isolate|load> rc=<n> need=<bytes>
+// 为什么要有这三行：/bin/browser 是 2.89 MB 的大映像，"点了没反应"可能是 create 失败 /
+//   isolate 失败 / ELF 装载失败三种完全不同的原因；老打点把 launch 与装载结果挤在同一行，
+//   "这一行没出现"根本分不出是哪一步 —— 现在一步一行。
+// 字段口径（如实，不猜）：
+//   * layout = proc64_isolate64()：1 = 每进程 CR3 的隔离布局生效，0 = 共享地址空间模式。
+//     kernel/elf64.h 里没有"内存布局"查询入口，所以这里不假装给出 ELF 的段布局 —— 装载器自己
+//     的真实口径看它的 `[ELF64] load … size=<n>` 行。
+//   * size / need = 卷上该文件的字节数（vfs64_stat64 的真实值；stat 失败打 0，不猜）。
+//   * rc = 失败码的**绝对值**（内核装载器返回 -1 -> rc=1），只用十进制打印。
+static uint64_t appload_file_bytes64(const char* exec) {
+    Vfs64Info64 info;
+    if (!exec || !exec[0]) return 0;
+    if (vfs64_stat64(exec, &info) != 0) return 0;
+    return (uint64_t)info.size;
+}
+
+static void appload_failed_log64(const char* exec, const char* stage, int rc, uint64_t need) {
+    dbg64_line_begin64();
+    dbg64_str("[APPREG64] appload FAILED exec=");
+    dbg64_str(exec ? exec : "?");
+    dbg64_str(" stage=");
+    dbg64_str(stage);
+    dbg64_str(" rc=");
+    dbg64_dec((uint64_t)(rc < 0 ? -rc : rc));
+    dbg64_str(" need=");
+    dbg64_dec(need);
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
 static void appload_task(void* arg) {
     (void)arg;
     for (;;) {
         if (!g_aload_pending) { task_sleep64(2); continue; }
-        char exec[PROC64_PATH_MAX], via[APPLOAD_VIA_MAX];
+        char exec[PROC64_PATH_MAX];
+        char arg1[PROC64_PATH_MAX];
         const int hd = g_aload_head;
         appload_copy(exec, g_aload_exec[hd], PROC64_PATH_MAX);
-        appload_copy(via, g_aload_via[hd], APPLOAD_VIA_MAX);
+        appload_copy(arg1, g_aload_arg[hd], PROC64_PATH_MAX);
         g_aload_head = (hd + 1) % APPLOAD_Q;
         g_aload_pending--;
+        const uint64_t need = appload_file_bytes64(exec);
         const uint64_t t0 = ticks64();
-        int pid = proc64_create64("app", 0);
-        int rc = -1;
-        if (pid > 0) rc = proc64_start_elf64(pid, exec);
-        if (rc != 0 && pid > 0 && proc64_find64(pid)) proc64_destroy64(pid);
+        // ★ v0.14.0：**结构上对齐资源管理器那条路**（explorer64.cpp 的 exp_spawn64：
+        //   先 proc64_isolate64()，再 create + start_elf_argv64）。为什么装载前要明确判一次：
+        //   proc64_start_elf64_argv64 在共享地址空间模式下是**静默返回 -1**
+        //   （proc64.cpp 的 `if (!g_isolate64) { p64_shared_note64(); return -1; }`），
+        //   以前从 [APPREG64] 这边完全看不出是"没隔离"还是"映像装不上"。
+        if (!proc64_isolate64()) {
+            appload_failed_log64(exec, "isolate", 1, need);
+            continue;
+        }
+        const int pid = proc64_create64("app", 0);
+        if (pid <= 0) {
+            appload_failed_log64(exec, "create", 1, need);
+            continue;
+        }
+        int rc;
+        if (arg1[0]) {                                  // ★ 带 argv：与资源管理器同一装载口径
+            const char* av[2];
+            av[0] = exec;
+            av[1] = arg1;
+            rc = proc64_start_elf64_argv64(pid, exec, av, 2u);
+        } else {
+            rc = proc64_start_elf64(pid, exec);         // 老路：argc=1（argv={exec,nullptr}）
+        }
+        if (rc != 0) {
+            if (proc64_find64(pid)) proc64_destroy64(pid);
+            appload_failed_log64(exec, "load", rc, need);
+            continue;
+        }
+        // ★ v0.14.0：**装载成功即把键盘焦点交给这个新应用**。
+        //   为什么在这里而不是"每个 surface 创建时"：一开始在 wl64 的 surface create 里设，
+        //   结果是**合成器/后台服务**建窗也会抢焦点，焦点来回跳，实测 `version64_test` 直接
+        //   "起桌面超时"、`viewer64_test` 掉到 126/134。加载器这条路径只对**用户刚点的那个应用**
+        //   生效，语义正好是"新开的窗口拿键盘"，也不会碰内核/合成器的窗口。
+        //   （对应缺陷：焦点原本只有"鼠标按下命中客户窗口"和"客户端自己 poll(FOCUS)"两条路，
+        //     `/bin/browser` 从开始菜单起来后只有 surface create、没有 focus 行，用户打字没反应。）
+        ev64_focus_set64(pid, "appload");
         const uint64_t dt = (ticks64() - t0) * (uint64_t)TICK_MS_64;
         dbg64_line_begin64();
-        dbg64_str("[APPREG64] launch exec=");
+        dbg64_str("[APPREG64] appload exec=");
         dbg64_str(exec);
-        dbg64_str(" via=");
-        dbg64_str(via);
-        dbg64_str(" kind=elf pid=");
-        dbg64_dec((uint64_t)(pid > 0 ? pid : 0));
-        dbg64_str(" rc=");
-        dbg64_dec((uint64_t)(rc == 0 ? 0 : 1));
-        dbg64_str(rc == 0 ? " load_ms=" : " FAILED load_ms=");
+        dbg64_str(" pid=");
+        dbg64_dec((uint64_t)pid);
+        dbg64_str(" kind=elf rc=0 load_ms=");
         dbg64_dec(dt);
-        dbg64_str(" lookup_hits=");
-        dbg64_dec((uint64_t)vfs64_lookup_cache_hits64());
-        dbg64_str(" (appload task; GUI frame not blocked)");
+        dbg64_str(" layout=");
+        dbg64_dec((uint64_t)(proc64_isolate64() ? 1 : 0));
+        dbg64_str(" size=");
+        dbg64_dec(need);
         dbg64_nl();
         dbg64_line_end64();
     }
 }
 
-static void appload_push(const char* exec, const char* via) {
+// 返回 1 = 已入队（appload 任务会去装载）；0 = 队满被丢（已打 DROPPED，不假装成功）
+static int appload_push(const char* exec, const char* arg1, const char* via) {
     // 队满（已有 APPLOAD_Q 条在等）：如实打 DROPPED，不假装成功
     if (g_aload_pending >= APPLOAD_Q) {
         dbg64_line_begin64();
@@ -3555,18 +3629,47 @@ static void appload_push(const char* exec, const char* via) {
         dbg64_dec((uint64_t)g_aload_pending);
         dbg64_nl();
         dbg64_line_end64();
-        return;
+        return 0;
     }
     const int tl = g_aload_tail;
     appload_copy(g_aload_exec[tl], exec, PROC64_PATH_MAX);
+    appload_copy(g_aload_arg[tl], (arg1 && arg1[0]) ? arg1 : "", PROC64_PATH_MAX);
     appload_copy(g_aload_via[tl], via ? via : "-", APPLOAD_VIA_MAX);
     g_aload_tail = (tl + 1) % APPLOAD_Q;
     g_aload_pending++;
     if (g_aload_task < 0) g_aload_task = task_create64("appload", appload_task, nullptr);
+    return 1;
 }
 
-int app_launch_exec64(const char* exec, const char* via) {
+// launch 行（格式勿改）。rc 口径：0 = 成功/已受理，非 0 = 失败（打印绝对值）。
+static void applaunch_log64(const char* exec, const char* via, const char* arg,
+                            int isolate, int queued, int rc) {
+    dbg64_line_begin64();
+    dbg64_str("[APPREG64] launch exec=");
+    dbg64_str(exec ? exec : "?");
+    dbg64_str(" via=");
+    dbg64_str(via ? via : "-");
+    dbg64_str(" arg=");
+    dbg64_str((arg && arg[0]) ? arg : "-");
+    dbg64_str(" isolate=");
+    dbg64_dec((uint64_t)(isolate ? 1 : 0));
+    dbg64_str(" queued=");
+    dbg64_dec((uint64_t)(queued ? 1 : 0));
+    dbg64_str(" rc=");
+    dbg64_dec((uint64_t)(rc < 0 ? -rc : rc));
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+// ★ v0.14.0：**带 argv 的注册表启动入口**（老 app_launch_exec64 = 只带 1 个参数的薄壳，见下）。
+// 缺陷背景（用户报"从开始菜单点不开图片查看器/浏览器"，资源管理器双击却可以）：
+//   资源管理器走 exp_spawn64 -> proc64_start_elf64_argv64(pid, path, av, 2)，argv[1] =
+//   被双击文件的绝对路径；开始菜单/Dock/桌面图标这条只有 exec，于是 /bin/viewer 拿到
+//   argc=1 -> user/viewer/viewer.c 老代码直接 `done frames=0 reason=error` 退出（窗口都不开）。
+//   arg1 就是把那条 argv 通道搬进注册表入口；传 nullptr = 与老行为逐字一致。
+int app_launch_exec_argv64(const char* exec, const char* arg1, const char* via) {
     const char* v = via ? via : "-";
+    const char* a = (arg1 && arg1[0]) ? arg1 : "";
     if (!exec || !exec[0]) return -1;
     if (exec[0] != '/') {                                   // builtin:<短名>
         const char* name = exec;
@@ -3581,17 +3684,9 @@ int app_launch_exec64(const char* exec, const char* via) {
         else if (la_eq64(name, "monitor"))  app_monitor_open64();
         else if (la_eq64(name, "about"))    app_about_open64();
         else if (la_eq64(name, "recycle"))  app_recycle_open64();
-        else { rc = -1; }
-        dbg64_line_begin64();
-        dbg64_str("[APPREG64] launch exec=");
-        dbg64_str(exec);
-        dbg64_str(" via=");
-        dbg64_str(v);
-        dbg64_str(" kind=window rc=");
-        dbg64_dec((uint64_t)(rc < 0 ? 1 : 0));
-        dbg64_str(rc < 0 ? " (unknown builtin)" : "");
-        dbg64_nl();
-        dbg64_line_end64();
+        else if (la_eq64(name, "recycle"))  app_recycle_open64();
+        else if (la_eq64(name, "notepad"))  (void)notepad64_new64();   // ★ v0.14.0：记事本
+        applaunch_log64(exec, v, a, 0, 0, rc);              // 内置窗口：不隔离、不入队
         return rc;
     }
     // 卷里的程序：按**文件头魔数**分派（与 app64_run_any64 同口径）
@@ -3604,45 +3699,45 @@ int app_launch_exec64(const char* exec, const char* via) {
         dbg64_str(v);
         dbg64_str(" reason=read\n");
         dbg64_line_end64();
+        applaunch_log64(exec, v, a, 0, 0, -1);
         return -1;
     }
     const int is_elf  = (head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F');
     const int is_vap  = (head[0] == 'V' && head[1] == 'A' && head[2] == 'P' && head[3] == '6' &&
                          head[4] == '4' && head[5] == 0 && head[6] == 0 && head[7] == 0);
-    if (is_elf && proc64_isolate64()) {                     // 真进程：**交给 appload 内核任务**，GUI 帧不阻塞
-        appload_push(exec, v);
-        dbg64_line_begin64();
-        dbg64_str("[APPREG64] launch exec=");
-        dbg64_str(exec);
-        dbg64_str(" via=");
-        dbg64_str(v);
-        dbg64_str(" kind=elf queued=1 (appload task; GUI frame not blocked)");
-        dbg64_nl();
-        dbg64_line_end64();
-        return 0;
+    if (is_elf) {
+        const int iso = proc64_isolate64() ? 1 : 0;
+        if (iso) {                                          // 真进程：**交给 appload 内核任务**，GUI 帧不阻塞
+            const int q = appload_push(exec, a, v);
+            applaunch_log64(exec, v, a, 1, q, q ? 0 : -1);
+            return q ? 0 : -1;                              // 队满被丢 = 如实失败，不假装成功
+        }
+        // 共享地址空间模式（UEFI 固件页表）：没有每进程 CR3，起不了真进程 —— 退回老的同步
+        // 共享模式装载（与 v0.13 行为一致），如实标 isolate=0 queued=0。
+        const int rc = app64_run_any64(exec);
+        applaunch_log64(exec, v, a, 0, 0, rc);
+        return rc;
     }
-    const int rc = (is_elf || is_vap) ? app64_run_any64(exec) : -1;
-    if (!is_elf && !is_vap) {
-        dbg64_line_begin64();
-        dbg64_str("[APPREG64] launch FAILED exec=");
-        dbg64_str(exec);
-        dbg64_str(" via=");
-        dbg64_str(v);
-        dbg64_str(" reason=format\n");
-        dbg64_line_end64();
-        return -1;
+    if (is_vap) {                                           // VAP64：平铺代码段，同步跑完
+        const int rc = app64_run_any64(exec);
+        applaunch_log64(exec, v, a, 0, 0, rc);
+        return rc;
     }
     dbg64_line_begin64();
-    dbg64_str("[APPREG64] launch exec=");
+    dbg64_str("[APPREG64] launch FAILED exec=");
     dbg64_str(exec);
     dbg64_str(" via=");
     dbg64_str(v);
-    dbg64_str(is_elf ? " kind=elf" : " kind=vap64");
-    dbg64_str(" rc=");
-    dbg64_dec((uint64_t)(rc == 0 ? 0 : 1));
-    dbg64_str(" (shared-address-space mode; synchronous)\n");
+    dbg64_str(" reason=format\n");
     dbg64_line_end64();
-    return rc;
+    applaunch_log64(exec, v, a, 0, 0, -1);
+    return -1;
+}
+
+// 老入口 = **薄壳**：既有调用点（开始菜单 / Dock / 桌面双击 / 桌面右键菜单）一行不改，
+// 行为与 v0.13 逐字一致（arg1 = nullptr -> argc=1）。
+int app_launch_exec64(const char* exec, const char* via) {
+    return app_launch_exec_argv64(exec, nullptr, via);
 }
 // ★ v0.11.1：拖拽落点判定要问"光标下有没有窗口"（桌面 = 没有）。win_at 是本文件的静态命中测试，
 //   这里只做一次薄封装（不改变任何既有分发逻辑）。

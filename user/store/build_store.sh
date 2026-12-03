@@ -90,7 +90,7 @@ $LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/store/vpkg64.ld \
 #   ★ font64.c **必须开 SSE**（stb_truetype 是浮点代码，其余文件一律 -mno-sse*）。
 $CC $CFLAGS_COMMON -msse -msse2 -Os -c user/lib/font64.c -o "$OBJ/font64.c.o"
 $CC $CFLAGS_COMMON $CFLAGS_NOSSE -Os -c user/lib/wl.c -o "$OBJ/wl.o"
-STORE_SRC="user/store/st_draw.c user/store/st_json.c user/store/st_model.c \
+STORE_SRC="user/store/st_draw.c user/store/st_json.c user/store/st_db.c user/store/st_model.c \
  user/store/st_vpm.c user/store/st_ui.c user/store/st_input.c user/store/st_task.c \
  user/store/store_main.c"
 STORE_OBJS=""

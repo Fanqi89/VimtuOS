@@ -4,16 +4,20 @@
  * 因为它是本项目最容易踩的坑）：构建一律 -fno-zero-initialized-in-bss。
  *   静态数组要么落进 .data（跟着 ELF 文件走，直接撞 96 KiB 的二进制上限），
  *   要么落进 .bss（p_memsz 涨 3 MB 以上，装载器按 memsz 建映像，老装载区 64 KiB 直接拒）。
- * 所以：g_files / g_index / g_db / g_src / 两个池**全部** vp_map() 出来，
+ * 所以：g_files / g_db / g_src / 两个池**全部**在这里 vp_map() 出来，
  * 只在 .data 里留指针（8 B）与几个标量。
+ * ★ v0.14.0：g_index **不在本文件映射** —— 索引正文落盘（user/vpm/vp_idx.h），
+ *   需要整表时按实际条数 vp_map（vp_idx_load_all / vp_index_load_full），容量在 g_index_cap。
  *
- * 谁调：vpm_main 开头一次。**没调就写 g_index[] 是空指针解引用**，直接页错误。
+ * 谁调：vpm_main 开头一次。**没调**就用 g_files/g_db/g_src/两个池是空指针解引用，直接页错误；
+ *   g_index 还要额外过一次装载函数（否则 g_index == 0、g_index_cap == 0）。
  */
 #include "vpm.h"
 
 /* 两个池（小结构体，标量，留在 .data 无所谓：24 B / 24 B） */
 struct VpPool g_pool;
 struct VpInts g_ints;
+int  g_index_cap;
 
 /* 大表：全是指针，内容在 mmap 区 */
 struct VpFile*   g_files;
@@ -89,17 +93,20 @@ int vp_global_init(void) {
     if (rc != VP_OK) return rc;
     g_files = (struct VpFile*)hole;
 
-    /* ④ 索引表 */
+    /* ④ 索引表：★ v0.14.0 **不再在这里映射**。
+     *   索引正文落盘在 /var/lib/vpm/index/vpm.db（格式真源 user/vpm/vp_idx.h），
+     *   内存里只留"一页"就够；install/list 需要整表时由 vp_idx_load_all() /
+     *   vp_index_load_full() 按**实际条数** vp_map，容量写进 g_index_cap。
+     *   把 4096 条定长表换成"按需精确映射"就是这次废除 5000 条硬上限的落点。 */
     g_index = 0;
     g_nindex = 0;
-    rc = gp_map_table(&hole, (long)VP_MAX_PKGS * (long)sizeof(struct VpPkg), "index");
-    if (rc != VP_OK) return rc;
-    g_index = (struct VpPkg*)hole;
+    g_index_cap = 0;
 
-    /* ⑤ 已装库表 */
+    /* ⑤ 已装库表（本轮不动：仍是 VP_MAX_DB=4096 的定长表，
+     *    已装库与落盘清单的落盘改造不在这一轮范围） */
     g_db = 0;
     g_ndb = 0;
-    rc = gp_map_table(&hole, (long)VP_MAX_PKGS * (long)sizeof(struct VpInst), "db");
+    rc = gp_map_table(&hole, (long)VP_MAX_DB * (long)sizeof(struct VpInst), "db");
     if (rc != VP_OK) return rc;
     g_db = (struct VpInst*)hole;
 

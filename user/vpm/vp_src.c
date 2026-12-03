@@ -15,6 +15,7 @@
  */
 
 #include "vpm.h"
+#include "vp_idx.h"      /* ★ v0.14.0：落盘索引的格式真源（update 写、install 读都只认它） */
 
 #define VP_SRC_CFG_MAX  (16 * 1024)               /* sources.list 读入上限：超了就是配置错，绝不截断 */
 #define VP_SRC_PKGS_MAX (VP_LIST_READ_MAX + 8)    /* +8：留 NUL 与"续行改写成空格"的余量 */
@@ -117,18 +118,51 @@ static int count_pkgs(const char* buf, int len)
     return n;
 }
 
-/* 原子落盘：写 .tmp -> rename；不支持 rename 就退化成直接覆盖（内容仍逐字节一致） */
+/* 原子落盘 lists：写 .tmp -> rename；**rename 失败要 unlink 目标再 rename**，不是就地覆盖。
+ *
+ * ★ v0.14.0 实测根因（P2 三源全 mode=failed reason=write）：
+ *   ring3 的 rename(82) **不覆盖已存在目标**（kernel/syscall64.cpp:2131 明确 -EEXIST），
+ *   而发行版/夹具里的 `lists/<name>.Packages` 可能是 root:0644 预置的；此时：
+ *     · 就地覆盖写（O_TRUNC 打开）→ 非 root 会话 **EACCES**；
+ *     · unlink(dst) + rename(tmp→dst) → 只需**目录**写权限（/var/lib/vpm/lists 是 0777）→ 成功。
+ *   旧实现 rename 失败后直接 `vp_write_file(path,…)` 就地覆盖，于是"文件在、属主是 root"
+ *   这一种完全正常的情形永远更新不了 lists。现在按上面第二条路走，最后才退化成就地写。
+ *
+ * raw_rc 回传**原始负 errno**（0 = 不是系统调用错）：调用方据此把失败拆成
+ * space/eacces/io —— 查不出根因的失败等于没证据。 */
 static int write_lists_atomic(const char* path, const char* tmp,
-                              const unsigned char* buf, int len)
+                              const unsigned char* buf, int len, int* raw_rc)
 {
-    int rc = vp_write_file(tmp, buf, len);
+    int rc;
+    if (raw_rc) *raw_rc = 0;
+    rc = vp_write_file(tmp, buf, len);
     if (rc == 0) {
         if (vp_rename(tmp, path) == 0) return VP_OK;
-        vp_unlink(tmp);   /* rename 不可用（跨卷/老 FS）-> 退化 */
+        (void)vp_unlink(path);          /* 目标已存在：删掉再 rename（目录可写就够了） */
+        if (vp_rename(tmp, path) == 0) return VP_OK;
+        (void)vp_unlink(tmp);
     }
+    /* 退化：rename 完全不可用的老 FS 才走到这里（此时就地覆盖是唯一选择） */
     rc = vp_write_file(path, buf, len);
-    if (rc != 0) return VP_E_IO;
+    if (rc != 0) {
+        if (raw_rc) *raw_rc = rc;
+        return VP_E_IO;
+    }
     return VP_OK;
+}
+
+/* 写盘失败的原始码 -> 可分辨的 reason（查不出根因等于没证据）：
+ *   space  = ENOSPC(-28) 卷满（P1..P3 的 2 MiB 空闲就是这么被撞穿的）
+ *   eacces = EACCES(-13) 没权限（典型：root:0644 预置文件 + 非 root 会话）
+ *   erofs  = EROFS(-30)  只读卷
+ *   io     = 其它 */
+static const char* write_reason(int rc)
+{
+    if (rc == -28) return "space";
+    if (rc == -13) return "eacces";
+    if (rc == -30) return "erofs";
+    if (rc == -5)  return "io";
+    return "io";
 }
 
 /* ------------------------------------------------------------------ sources.list */
@@ -404,11 +438,175 @@ int vp_sources_show(void)
 }
 
 /* ------------------------------------------------------------------ update */
+/* ==================== ★ v0.14.0：每源标记文件 lists/<name>.mark ====================
+ * 为什么必须有它：判断"这次该走全量还是条件请求"不能靠猜，也不能靠"lists 文件时间戳"
+ * （本内核的 stat 只给 size，没有可信的 mtime）。所以把**上次成功时服务端给的验证器**
+ * （ETag / Last-Modified）和内容 sha256 落成一份 7 行纯文本，下次原样回带。
+ * 字段（key=value，一行一条，缺项=空）：
+ *   name= / url= / etag= / lastmod= / sha256= / bytes= / at= / mode=full|unchanged|delta|failed
+ * 判据（与方案 §5 逐条对应）：
+ *   ① 标记不存在 -> full；② 标记里的 url 与 sources.list 不一致 -> full；
+ *   ③ 上次 mode=failed -> full；④ install/remove 之后（vp_index_marks_drop 删标记）-> full；
+ *   ⑤ 索引文件不存在/损坏 -> full。
+ *   以上都不成立 -> 有 etag 发 If-None-Match，否则有 lastmod 发 If-Modified-Since，
+ *   两者都没有 -> 照发普通 GET 并**如实**打 mode=full reason=no-validator。
+ */
+struct VpMark {
+    char      name[40];
+    char      url[VP_MAX_URL + 1];
+    char      etag[128];
+    char      lastmod[64];
+    char      sha256[65];
+    char      mode[16];
+    long long bytes;
+    long long at;
+    int       exists;      /* 1 = 标记文件存在且读到了 */
+};
 
+/* lists/<name>.mark */
+static int mark_file(int si, char* out, int cap, const char* suffix)
+{
+    char dir[VP_MAX_PATH], seg[VP_SRC_SEG_MAX], fn[VP_SRC_SEG_MAX + 16];
+    const char* nm;
+    int nl, i;
+    if (lists_dir(dir, (int)sizeof dir) != 0) return -1;
+    nm = vp_pool_str(&g_pool, g_src[si].o_name);
+    nl = vp_strlen(nm);
+    if (nl <= 0 || nl >= VP_SRC_SEG_MAX) return -1;
+    for (i = 0; i < nl; i++) seg[i] = nm[i];
+    seg[nl] = 0;
+    if (cat2(fn, (int)sizeof fn, seg, suffix, 0) < 0) return -1;
+    if (cat2(out, cap, dir, fn, 1) < 0) return -1;
+    return 0;
+}
+
+static void mark_zero(struct VpMark* m)
+{
+    m->name[0] = 0; m->url[0] = 0; m->etag[0] = 0; m->lastmod[0] = 0;
+    m->sha256[0] = 0; m->mode[0] = 0; m->bytes = 0; m->at = 0; m->exists = 0;
+}
+
+/* 读标记：不存在当"没有标记"（exists=0），读坏也当没有（下一次走 full，绝不拿坏标记做判断） */
+static void mark_read(int si, struct VpMark* m)
+{
+    char path[VP_MAX_PATH];
+    char buf[512];
+    char* p;
+    int n;
+    mark_zero(m);
+    if (mark_file(si, path, (int)sizeof path, ".mark") != 0) return;
+    n = vp_read_file(path, (unsigned char*)buf, (int)sizeof buf - 1);
+    if (n <= 0) return;
+    buf[n] = 0;
+    m->exists = 1;
+    p = buf;
+    while (*p) {
+        char* e = p;
+        char* eq;
+        char save;
+        while (*e && *e != '\n') e++;
+        save = *e;
+        *e = 0;
+        eq = p;
+        while (*eq && *eq != '=') eq++;
+        if (*eq == '=') {
+            *eq = 0;
+            {
+                const char* v = eq + 1;
+                int vl = vp_strlen(v);
+                while (vl > 0 && v[vl - 1] == '\r') vl--;
+                if (vp_streq(p, "name"))         vp_strncpy_cap(m->name, (int)sizeof m->name, v, vl);
+                else if (vp_streq(p, "url"))     vp_strncpy_cap(m->url, (int)sizeof m->url, v, vl);
+                else if (vp_streq(p, "etag"))    vp_strncpy_cap(m->etag, (int)sizeof m->etag, v, vl);
+                else if (vp_streq(p, "lastmod")) vp_strncpy_cap(m->lastmod, (int)sizeof m->lastmod, v, vl);
+                else if (vp_streq(p, "sha256"))  vp_strncpy_cap(m->sha256, (int)sizeof m->sha256, v, vl);
+                else if (vp_streq(p, "mode"))    vp_strncpy_cap(m->mode, (int)sizeof m->mode, v, vl);
+                else if (vp_streq(p, "bytes"))   m->bytes = (long long)vp_atoi(v);
+                else if (vp_streq(p, "at"))      m->at = (long long)vp_atoi(v);
+            }
+        }
+        *e = save;
+        p = save ? e + 1 : e;
+    }
+}
+
+/* 写标记（纯文本，一次 vp_write_file；失败只打点，不影响本次 update 的结论） */
+static void mark_write(int si, const struct VpMark* m)
+{
+    char path[VP_MAX_PATH];
+    char buf[512];
+    int o;
+    if (mark_file(si, path, (int)sizeof path, ".mark") != 0) return;
+    o = vp_fmt(buf, (int)sizeof buf,
+               "name=%s\nurl=%s\netag=%s\nlastmod=%s\nsha256=%s\nbytes=%lld\nat=%lld\nmode=%s\n",
+               m->name, m->url, m->etag, m->lastmod, m->sha256, m->bytes, m->at,
+               m->mode[0] ? m->mode : "full");
+    if (o <= 0) return;
+    if (vp_write_file(path, (const unsigned char*)buf, o) != 0)
+        vp_log(VP_TAG, "update mark write fail path=%s", path);
+}
+
+/* install / remove 之后调用：删掉所有 <name>.mark（判据 ④）。
+ * 为什么删而不是改：标记只是"上次服务端给了什么验证器"的缓存，删掉 = 下次走全量，
+ * 语义最清楚，也不会让"装了个包"这种本地状态混进服务端比较里。 */
+void vp_index_marks_drop(void)
+{
+    int si, n = 0;
+    for (si = 0; si < g_nsrc; si++) {
+        char path[VP_MAX_PATH];
+        if (mark_file(si, path, (int)sizeof path, ".mark") != 0) continue;
+        if (vp_exists(path) && vp_unlink(path) == 0) n++;
+    }
+    if (n > 0) vp_log(VP_TAG, "update marks dropped=%d reason=install-or-remove", n);
+}
+
+/* lists 文件里的 stanza 条数（流式 4 KiB 扫，不整文件进内存）。
+ * ★ 必须**跨块安全**：早先的版本用"块内剩余 ≥8 字节"判断 "Package:"，压在 4 KiB 边界上的
+ *   那一行会被漏数 —— 实测 5000 条报成 4990（`update source=… pkgs=4990`），日志在说假话。
+ *   现在按行累积（与 vp_idx.c 的 pass 0 同一套口径），只在 '\n' 上判断行首。 */
+static int count_pkgs_file(const char* path)
+{
+    char line[16];
+    int fd, n, total = 0, linelen = 0, ovf = 0;
+    fd = vp_open(path, VP_O_RDONLY);
+    if (fd < 0) return 0;
+    for (;;) {
+        n = (int)vp_read(fd, s_pkgs, 4096);
+        if (n < 0) { (void)vp_close(fd); return 0; }
+        if (n == 0) break;
+        for (int i = 0; i < n; i++) {
+            const char c = (char)s_pkgs[i];
+            if (c == '\n') {
+                if (!ovf && linelen >= 8 && line[0] == 'P' && vp_streq_n(line, "Package:", 8)) total++;
+                linelen = 0;
+                ovf = 0;
+            } else if (c != '\r') {
+                if (linelen < (int)sizeof line) line[linelen++] = c;
+                else ovf = 1;                    /* 行太长：肯定不是 "Package:" 行 */
+            }
+        }
+    }
+    if (!ovf && linelen >= 8 && line[0] == 'P' && vp_streq_n(line, "Package:", 8)) total++;
+    (void)vp_close(fd);
+    return total;
+}
+
+
+/* ★ v0.14.0：update = 逐源（full/delta/unchanged/failed）→ 写 lists + mark → **整份重建落盘索引**。
+ *
+ * 为什么"失败也重建"：索引是 lists 的纯函数。某源这次 404 了，它**上次**的 lists 还在盘上，
+ * 那些包就应该继续参与分页（方案 §5："失败源保留上次成功索引参与分页"）。只有"所有源都失败"
+ * 才把结果报成失败 —— 但索引照样重建，因为它的输入（lists）没有被破坏。
+ */
 int vp_index_update(char* err, int errcap)
 {
     char dir[VP_MAX_PATH];
-    int i, nok = 0, nfail = 0, nskip = 0, last = VP_OK, rc;
+    char idxpath[VP_MAX_PATH];
+    struct VpIdxHdr ihdr;
+    int i, nok = 0, nfail = 0, nskip = 0, n200 = 0;
+    int last = VP_OK, rc, need_full = 0;
+    int recs = 0, raw = 0;
+    struct VpIdxDiff diff;
 
     if (err && errcap > 0) err[0] = 0;
     if (g_nsrc <= 0) {
@@ -430,17 +628,27 @@ int vp_index_update(char* err, int errcap)
         vp_log(VP_TAG, "update fail reason=mkdir dir=%s", dir);
         return VP_E_IO;
     }
+    /* ⑤ 索引不存在/损坏 -> 本次一律 full（判据 ⑤）。判定一次，循环里复用。
+     * ★ 先 vp_exists 再 open：第一次 update 之前"索引不存在"是**正常状态**，
+     *   直接调 vp_idx_open 会打一行假的 `index ERR reason=no-index`。 */
+    if (vp_path(idxpath, (int)sizeof idxpath, g_root, VP_FILE_INDEX) != 0) need_full = 1;
+    else if (!vp_exists(idxpath)) need_full = 1;
+    else if (vp_idx_open(idxpath, &ihdr) != VP_OK) need_full = 1;
 
     for (i = 0; i < g_nsrc; i++) {
         const char* nm = vp_pool_str(&g_pool, g_src[i].o_name);
         const char* ty = vp_pool_str(&g_pool, g_src[i].o_type);
         const char* ur = vp_pool_str(&g_pool, g_src[i].o_url);
         const char* bs = vp_pool_str(&g_pool, g_src[i].o_base);
+        struct VpMark mk;
         char lp[VP_MAX_PATH];
         char tp[VP_MAX_PATH];
         char re[96];
-        int len = -1, pk;
+        char sha[65];
+        const char* mode = "failed";
+        int len = -1, pk = 0, got200 = 0, raw_rc = 0;
 
+        mark_zero(&mk);        /* 任何 goto sfail 之前 mk 都必须可安全使用 */
         g_src[i].fetched = 0;
         g_src[i].npkgs = 0;
         re[0] = 0;
@@ -455,9 +663,12 @@ int vp_index_update(char* err, int errcap)
             vp_strcpy_cap(re, (int)sizeof re, "lists path too long");
             goto sfail;
         }
+        mark_read(i, &mk);
+
         if (vp_starts(ur, "file://")) {
+            /* file:// 没有验证器可用：读落盘的仓库文件，用 sha256 自己判 unchanged。 */
             char rel[VP_MAX_PATH], sp[VP_MAX_PATH];
-            int n;
+            int n, changed;
             if (cat2(rel, (int)sizeof rel, bs, "Packages", 1) < 0) {
                 last = VP_E_PATH;
                 vp_strcpy_cap(re, (int)sizeof re, "repo path too long");
@@ -480,62 +691,193 @@ int vp_index_update(char* err, int errcap)
                 goto sfail;
             }
             len = n;
+            vp_sha256_buf(s_pkgs, len, sha);
+            changed = !(mk.exists && mk.sha256[0] && vp_streq(mk.sha256, sha));
+            if (!changed && vp_exists(lp)) {
+                mode = "unchanged";
+                pk = count_pkgs_file(lp);
+            } else {
+                rc = write_lists_atomic(lp, tp, s_pkgs, len, &raw_rc);
+                if (rc != VP_OK) {
+                    last = rc;
+                    /* 失败要**可分辨**：space/eacces/io + 原始 errno */
+                    vp_fmt(re, (int)sizeof re, "%s", write_reason(raw_rc));
+                    goto sfail;
+                }
+                pk = count_pkgs((const char*)s_pkgs, len);
+                /* 条件请求的判据在 file:// 上不成立：如实打 full + reason=no-validator */
+                mode = "full";
+                re[0] = 0;
+                vp_strcpy_cap(re, (int)sizeof re, "no-validator");
+            }
+            vp_fmt(mk.name, (int)sizeof mk.name, "%s", nm);
+            vp_strcpy_cap(mk.url, (int)sizeof mk.url, ur);
+            vp_strcpy_cap(mk.sha256, (int)sizeof mk.sha256, sha);
+            mk.bytes = len;
+            mk.at = vp_now();
+            vp_strcpy_cap(mk.mode, (int)sizeof mk.mode, mode);
+            mark_write(i, &mk);
         } else if (vp_starts(ur, "http://")) {
             char ug[VP_MAX_URL + 16], le[96];
-            int n2 = 0;
+            char h_if_none[200], h_if_mod[120];
+            const char* hdrs[1];
+            struct VpHttpResp rsp;
+            int nh = 0, n2 = 0;
+            int cond = 0;          /* 1 = 发了条件请求 */
+
             if (cat2(ug, (int)sizeof ug, ur, "Packages", 1) < 0) {
                 last = VP_E_PATH;
                 vp_strcpy_cap(re, (int)sizeof re, "url too long");
                 goto sfail;
             }
+            /* 判据 ①②③⑤：任一成立就 full（不带验证器）。 */
+            if (need_full)                          { re[0] = 0; vp_strcpy_cap(re, (int)sizeof re, "no-index"); }
+            else if (!mk.exists)                    { re[0] = 0; vp_strcpy_cap(re, (int)sizeof re, "no-mark"); }
+            else if (!vp_streq(mk.url, ur))         { re[0] = 0; vp_strcpy_cap(re, (int)sizeof re, "url-changed"); }
+            else if (vp_streq(mk.mode, "failed"))   { re[0] = 0; vp_strcpy_cap(re, (int)sizeof re, "last-failed"); }
+            else if (mk.etag[0]) {
+                (void)vp_fmt(h_if_none, (int)sizeof h_if_none, "If-None-Match: %s", mk.etag);
+                hdrs[nh++] = h_if_none;
+                cond = 1;
+            } else if (mk.lastmod[0]) {
+                (void)vp_fmt(h_if_mod, (int)sizeof h_if_mod, "If-Modified-Since: %s", mk.lastmod);
+                hdrs[nh++] = h_if_mod;
+                cond = 1;
+            } else {
+                re[0] = 0; vp_strcpy_cap(re, (int)sizeof re, "no-validator");
+            }
+            rsp.status = 0; rsp.etag[0] = 0; rsp.lastmod[0] = 0;
+            rsp.content_length = -1; rsp.chunked = 0;
             le[0] = 0;
-            rc = vp_http_get(ug, s_pkgs, VP_LIST_READ_MAX, &n2, le, (int)sizeof le);
-            if (rc != VP_OK) {
+            rc = vp_http_get_hdr(ug, hdrs, nh, s_pkgs, VP_LIST_READ_MAX, &n2, &rsp, le, (int)sizeof le);
+            if (rc == VP_HTTP_NOTMOD) {
+                /* ★ 304：**成功**。不读 body、不碰 lists，只刷新 mark 并复用本地 lists 重建索引。 */
+                mode = "unchanged";
+                pk = count_pkgs_file(lp);
+                vp_fmt(mk.name, (int)sizeof mk.name, "%s", nm);
+                vp_strcpy_cap(mk.url, (int)sizeof mk.url, ur);
+                if (rsp.etag[0]) vp_strcpy_cap(mk.etag, (int)sizeof mk.etag, rsp.etag);
+                if (rsp.lastmod[0]) vp_strcpy_cap(mk.lastmod, (int)sizeof mk.lastmod, rsp.lastmod);
+                /* 304 没给正文：bytes 保留上次的值（绝不编一个 0 出来） */
+                if (pk <= 0) vp_strcpy_cap(re, (int)sizeof re, "304-but-no-lists");
+                mk.at = vp_now();
+                vp_strcpy_cap(mk.mode, (int)sizeof mk.mode, mode);
+                mark_write(i, &mk);
+            } else if (rc == VP_OK) {
+                int same;
+                len = n2;
+                vp_sha256_buf(s_pkgs, len, sha);
+                /* ★ 内容一模一样就不重写 lists（"若内容一致就不必重写"）：
+                 *   ① 少一次 410 KB 写 → P1..P3 的峰值直接砍一半（2 MiB 空闲很紧）；
+                 *   ② 少一次替换 → 少一类"预置文件属主/权限"的失败面。
+                 *   判据只看**自己上次写下去的 sha256**（mark 里那份），不看服务端承诺。 */
+                same = (mk.sha256[0] && vp_streq(mk.sha256, sha) && vp_exists(lp));
+                if (!same) {
+                    rc = write_lists_atomic(lp, tp, s_pkgs, len, &raw_rc);
+                    if (rc != VP_OK) {
+                        last = rc;
+                        vp_fmt(re, (int)sizeof re, "%s", write_reason(raw_rc));
+                        goto sfail;
+                    }
+                }
+                pk = count_pkgs((const char*)s_pkgs, len);
+                /* 走条件请求且拿到 200 = 内容真变了 -> delta；否则 full */
+                mode = cond ? "delta" : "full";
+                got200 = 1;
+                vp_fmt(mk.name, (int)sizeof mk.name, "%s", nm);
+                vp_strcpy_cap(mk.url, (int)sizeof mk.url, ur);
+                if (rsp.etag[0]) vp_strcpy_cap(mk.etag, (int)sizeof mk.etag, rsp.etag);
+                else mk.etag[0] = 0;
+                if (rsp.lastmod[0]) vp_strcpy_cap(mk.lastmod, (int)sizeof mk.lastmod, rsp.lastmod);
+                else mk.lastmod[0] = 0;
+                vp_strcpy_cap(mk.sha256, (int)sizeof mk.sha256, sha);
+                mk.bytes = len;
+                mk.at = vp_now();
+                vp_strcpy_cap(mk.mode, (int)sizeof mk.mode, mode);
+                mark_write(i, &mk);
+                if (same) vp_dbg(VP_TAG, "update lists skip-write source=%s reason=same-sha256", nm);
+            } else {
                 last = rc;
                 vp_fmt(re, (int)sizeof re, "http: %s", le[0] ? le : "fail");
                 goto sfail;
             }
-            len = n2;
         } else {
             last = VP_E_UNSUP;
             vp_strcpy_cap(re, (int)sizeof re, "url scheme is neither file:// nor http://");
             goto sfail;
         }
 
-        rc = write_lists_atomic(lp, tp, s_pkgs, len);
-        if (rc != VP_OK) {
-            last = rc;
-            vp_fmt(re, (int)sizeof re, "write fail %s", lp);
-            goto sfail;
-        }
-        pk = count_pkgs((const char*)s_pkgs, len);
         g_src[i].fetched = 1;
         g_src[i].npkgs = pk;
         nok++;
-        vp_log(VP_TAG, "update source=%s type=%s url=%s pkgs=%d bytes=%d", nm, ty, ur, pk, len);
+        if (got200) n200++;
+        /* 逐源一行（格式按 vp_idx.h 的打点契约，勿改）：re 在这里只用于 full 的 reason */
+        if (re[0] && vp_streq(mode, "full"))
+            vp_log(VP_TAG, "update source=%s type=%s url=%s mode=%s reason=%s pkgs=%d bytes=%d",
+                   nm, ty, ur, mode, re, pk, len < 0 ? 0 : len);
+        else
+            vp_log(VP_TAG, "update source=%s type=%s url=%s mode=%s pkgs=%d bytes=%d",
+                   nm, ty, ur, mode, pk, len < 0 ? 0 : len);
         continue;
     sfail:
         nfail++;
         if (err && errcap > 0 && !err[0]) vp_fmt(err, errcap, "source=%s %s", nm, re);
-        vp_log(VP_TAG, "update source=%s state=failed reason=%s", nm, re);
+        /* ★ 失败必须**带原始码**：reason 说类别（space/eacces/io/http:…），rc 说 errno。
+         *   没有 rc 的 "reason=write" 就是 v0.14.0 第一轮查不出根因的那个坑。 */
+        vp_log(VP_TAG, "update source=%s type=%s url=%s mode=failed reason=%s rc=%d pkgs=0 bytes=0",
+               nm, ty, ur, re[0] ? re : "fail", raw_rc);
+        /* 判据 ③：把 failed 落到 mark 上，下次这个源强制 full */
+        vp_fmt(mk.name, (int)sizeof mk.name, "%s", nm);
+        vp_strcpy_cap(mk.url, (int)sizeof mk.url, ur);
+        vp_strcpy_cap(mk.mode, (int)sizeof mk.mode, "failed");
+        mk.at = vp_now();
+        mark_write(i, &mk);
         continue;
     }
 
+    /* ---- ★ 一个源都没启用：**不建索引、不碰 vpm.db** ----
+     *   理由：这种情况下"重建"只会拿空/旧 lists 覆盖掉上次的好索引 —— 等于用一次
+     *   无效配置把用户的索引砸了（P5-3 的判据）。直接如实返回 usage。 */
+    if (nok == 0 && nfail == 0) {
+        if (err && errcap > 0) vp_fmt(err, errcap, "no enabled sources (%d skipped)", nskip);
+        vp_log(VP_TAG, "update fail sources=%d enabled=0 skipped=%d", g_nsrc, nskip);
+        return VP_E_USAGE;
+    }
+
+    /* ---- 否则无论 full/delta/unchanged/failed 都重建索引（unchanged 用本地 lists 重建）---- */
+    diff.add = diff.del = diff.chg = 0;
+    diff.valid = 0;
+    diff.had_old = 0;
+    rc = vp_idx_build(need_full ? 1u : 0u, &recs, &raw, &diff, err, errcap);
+    if (rc != VP_OK) {
+        vp_log(VP_TAG, "update fail reason=index-build rc=%s sources=%d failed=%d skipped=%d",
+               vp_err_name(rc), g_nsrc, nfail, nskip);
+        return rc;
+    }
+    /* ★ 索引已经 rename 生效：紧接着把 state 刷成真值（商店侧只信 r->state，读侧不再查 g_db）。
+     *   失败**不删索引**（它本身可用），但 update 必须如实报失败 —— 否则商店会拿
+     *   "全是能装"的角标去画界面，而用户其实已经装了 3 个包。 */
+    rc = vp_idx_sync_state(idxpath);
+    if (rc != VP_OK) {
+        vp_log(VP_TAG, "update fail reason=index-state rc=%s sources=%d failed=%d skipped=%d",
+               vp_err_name(rc), g_nsrc, nfail, nskip);
+        return rc;
+    }
+    /* delta 行只在"**有**旧索引基线 + 本轮真有源拿到 200"时才打（方案 §5：与上一版逐条比对） */
+    if (n200 > 0 && diff.valid && diff.had_old)
+        vp_log(VP_TAG, "update delta +%d -%d ~%d totals=%d",
+               diff.add, diff.del, diff.chg, recs);
+
+
     if (nok == 0) {
-        if (nfail == 0) {
-            if (err && errcap > 0) vp_fmt(err, errcap, "no enabled sources (%d skipped)", nskip);
-            vp_log(VP_TAG, "update fail sources=%d enabled=0 skipped=%d", g_nsrc, nskip);
-            return VP_E_USAGE;
-        }
         if (last == VP_OK) last = VP_E_IO;
         vp_log(VP_TAG, "update fail sources=%d failed=%d skipped=%d", g_nsrc, nfail, nskip);
         return last;
     }
-    rc = vp_index_merge(err, errcap);
-    if (rc != VP_OK) return rc;
-    vp_log(VP_TAG, "update ok sources=%d packages=%d", nok, g_nindex);
+    vp_log(VP_TAG, "update ok sources=%d packages=%d", nok, recs);
     return VP_OK;
 }
+
 
 /* ------------------------------------------------------------------ merge */
 
@@ -697,8 +1039,12 @@ static int st_flush(struct Stanza* st, int si, int stanza)
             return VP_OK;
         }
     }
-    if (g_nindex >= VP_MAX_PKGS) {
-        return merge_err(VP_E_NOMEM, stanza, st->line, "index full (VP_MAX_PKGS=4096)");
+    /* ★ v0.14.0：表满判据只看**实际容量**（g_index_cap = 索引条数）。
+     *   VP_MAX_PKGS 已经降级成硬保护上限（200000），不再是这里的天花板。 */
+    if (g_nindex >= g_index_cap) {
+        char why[96];
+        vp_fmt(why, (int)sizeof why, "index table full (cap=%d, 按索引实际条数映射)", g_index_cap);
+        return merge_err(VP_E_NOMEM, stanza, st->line, why);
     }
 
     /* (空白已在上面剪掉；这里只剩把字段写进池/表) */
@@ -821,7 +1167,58 @@ static int lists_merge_buf(char* buf, int len, int si)
     return VP_OK;
 }
 
-int vp_index_merge(char* err, int errcap)
+/* ==================== ★ v0.14.0：g_index 的**按需定容** ====================
+ * 旧实现：vp_global_init() 里 vp_map(VP_MAX_PKGS * sizeof(VpPkg)) = 4096 条定长表，
+ * 第 4097 条直接把整次 update 判死。现在容量按**实际条数**来：
+ *   need = max(落盘索引的 rec_count, 所有 lists 的 stanza 条数上界)
+ * 取上界是因为合并是"同名不同版本都留一条"，所以 g_index 条数 ≥ 去重后的条数、
+ * ≤ stanza 总数 —— 用 stanza 上界定容**不会**写越界，也不需要增长拷贝。
+ * 一旦定好就不再缩小（单进程一次性运行；vp_map 没有 munmap 原语）。
+ */
+static int ensure_index_cap(char* err, int errcap)
+{
+    struct VpIdxHdr h;
+    char path[VP_MAX_PATH];
+    int need = 0, si;
+    struct VpPkg* tbl;
+
+    if (g_index && g_index_cap > 0) return VP_OK;
+    /* 索引头（不存在就别去开：vpm 的第一次 update 之前这是正常状态，不该打 ERR） */
+    if (vp_path(path, (int)sizeof path, g_root, VP_FILE_INDEX) == 0 && vp_exists(path) &&
+        vp_idx_open(path, &h) == VP_OK) need = (int)h.rec_count;
+    for (si = 0; si < g_nsrc; si++) {
+        char lp[VP_MAX_PATH];
+        int n;
+        if (!g_src[si].enabled) continue;
+        if (lists_file(si, lp, (int)sizeof lp) != 0) continue;
+        n = count_pkgs_file(lp);
+        if (n > 0) need += n;
+    }
+    if (need < 1) need = 1;
+    if (need > VP_MAX_PKGS) {
+        if (err && errcap > 0) vp_fmt(err, errcap, "index too big: %d > hard cap %d", need, VP_MAX_PKGS);
+        vp_log(VP_TAG, "index ERR reason=too-big got=%d want=%d", need, VP_MAX_PKGS);
+        return VP_E_NOMEM;
+    }
+    tbl = (struct VpPkg*)vp_map((long)need * (long)sizeof(struct VpPkg));
+    if (!tbl) {
+        if (err && errcap > 0) vp_fmt(err, errcap, "nomem (map %d pkgs = %d B)",
+                                      need, need * (int)sizeof(struct VpPkg));
+        vp_log(VP_TAG, "fatal stage=init reason=nomem what=index bytes=%d",
+               need * (int)sizeof(struct VpPkg));
+        return VP_E_NOMEM;
+    }
+    g_index = tbl;
+    g_index_cap = need;
+    g_nindex = 0;
+    vp_dbg(VP_TAG, "index map cap=%d bytes=%d (按索引实际条数定容)",
+           need, need * (int)sizeof(struct VpPkg));
+    return VP_OK;
+}
+
+
+/* 合并的唯一实现（公开的两个入口都走它，不许有第二套）。 */
+static int merge_into_index(char* err, int errcap)
 {
     int si, used = 0, nskip = 0, rc;
     char lp[VP_MAX_PATH];
@@ -866,6 +1263,33 @@ int vp_index_merge(char* err, int errcap)
     s_msrc = -1;
     vp_log(VP_TAG, "merge sources=%d packages=%d skipped=%d", used, g_nindex, nskip);
     return VP_OK;
+}
+
+/* ==================== 两个公开入口（同一份合并实现）==================== */
+/* install / info / 文本 list：先把 g_index 按**实际条数**定容，再合并。
+ * 为什么不能只靠落盘索引：200 B 记录里没有 Filename / SHA256 / Depends，
+ * 只装摘要会让 install 静默丢掉依赖链（vp_idx.h 的读侧注释里有同样的登记）。 */
+int vp_index_load_full(char* err, int errcap)
+{
+    int rc;
+    if (err && errcap > 0) err[0] = 0;
+    if (g_nsrc <= 0) {
+        rc = vp_sources_load(err, errcap);
+        if (rc != VP_OK) return rc;
+    }
+    if (s_init() != VP_OK) {
+        if (err && errcap > 0) vp_fmt(err, errcap, "nomem (map %d bytes)", (int)VP_SRC_PKGS_MAX);
+        return VP_E_NOMEM;
+    }
+    rc = ensure_index_cap(err, errcap);
+    if (rc != VP_OK) return rc;
+    return merge_into_index(err, errcap);
+}
+
+/* 兼容入口：语义与 vp_index_load_full 完全一致（旧调用点不用改） */
+int vp_index_merge(char* err, int errcap)
+{
+    return vp_index_load_full(err, errcap);
 }
 
 /* ------------------------------------------------------------------ 查名字 */

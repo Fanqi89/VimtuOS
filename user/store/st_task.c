@@ -14,7 +14,7 @@
  *   refresh          跑 vpm list --json（= 点"刷新索引"）
  *   cats             打印分类计数
  *   scroll <n>       滚 n 行（= 滚轮）
- *   clickrow <idx>   点第 idx 行的正文区（= 左键点行）
+ *   clickrow <n>     点**视口内第 n 张卡片**的正文区（0 基；滚过之后 = 当前屏的第 n 张；= 左键点卡片）
  *   search <kw>      搜索（= 搜索框输入）
  *   clear            清空搜索
  *   install <name>   vpm install（= 点行内"安装"按钮）
@@ -127,9 +127,9 @@ void st_task_tick(struct StApp* a, int dt_ms) {
     } else if (starts_with(line, "refresh")) {
         (void)st_action_refresh(a);
     } else if (starts_with(line, "cats")) {
-        printf("[STORE] cats all=%d installed=%d upgradable=%d native=%d linux=%d windows=%d\n",
+        printf("[STORE] cats all=%d installed=%d upgradable=%d native=%d linux=%d windows=%d total=%d\n",
                a->m.cnt[ST_CAT_ALL], a->m.cnt[ST_CAT_INST], a->m.cnt[ST_CAT_UPG],
-               a->m.cnt[ST_CAT_NATIVE], a->m.cnt[ST_CAT_LINUX], a->m.cnt[ST_CAT_WINDOWS]);
+               a->m.cnt[ST_CAT_NATIVE], a->m.cnt[ST_CAT_LINUX], a->m.cnt[ST_CAT_WINDOWS], a->m.total);
     } else if (starts_with(line, "scroll")) {
         (void)st_scroll(a, atoi_simple(arg));
     } else if (starts_with(line, "search")) {
@@ -137,10 +137,10 @@ void st_task_tick(struct StApp* a, int dt_ms) {
     } else if (starts_with(line, "clear")) {
         (void)st_action_search(a, "");
     } else if (starts_with(line, "clickrow")) {
-        const int idx = atoi_simple(arg);
-        int x, y, w, h;
-        st_row_rect(a, idx, &x, &y, &w, &h);
-        (void)st_click(a, x + 30, y + h / 2);      /* 点在正文区（避开右侧按钮） */
+        /* 0 基：**视口内第 n 张卡片槽**（滚过之后 = 当前这一屏的第 n 张）。
+         * 几何与命中判定全在 st_click_card_slot 里（st_card_rect + st_hit_card 同一套），
+         * 这里只传参数 —— 不再自己算行/列/滚动偏移（旧的行矩形包装已整条删除，见 st.h）。 */
+        (void)st_click_card_slot(a, atoi_simple(arg));
     } else if (starts_with(line, "install")) {
         if (arg[0]) (void)st_action_install(a, arg);
         else printf("[STORE] task FAILED cmd=install reason=no-arg\n");

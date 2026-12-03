@@ -85,7 +85,16 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 # ★ 唯一真源护栏（v0.5.8 实测踩过）：这里**只能有一个** VIMTUOS_VERSION 定义。曾经因为编辑
 #   插行把旧版本号留在下面，后定义的 0.5.6 覆盖了 0.5.8 —— 内核串、设置页"关于"、ISO 的
 #   /VERSION 全都跟着错，而且构建照样 EXIT=0。下面这条断言让"多写一行"立刻构建失败。
-VIMTUOS_VERSION="0.13.1"   # ★ v0.13.1：底层 FHS 彻底规范化 + Linux 账号体系。① B1：内核 path_resolve_raw 中间段软链接展开（此前只跟最后一级）+ 宿主打包器 type=3（_rec_name 放行，否则 link 会被后置 packer 静默丢弃）+ /bin /sbin /lib /lib64 四条链接；② B2：九个标准目录（/usr/sbin /usr/local/* /var/log /var/cache /var/tmp /opt）+ /mpy /pexcorpus /Pictures /opt/vpm 迁到 /usr/share/vimtu 与 /var/lib/vpm + 别名表收口成单一真源 tools/vol_alias.py（原来手抄两份且已脱节）；③ B2d/B3：/System -> /usr/share/vimtu、/apps -> /usr/share/applications（含 explorer 与 vfs tree 的 symlink->dir 语义修复）；④ B7：sha512crypt($6$) 真实现（openssl 11 组向量逐字节对拍）+ /etc/passwd|shadow|group 只写镜像双写 + XDG 八件套（运行期/构建期/安装期）+ 安装时按真实分区大小扩容（part_volume_grow64 此前只认 v3/v4/v5，v6 被静默跳过导致装完卷停在 25.66 MiB；同时补 type=3 与 t_ind 的块号重定位）
+# ★ v0.14.0：**应用商店终极重构 + 记事本 + 开始菜单启动修复**。① 落盘索引 /var/lib/vpm/index/vpm.db
+#   （64 B 头 + 定长 200 B 记录，格式真源 user/vpm/vp_idx.h）取代 VP_MAX_PKGS=4096 与 StPkg p[64] 两道
+#   静态上限：update 流式解析落盘（stanza 正文不驻留），商店用 pread 按偏移只读一页（24 条），搜索走
+#   落盘流式扫描（只返回前 N 条）；② 首次全量 / 后续条件请求（If-None-Match / If-Modified-Since）+ 304
+#   分支，拉完无论 full/delta/unchanged 都重建索引并强制重载第 1 页重绘；③ 商店改 Win10 风格 216x112
+#   卡片网格（724 宽算 3 列 x 3 行），滚动走自家 shm 条带搬运 + 只脏新露出条带（杜绝整窗 damage）；
+#   ④ 文本文件双击从"只读预览"升级为**内核内记事本**（kernel/notepad64.cpp：caret/UTF-8 边界插入删除/
+#   Ctrl+S 分块保存/新建）；⑤ 开始菜单/Dock/桌面图标补 argv 通道（app_launch_exec_argv64），
+#   /bin/viewer 无文件名时进 /Pictures 浏览模式 —— 修"图片查看器从开始菜单点不开"。
+VIMTUOS_VERSION="0.14.0"   # ★ v0.13.1：底层 FHS 彻底规范化 + Linux 账号体系。① B1：内核 path_resolve_raw 中间段软链接展开（此前只跟最后一级）+ 宿主打包器 type=3（_rec_name 放行，否则 link 会被后置 packer 静默丢弃）+ /bin /sbin /lib /lib64 四条链接；② B2：九个标准目录（/usr/sbin /usr/local/* /var/log /var/cache /var/tmp /opt）+ /mpy /pexcorpus /Pictures /opt/vpm 迁到 /usr/share/vimtu 与 /var/lib/vpm + 别名表收口成单一真源 tools/vol_alias.py（原来手抄两份且已脱节）；③ B2d/B3：/System -> /usr/share/vimtu、/apps -> /usr/share/applications（含 explorer 与 vfs tree 的 symlink->dir 语义修复）；④ B7：sha512crypt($6$) 真实现（openssl 11 组向量逐字节对拍）+ /etc/passwd|shadow|group 只写镜像双写 + XDG 八件套（运行期/构建期/安装期）+ 安装时按真实分区大小扩容（part_volume_grow64 此前只认 v3/v4/v5，v6 被静默跳过导致装完卷停在 25.66 MiB；同时补 type=3 与 t_ind 的块号重定位）
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，
@@ -183,6 +192,12 @@ SRCS_DESKTOP="$SRCS_DESKTOP kernel/icons64.cpp"
 SRCS_DESKTOP="$SRCS_DESKTOP kernel/trash64.cpp"
 #  ★ v0.11.7：kernel/deskdir64.cpp = 桌面 = 真实文件夹（<home>/Desktop 的列目录 / 真移动 / 真回收站）。
 SRCS_DESKTOP="$SRCS_DESKTOP kernel/deskdir64.cpp"
+
+#  ★ v0.14.0：kernel/notepad64.cpp = **内核内记事本**（文本文件双击即可编辑 + Ctrl+S 保存 + 新建）。
+#   为什么进内核而不是 ring3：文本预览本来就是内核窗口（explorer64 的 exp_open_preview），
+#   升级成可编辑只需要在同一窗口上加 caret 与保存，不需要新的一套 ring3 GUI 绑定。
+#   只进系统内核（安装介质没有资源管理器，也就不需要记事本）。预览本体保留作回退路径。
+SRCS_DESKTOP="$SRCS_DESKTOP kernel/notepad64.cpp"
 #  ★ v0.11.8：kernel/iso64.cpp = ring3 真隔离层（CR0.WP + CR4.SMEP + 地址空间审计/自检）。
 SRCS_DESKTOP="$SRCS_DESKTOP kernel/iso64.cpp"
 #   ★ v0.7.4（P2 第三批）：sock64 = Linux socket 层（AF_INET，TCP 客户端 + UDP），只进系统内核
@@ -982,7 +997,7 @@ $LD -m elf_x86_64 -o "$BUILD/kernel64_os.elf" kernel/linker64.ld "$BUILD/os"/ran
     "$BUILD/os"/fat64.o "$BUILD/os"/fs64.o "$BUILD/os"/iso9660_64.o "$BUILD/os"/ahci64.o "$BUILD/os"/nvme64.o "$BUILD/os"/hwui64.o "$BUILD/os"/drive64.o \
     "$BUILD/os"/virtio_gpu64.o "$BUILD/os"/vgpu3d64.o \
     "$BUILD/os"/gui64.o "$BUILD/os"/calc64.o "$BUILD/os"/mines64.o \
-    "$BUILD/os"/terminal64.o "$BUILD/os"/settings64.o "$BUILD/os"/taskmgr64.o "$BUILD/os"/explorer64.o \
+    "$BUILD/os"/terminal64.o "$BUILD/os"/settings64.o "$BUILD/os"/taskmgr64.o "$BUILD/os"/explorer64.o "$BUILD/os"/notepad64.o \
     "$BUILD/os"/sysstate64.o "$BUILD/os"/config64.o "$BUILD/os"/session64.o "$BUILD/os"/panic64.o \
     "$BUILD/os"/theme64.o "$BUILD/os"/gfx64.o "$BUILD/os"/img64.o \
     "$BUILD/os"/locklogin64.o "$BUILD/os"/userdb64.o "$BUILD/os"/sha512_64.o "$BUILD/os"/crypt_sha512_64.o \
@@ -1069,7 +1084,7 @@ if [ "${VIMTU_BUILD_CR3EXP:-0}" = "1" ] || [ "$1" = "--cr3exp" ]; then
         "$BUILD/os"/fat64.o "$BUILD/os"/fs64.o "$BUILD/os"/iso9660_64.o "$BUILD/os"/ahci64.o "$BUILD/os"/nvme64.o "$BUILD/os"/hwui64.o "$BUILD/os"/drive64.o \
         "$BUILD/os"/virtio_gpu64.o "$BUILD/os"/vgpu3d64.o \
         "$BUILD/os"/gui64.o "$BUILD/os"/calc64.o "$BUILD/os"/mines64.o \
-        "$BUILD/os"/terminal64.o "$BUILD/os"/settings64.o "$BUILD/os"/taskmgr64.o "$BUILD/os"/explorer64.o \
+        "$BUILD/os"/terminal64.o "$BUILD/os"/settings64.o "$BUILD/os"/taskmgr64.o "$BUILD/os"/explorer64.o "$BUILD/os"/notepad64.o \
         "$BUILD/os"/sysstate64.o "$BUILD/os"/config64.o "$BUILD/os"/session64.o "$BUILD/os"/panic64.o \
         "$BUILD/os"/theme64.o "$BUILD/os"/gfx64.o "$BUILD/os"/img64.o \
         "$BUILD/os"/locklogin64.o "$BUILD/os"/userdb64.o "$BUILD/os"/sha512_64.o "$BUILD/os"/crypt_sha512_64.o \

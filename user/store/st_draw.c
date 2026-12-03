@@ -129,7 +129,10 @@ void st_text_fit(struct StApp* a, int x, int y, int maxw, const char* s, int px,
     if (!a->font || !s || !s[0] || maxw <= 4) return;
     const int full = font64_text_width(a->font, s, px);
     if (full <= maxw) { st_text(a, x, y, s, px, color); return; }
-    char buf[ST_SUM_MAX + 8];
+    /* ★ v0.14.0：缓冲按 vp_idx.h 的 summary 上限（VPIDX_SUM=96）开，并**给 "..." 留 4 字节**。
+     *   旧版按 ST_SUM_MAX(81)+8 开：索引记录的 summary 最长可到 95 字节，
+     *   真按 88 字节填满再补三个点就会越界写 2 字节 —— 这里连同守卫一起修掉。 */
+    char buf[VPIDX_SUM + 8];
     int acc = 0, o = 0;
     const int reserve = font64_text_width(a->font, "...", px);
     const char* p = s;
@@ -139,7 +142,7 @@ void st_text_fit(struct StApp* a, int x, int y, int maxw, const char* s, int px,
         if (!cp || adv <= 0) break;
         const int w = font64_advance(a->font, cp, px);
         if (acc + w > maxw - reserve) break;
-        if (o + adv >= (int)sizeof(buf)) break;
+        if (o + adv >= (int)sizeof(buf) - 4) break;
         for (int i = 0; i < adv; i++) buf[o++] = p[i];
         acc += w;
         p += adv;

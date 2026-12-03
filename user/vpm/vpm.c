@@ -21,6 +21,7 @@
  * 铁律（见 vpm.h）：一行日志只准一次 write；大缓冲一律 vp_map；栈上不许放 >1 KiB。
  */
 #include "vpm.h"
+#include "vp_idx.h"   /* ★ v0.14.0：list --json / page / search 直接按偏移读落盘索引（唯一真源） */
 
 /* ==================== 输出（整行一次 write） ==================== */
 static void out_raw(const char* s, int n) { (void)vp_write(1, s, (long)n); }
@@ -455,8 +456,9 @@ static int install_local_file(const char* path, const char* pkgname_hint,
     {
         struct VpInst* r;
         char sha[65];
-        if (g_ndb >= VP_MAX_PKGS) {
-            vp_fmt(err, errcap, "installed db full (%d)", VP_MAX_PKGS);
+        /* ★ v0.14.0：g_db 的容量是 VP_MAX_DB（4096）；VP_MAX_PKGS 已降级成索引硬保护上限，不能用。 */
+        if (g_ndb >= VP_MAX_DB) {
+            vp_fmt(err, errcap, "installed db full (%d)", VP_MAX_DB);
             rc = VP_E_NOMEM;
             goto fail;
         }
@@ -837,33 +839,8 @@ static int cmd_list(void) {
     return 0;
 }
 
-static int cmd_search(const char* kw) {
-    int hits = 0;
-    if (g_opts.json) out_line("{\"packages\":[");
-    for (int i = 0; i < g_nindex; i++) {
-        const char* nm = vp_pool_str(&g_pool, g_index[i].o_name);
-        const char* sm = vp_pool_str(&g_pool, g_index[i].o_summary);
-        char iv[VP_MAX_VER];
-        int isinst;
-        if (!vp_icontains(nm, kw) && !vp_icontains(sm, kw)) continue;
-        isinst = installed_version_of(nm, iv, (int)sizeof(iv));
-        if (g_opts.json) {
-            char b[512];
-            const int o = vp_fmt(b, (int)sizeof(b),
-                                 "%s{\"name\":\"%s\",\"version\":\"%s\",\"summary\":\"%s\",\"state\":\"%s\"}",
-                                 (hits ? "," : ""), nm, vp_pool_str(&g_pool, g_index[i].o_ver), sm,
-                                 isinst ? "installed" : "available");
-            out_raw(b, o);
-        } else {
-            vp_log(VP_TAG, "hit name=%s version=%s state=%s summary=%s", nm,
-                   vp_pool_str(&g_pool, g_index[i].o_ver), isinst ? "installed" : "available", sm);
-        }
-        hits++;
-    }
-    if (g_opts.json) out_line("]}");
-    vp_log(VP_TAG, "search kw=%s hits=%d", kw, hits);
-    return 0;
-}
+/* ★ v0.14.0：老的内存数组版 `cmd_search`（g_index + vp_icontains）已整体作废，
+ *   换下落盘流式 `cmd_search_index`（见本文件下方"落盘索引的流式命令"一节），不留半套。 */
 
 static int cmd_info(const char* name) {
     const int ix = vp_index_best(name, VP_OP_NONE, "");
@@ -893,6 +870,244 @@ static int cmd_info(const char* name) {
                    vp_pool_str(&g_pool, g_files[g_db[di].file_off + k].o_path));
     }
     return 0;
+}
+
+/* ==================== ★ v0.14.0：落盘索引的**流式**命令 ====================
+ * 为什么必须流式：旧的 `vpm list --json` 先把整份合并结果灌进 g_index（4096 定长表），
+ * 商店再塞进 `StPkg p[64]` —— 两道上限把"5000 个软件"挡在门外，而且两道还各改各的。
+ * 现在这三条命令只认 /var/lib/vpm/index/vpm.db（格式真源 vp_idx.h）：
+ *   * 分页 = 一次 pread 一页（4.8 KiB），O(1)；
+ *   * 搜索 = 20 条一块顺序扫（4 KB），命中够了立刻停；
+ *   * list --json = 逐页流式吐，内存只有一页。
+ * ★ 参数解析：--page/--page-size/--limit/--skip 由 main 里的选项循环吃掉（与 --json 同款），
+ *   商店 runner 在每条命令后面追加的 --machine-progress 也在那里被吃掉，所以三者都容忍它。
+ */
+static int g_page = 1;
+static int g_page_size = VPIDX_PAGE_DEF;
+static int g_limit = VPIDX_PAGE_DEF;
+static int g_skip = 0;
+
+/* <root>/var/lib/vpm/index/vpm.db */
+static int idx_path(char* out, int cap)
+{
+    return vp_path(out, cap, g_root, VP_FILE_INDEX);
+}
+
+/* 落盘索引相关的命令行选项：**两个入口共用一份解析**。
+ * ★ 实测坑（P1-4a/4b/5a/5b 全红）：任务文件（/etc/vpm/task）走的是 run_one_body，
+ *   **不经过 main 的 argv 循环**，所以 `page --page 210 --page-size 200` 里的参数
+ *   以前一个都没被解析 —— 每条 page 都退化成 `n=1 size=24`，越界/page-size 判据全错。
+ *   这里把解析放到命令体前面，两条入口（argv 与 task 文件）行为一致。
+ * 返回第一个"非选项"参数（search 的关键字），没有则 0。 */
+static const char* idx_opts(const char* const* args, int nargs)
+{
+    const char* pos = 0;
+    for (int i = 0; i < nargs; i++) {
+        const char* a = args[i];
+        if (!a || !a[0]) continue;
+        if (vp_streq(a, "--page"))      { if (i + 1 < nargs) g_page = vp_atoi(args[++i]); continue; }
+        if (vp_streq(a, "--page-size")) { if (i + 1 < nargs) g_page_size = vp_atoi(args[++i]); continue; }
+        if (vp_streq(a, "--limit"))     { if (i + 1 < nargs) g_limit = vp_atoi(args[++i]); continue; }
+        if (vp_streq(a, "--skip"))      { if (i + 1 < nargs) g_skip = vp_atoi(args[++i]); continue; }
+        if (vp_streq(a, "--json"))      { g_opts.json = 1; continue; }
+        if (vp_streq(a, "--machine-progress")) { g_machine_prog = 1; continue; }
+        if (!pos && a[0] != '-') pos = a;
+    }
+    return pos;
+}
+
+/* 索引里的 state（AVAIL/INST/UPG）-> 与旧输出逐字一致的字符串 */
+static const char* state_str(int st)
+{
+    if (st == VPIDX_ST_INST) return "installed";
+    if (st == VPIDX_ST_UPG)  return "upgradable";
+    return "available";
+}
+
+/* 一条记录 -> list --json 的**同一个**对象（字段与顺序都不许变，商店/测试按它解析）：
+ * {"name":..,"version":..,"arch":..,"type":..,"summary":..,"state":..,"installed_version":..}
+ * ★ arch：200 B 落盘记录里**没有** Architecture 这一格（格式真源就是这么定的），
+ *   所以这里如实给空串，而不是编一个 "vimtu64" 出来。 */
+static void emit_rec_json(const struct VpIdxRec* r)
+{
+    char b[512];
+    char iv[VP_MAX_VER];
+    const int isinst = installed_version_of(r->name, iv, (int)sizeof iv);
+    const int o = vp_fmt(b, (int)sizeof b,
+                         "{\"name\":\"%s\",\"version\":\"%s\",\"arch\":\"\",\"type\":\"%s\","
+                         "\"summary\":\"%s\",\"state\":\"%s\",\"installed_version\":\"%s\"}",
+                         r->name, r->ver, r->type, r->summary,
+                         state_str(r->state), isinst ? iv : "");
+    out_raw(b, o);
+}
+
+/* page 不存在时的统一话术（VP_E_UNKNOWN 是"还没 update 过"，不是损坏） */
+static int no_index_hint(int rc)
+{
+    if (rc == VP_E_UNKNOWN) {
+        vp_log(VP_TAG, "index ERR reason=no-index hint=run-vpm-update-first path=%s",
+               "请先运行 vpm update");
+        out_line("vpm: 索引还没有生成（请先 update）");
+    }
+    return rc;
+}
+
+/* `vpm page --json --page <n> [--page-size <24>]` */
+static int cmd_page(void)
+{
+    char path[VP_MAX_PATH];
+    struct VpIdxRec* buf;
+    int rc, got = 0, total = 0, size = g_page_size, i, first = 1;
+
+    if (size < 1 || size > VPIDX_PAGE_MAX) {
+        vp_log(VP_TAG, "page FAILED reason=bad-page-size size=%d max=%d", size, VPIDX_PAGE_MAX);
+        return VP_E_USAGE;
+    }
+    if (idx_path(path, (int)sizeof path) != 0) return VP_E_PATH;
+    buf = (struct VpIdxRec*)vp_map((long)VPIDX_PAGE_MAX * (long)sizeof(struct VpIdxRec));
+    if (!buf) {
+        vp_log(VP_TAG, "page FAILED reason=nomem bytes=%d",
+               VPIDX_PAGE_MAX * (int)sizeof(struct VpIdxRec));
+        return VP_E_NOMEM;
+    }
+    rc = vp_idx_read_page(path, g_page, size, buf, VPIDX_PAGE_MAX, &got, &total);
+    if (rc != VP_OK) {
+        vp_log(VP_TAG, "page FAILED n=%d size=%d rc=%s", g_page, size, vp_err_name(rc));
+        return no_index_hint(rc);
+    }
+    if (g_opts.json) out_line("{\"packages\":[");
+    for (i = 0; i < got; i++) {
+        if (g_opts.json) {
+            if (!first) out_raw(",", 1);
+            emit_rec_json(&buf[i]);
+            first = 0;
+        } else {
+            vp_log(VP_TAG, "page item name=%s version=%s type=%s state=%s",
+                   buf[i].name, buf[i].ver, buf[i].type, state_str(buf[i].state));
+        }
+    }
+    if (g_opts.json) out_line("]}");
+    vp_log(VP_TAG, "page n=%d size=%d got=%d total=%d bytes=%d",
+           g_page, size, got, total, got * VPIDX_REC);
+    return VP_OK;
+}
+
+/* 搜索回调上下文：first 用来插逗号（回调不知道自己是不是第一条） */
+struct SearchCtx {
+    int json;
+    int first;
+};
+
+static int search_emit(const struct VpIdxRec* r, void* ud)
+{
+    struct SearchCtx* cx = (struct SearchCtx*)ud;
+    if (cx->json) {
+        char b[512];
+        /* 与旧 `vpm search --json` 的对象**字段与顺序完全一致**（name/version/summary/state） */
+        const int o = vp_fmt(b, (int)sizeof b,
+                             "{\"name\":\"%s\",\"version\":\"%s\",\"summary\":\"%s\",\"state\":\"%s\"}",
+                             r->name, r->ver, r->summary, state_str(r->state));
+        if (!cx->first) out_raw(",", 1);
+        out_raw(b, o);
+        cx->first = 0;
+    } else {
+        vp_log(VP_TAG, "hit name=%s version=%s state=%s summary=%s",
+               r->name, r->ver, state_str(r->state), r->summary);
+    }
+    return 0;
+}
+
+/* `vpm search --json [--limit <24>] [--skip <m>] <kw>` —— 落盘流式（name + summary 两条路径） */
+static int cmd_search_index(const char* kw)
+{
+    char path[VP_MAX_PATH];
+    struct SearchCtx cx;
+    int rc, hits = 0, scanned = 0;
+    const int limit = g_limit < 0 ? 0 : g_limit;
+
+    if (!kw || !*kw) {
+        vp_log(VP_TAG, "search FAILED reason=empty-keyword");
+        return VP_E_USAGE;
+    }
+    if (g_skip < 0) {
+        vp_log(VP_TAG, "search FAILED reason=bad-skip skip=%d", g_skip);
+        return VP_E_USAGE;
+    }
+    if (idx_path(path, (int)sizeof path) != 0) return VP_E_PATH;
+    cx.json = g_opts.json;
+    cx.first = 1;
+    if (g_opts.json) out_line("{\"packages\":[");
+    rc = vp_idx_search(path, kw, g_skip, limit, search_emit, &cx, &hits, &scanned);
+    if (g_opts.json) out_line("]}");     /* 无论成败都把 JSON 收完整（失败信息在退出码/日志里） */
+    if (rc != VP_OK) {
+        vp_log(VP_TAG, "search FAILED kw=%s rc=%s", kw, vp_err_name(rc));
+        return no_index_hint(rc);
+    }
+    return VP_OK;
+}
+
+/* `vpm list --json`：逐页流式（页大小 = 24 条 = 4.8 KiB 内存），不再经过 g_index */
+static int cmd_list_json_stream(void)
+{
+    char path[VP_MAX_PATH];
+    struct VpIdxRec* buf;
+    int page = 1, first = 1, total = 0, rc;
+
+    if (idx_path(path, (int)sizeof path) != 0) return VP_E_PATH;
+    buf = (struct VpIdxRec*)vp_map((long)VPIDX_PAGE_DEF * (long)sizeof(struct VpIdxRec));
+    if (!buf) {
+        vp_log(VP_TAG, "list FAILED reason=nomem bytes=%d",
+               VPIDX_PAGE_DEF * (int)sizeof(struct VpIdxRec));
+        return VP_E_NOMEM;
+    }
+    out_line("{\"packages\":[");
+    for (;;) {
+        int got = 0;
+        rc = vp_idx_read_page(path, page, VPIDX_PAGE_DEF, buf, VPIDX_PAGE_DEF, &got, &total);
+        if (rc != VP_OK) break;     /* 越过最后一页 -> CORRUPT（正常收尾，不再当成错误） */
+        for (int i = 0; i < got; i++) {
+            if (!first) out_raw(",", 1);
+            emit_rec_json(&buf[i]);
+            first = 0;
+        }
+        if (got < VPIDX_PAGE_DEF) break;
+        page++;
+    }
+    out_line("]}");
+    vp_log(VP_TAG, "list ok available=%d installed=%d", total, g_ndb);
+    return VP_OK;
+}
+
+/* 文本 list 也走索引：与 `--json` 同源（逐页读），只把对象换成原来那行人话。
+ * ★ arch 如实留空（200 B 记录里没有这一格）；src 用记录里的源序号查 g_src 的名字。 */
+static int cmd_list_index_text(void)
+{
+    char path[VP_MAX_PATH];
+    struct VpIdxRec* buf;
+    int page = 1, total = 0, rc;
+
+    if (idx_path(path, (int)sizeof path) != 0) return VP_E_PATH;
+    buf = (struct VpIdxRec*)vp_map((long)VPIDX_PAGE_DEF * (long)sizeof(struct VpIdxRec));
+    if (!buf) {
+        vp_log(VP_TAG, "list FAILED reason=nomem bytes=%d",
+               VPIDX_PAGE_DEF * (int)sizeof(struct VpIdxRec));
+        return VP_E_NOMEM;
+    }
+    for (;;) {
+        int got = 0;
+        rc = vp_idx_read_page(path, page, VPIDX_PAGE_DEF, buf, VPIDX_PAGE_DEF, &got, &total);
+        if (rc != VP_OK) break;     /* 越过最后一页：正常收尾 */
+        for (int i = 0; i < got; i++) {
+            const struct VpIdxRec* r = &buf[i];
+            const char* src = (r->src < g_nsrc) ? vp_pool_str(&g_pool, g_src[r->src].o_name) : "?";
+            vp_log(VP_TAG, "pkg name=%s version=%s arch=%s type=%s state=%s src=%s",
+                   r->name, r->ver, "", r->type, state_str(r->state), src);
+        }
+        if (got < VPIDX_PAGE_DEF) break;
+        page++;
+    }
+    vp_log(VP_TAG, "list ok available=%d installed=%d", total, g_ndb);
+    return VP_OK;
 }
 
 /* ==================== 自检（逻辑层） ==================== */
@@ -958,7 +1173,8 @@ static void usage(void) {
     out_line("usage: vpm [options] <command> [args]");
     out_line("  update                     refresh indexes from all sources");
     out_line("  list [--json]              available + installed packages");
-    out_line("  search <kw> [--json]       search name/summary");
+    out_line("  page --json --page <n> [--page-size <24>]   one page from the on-disk index");
+    out_line("  search <kw> [--json] [--limit <24>] [--skip <m>]   streamed search (name/summary)");
     out_line("  info <name>                show one package");
     out_line("  install <name|file.vpm|file.deb> ...   install with dependencies");
     out_line("  remove <name> ...          uninstall (files + registry entry)");
@@ -968,6 +1184,7 @@ static void usage(void) {
     out_line("  selftest                   built-in logic self-test");
     out_line("  lockprobe                  ★ flock/fcntl 文件锁的跨进程证据（fork + 阻塞 + 退出自动放锁）");
     out_line("options: --yes --root <dir> --json --dry-run --force-depends -v");
+    out_line("         --page <n> --page-size <1..128> --limit <n> --skip <n> --machine-progress");
     out_line("no arguments: run every line of /etc/vpm/task (batch mode)");
 }
 
@@ -1006,14 +1223,29 @@ static int run_one_body(const char* cmd, const char* const* args, int nargs) {
         rc = vp_sources_load(err, (int)sizeof(err));
         if (rc == VP_OK) rc = vp_sources_show();
     } else if (vp_streq(cmd, "list")) {
-        rc = vp_sources_load(err, (int)sizeof(err));
-        if (rc == VP_OK) (void)vp_index_merge(err, (int)sizeof(err));
-        if (rc == VP_OK) rc = cmd_list();
+        /* ★ v0.14.0：**文本 list 与 --json 都走落盘索引**（索引才是"可分页/可查"的那份真源）。
+         *   为什么文本也改：update 失败时（例如某源正文写坏 → index-build 失败、旧索引原封不动），
+         *   `list` 若还去合并 lists，就会撞上盘上那份坏正文而少报包 —— 而恰恰这时最需要
+         *   "旧索引照旧可用"（P2-8）。索引不存在（还没 update 过）才退回合并路径。 */
+        char ip[VP_MAX_PATH];
+        const int have_idx = (idx_path(ip, (int)sizeof ip) == 0) && vp_exists(ip);
+        rc = vp_sources_load(err, (int)sizeof(err));      /* 文本 list 要打源名（g_src） */
+        if (rc == VP_OK && have_idx) {
+            rc = g_opts.json ? cmd_list_json_stream() : cmd_list_index_text();
+        } else if (rc == VP_OK) {
+            if (g_opts.json) vp_log(VP_TAG, "list json state=no-index fallback=lists");
+            (void)vp_index_merge(err, (int)sizeof(err));
+            rc = cmd_list();
+        }
+    } else if (vp_streq(cmd, "page")) {
+        /* 只读落盘索引：不 load sources / 不合并 lists，内存 O(一页) */
+        (void)idx_opts(args, nargs);          /* 任务文件入口也要能解析 --page/--page-size */
+        rc = cmd_page();
     } else if (vp_streq(cmd, "search")) {
-        if (nargs < 1) { usage(); return VP_E_USAGE; }
-        rc = vp_sources_load(err, (int)sizeof(err));
-        if (rc == VP_OK) (void)vp_index_merge(err, (int)sizeof(err));
-        if (rc == VP_OK) rc = cmd_search(args[0]);
+        /* ★ v0.14.0：落盘流式搜索（name + summary 两条路径），不再灌 g_index */
+        const char* kw = idx_opts(args, nargs);   /* 跳过 --limit/--skip，取第一个非选项参数 */
+        if (!kw) { usage(); return VP_E_USAGE; }
+        rc = cmd_search_index(kw);
     } else if (vp_streq(cmd, "info")) {
         if (nargs < 1) { usage(); return VP_E_USAGE; }
         rc = vp_sources_load(err, (int)sizeof(err));
@@ -1040,7 +1272,26 @@ static int run_one_body(const char* cmd, const char* const* args, int nargs) {
     } else {
         out_line("vpm: unknown command %s", cmd);
         usage();
-        return VP_E_USAGE;
+    }
+    /* ★ v0.14.0：install/remove 成功后删掉各源的 .mark（方案 §5 判据 ④）——
+     *   本地装了什么不影响**索引内容**（记录是从 lists 来的），但"下次 update 走全量"是
+     *   方案写死的契约，所以这里照做并打一行账。
+     * ★ 同时把落盘索引的 state 刷成真值：商店（st_db.c + st_model.c）**只信 r->state**，
+     *   不刷新的话"装完 3 个包商店仍显示 0 已安装"（appstore64_test R14）。 */
+    if (rc == VP_OK && (vp_streq(cmd, "install") || vp_streq(cmd, "remove"))) {
+        char e2[128];
+        char ip[VP_MAX_PATH];
+        int src2;
+        e2[0] = 0;
+        if (g_nsrc <= 0) (void)vp_sources_load(e2, (int)sizeof e2);
+        vp_index_marks_drop();
+        /* state 同步失败**不改**命令结果（包已经装/卸好了），但日志必须看得见 */
+        if (idx_path(ip, (int)sizeof ip) == 0) {
+            src2 = vp_idx_sync_state(ip);
+            if (src2 != VP_OK)
+                vp_log(VP_TAG, "done cmd=%s state=sync-failed rc=%s (包已%s，索引 state 仍是旧值)",
+                       cmd, vp_err_name(src2), vp_streq(cmd, "install") ? "装好" : "卸好");
+        }
     }
     if (rc != VP_OK) {
         vp_log(VP_TAG, "done cmd=%s rc=%d error=%s why=%s", cmd, rc, vp_err_name(rc),
@@ -1291,6 +1542,13 @@ int main(int argc, char** argv) {
         if (vp_streq(a, "--force-depends")) { g_opts.force_depends = 1; continue; }
         /* ★ v0.12.20：机器可读进度（只有应用商店会用；见 vp_progress 的说明） */
         if (vp_streq(a, "--machine-progress")) { g_machine_prog = 1; continue; }
+        /* ★ v0.14.0：分页/搜索的数值参数。放在这里（不是各命令里）有两个原因：
+         *   ① 商店 runner 在**每条**命令后面都追加 --machine-progress，所以参数位置不固定；
+         *   ② 这三个开关在任何位置都能被吃掉，命令体只读全局量，不需要各自解析。 */
+        if (vp_streq(a, "--page"))      { if (i + 1 < argc) g_page = vp_atoi(argv[++i]); continue; }
+        if (vp_streq(a, "--page-size")) { if (i + 1 < argc) g_page_size = vp_atoi(argv[++i]); continue; }
+        if (vp_streq(a, "--limit"))     { if (i + 1 < argc) g_limit = vp_atoi(argv[++i]); continue; }
+        if (vp_streq(a, "--skip"))      { if (i + 1 < argc) g_skip = vp_atoi(argv[++i]); continue; }
         if (vp_streq(a, "--root")) {
             if (i + 1 < argc) vp_strcpy_cap(g_root, VP_MAX_PATH, argv[++i]);
             continue;

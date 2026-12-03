@@ -129,6 +129,15 @@ off_t lseek(int fd, off_t off, int whence) {
     return (r < 0) ? (off_t)v64_errno_lx(r) : (off_t)r;
 }
 
+/* pread（★ v0.14.0）：Linux 号段 17，内核有真实现（kernel/syscall64.cpp:2016 -> fs64_read_range64）。
+ * 语义裁剪如实写在 unistd.h：单次最多 LX64_READ_MAX=4096 字节，内核自己截短（返回短读，不报错）。 */
+ssize_t pread(int fd, void* buf, size_t len, off_t off) {
+    if (!buf) { errno = EFAULT; return -1; }
+    if (len == 0) return 0;
+    const long r = __v64_syscall(V64_LX_PREAD, (long)fd, (long)(uintptr_t)buf, (long)len, (long)off, 0);
+    return (r < 0) ? (ssize_t)v64_errno_lx(r) : (ssize_t)r;
+}
+
 int stat(const char* path, struct stat* st) {
     if (!path || !st) { errno = EFAULT; return -1; }
     const long r = __v64_syscall(V64_LX_STAT, (long)(uintptr_t)path, (long)(uintptr_t)st, 0, 0, 0);

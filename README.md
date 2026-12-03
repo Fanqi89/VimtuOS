@@ -269,6 +269,17 @@ py -3 tests/<模块>_test.py              # 单跑一条
 - 应用（`/bin/*`）：终端 shell、文件管理器、文本编辑器、计算器、扫雷、任务管理器、系统监视器、
   设置、关于、回收站、应用商店 + 包管理器（`.deb` 与自有 VAP64）、图片查看器、网络工具、
   Ring 3 合成器 `/bin/wm`、PE 装载器 `/bin/peload`、PE 体检器 `/bin/peinfo`、Ring 3 ext4 服务、drvwatch。
+- **记事本**（v0.14.0，`kernel/notepad64.cpp`，内核内 GUI 窗口）：双击文本/代码文件即**可编辑**
+  （不再只读），caret + 行/列状态栏、UTF-8 边界安全的插入/退格/删除、Home/End（+Ctrl 版）、
+  PageUp/PageDown/滚轮、`Ctrl+S` 分块保存（只读卷/空间不足/超 256 KiB 都**弹窗**，绝不静默）、`Ctrl+N` / `F2` 新建；
+  开始菜单「记事本」（`builtin:notepad`）与老 `/bin/edit`（终端 TUI）并存。
+- **应用商店（v0.14.0 重构）**：Win10 风格 **216×112 卡片网格**（724 宽算 3 列 × 3 行 = 一屏 9 张），
+  **落盘索引 + 分页懒加载**（`/var/lib/vpm/index/vpm.db`，定长 200 B 记录 + `pread` 按偏移只读一页 24 条，
+  首屏只读 1 页；滚动只提交新露出的条带，**不做整窗重绘**）；搜索走**落盘流式扫描**（返回前 N 条，不把全库读进内存，
+  能搜到不在第 1 页的包）；首次全量 / 后续条件请求（`If-None-Match`/`If-Modified-Since`）+ **304 不算失败**，
+  拉完无论 changed/unchanged 都重载第 1 页重绘。
+  ★ 如实说明：卡片图标是**圆角色块 + 首字母**（`Manifest-Icon` 只是图标名字符串，**没有**图片解码链路）；
+  ★ 如实说明：列数按**固定客户区宽 724** 计算，内核没有窗口尺寸通知，**"放大窗口自动增列"未实现**。
 - 运行时：自有 libc、musl 静态程序、自有动态链接器、Lua、TCC、gzip、tar、make、busybox、**MicroPython**（终端里 `1+1` → `2`）。
 - 设置：主题/壁纸/头像/字号/鼠标灵敏度/缩放/声音/Dock 尺寸… 约 40 个键持久化（store A/B 双槽 + 世代号）。
 
@@ -404,7 +415,9 @@ Vimtu64/
 │   ├── shell/                 终端 shell
 │   ├── wm/                    Ring 3 合成器（顶栏 / 时钟 / 面板 / TTF 标题）
 │   ├── drivers/               ext4svc.c（Ring 3 ext4 服务）+ drvwatch.c（观察者）
-│   ├── store/                 应用商店 store.c + vpkg.c + ar/xz/zstd/gzip/tar 引擎
+│   ├── store/                 应用商店 GUI（st_ui/st_input/st_model/st_db 分页 + st_vpm IPC）
+│   │                          + vpkg.c 与 ar/xz/zstd/gzip/tar 引擎（命令行 / 旧后端）
+│   ├── vpm/                   包管理器（vpm.c + vp_idx.c 落盘索引 + vp_src/vp_http/vp_rel/vp_txn/vp_db）
 │   ├── win/                   peload（PE 装载器）+ peload_crt（Windows 运行期）+ peinfo
 │   ├── viewer/ lua/ tcc/ busybox/ make/ tar/ gzip/ micropython/ net/ vmtool/
 │   ├── apps/                  示例与夹具程序（hello / libctest / dynhello / wlclient …）

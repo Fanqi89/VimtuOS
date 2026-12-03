@@ -30,7 +30,7 @@ if [ "$1" = "--host" ]; then
     HOST_OUT=$BUILD/host
     mkdir -p "$HOST_OUT"
     HOBJS=""
-    for f in vp_globals vp_util vp_os_host vp_fmt vp_deb vp_rel vp_db vp_txn vp_src vp_http vpm; do
+    for f in vp_globals vp_util vp_os_host vp_idx vp_fmt vp_deb vp_rel vp_db vp_txn vp_src vp_http vpm; do
         [ -f "user/vpm/$f.c" ] || continue
         gcc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
             -DVP_HOST_BUILD=1 -I user/vpm -I user/store -c "user/vpm/$f.c" -o "$HOST_OUT/$f.o"
@@ -65,7 +65,7 @@ LIB_OBJS="$OBJ/syscall.c.o $OBJ/string.c.o $OBJ/stdlib.c.o $OBJ/stdio.c.o $OBJ/c
 $CC $CFLAGS_COMMON $CFLAGS_NOSSE -I user/store -c user/store/vs_gzip.c -o "$OBJ/vs_gzip.o"
 
 # ---- vpm 自己的模块 ----
-VPM_MODS="vp_globals vp_util vp_os_ring3 vp_fmt vp_deb vp_rel vp_db vp_txn vp_src vp_http vpm"
+VPM_MODS="vp_globals vp_util vp_os_ring3 vp_idx vp_fmt vp_deb vp_rel vp_db vp_txn vp_src vp_http vpm"
 VPM_OBJS=""
 for f in $VPM_MODS; do
     if [ ! -f "user/vpm/$f.c" ]; then echo "  MISSING user/vpm/$f.c" >&2; exit 1; fi

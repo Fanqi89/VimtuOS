@@ -77,7 +77,15 @@
 const char* vp_err_name(int code);          /* "depends" / "conflict" / ... */
 
 /* ==================== 上限 ==================== */
-#define VP_MAX_PKGS      4096      /* 索引 + 已装库各自的条数上限 */
+/* ★ v0.14.0：VP_MAX_PKGS 从"功能上限"降级成**硬保护上限**。
+ *   索引正文已经落盘（/var/lib/vpm/index/vpm.db，格式真源 user/vpm/vp_idx.h），
+ *   内存里不再有 [VP_MAX_PKGS] 的定长表：install/list 时按索引**实际条数**
+ *   vp_map(count * sizeof(struct VpPkg))，容量记在 g_index_cap。
+ *   这个数只用来挡"索引文件被人为写成天文数字"（rec_count 荒谬时直接 VP_E_NOMEM），
+ *   **不是**功能上限 —— 5000/50000 个包都不该撞它。
+ *   g_db（已装库）仍按 VP_MAX_DB=4096 的定长表（本轮不动已装库与落盘清单）。 */
+#define VP_MAX_PKGS      200000    /* 硬保护上限（不是功能上限，见上面的注释） */
+#define VP_MAX_DB        4096      /* 已装库条数上限（原 VP_MAX_PKGS 的旧值，行为不变） */
 #define VP_MAX_FILES     16384     /* 全库落盘清单条数上限（Debian libc6 = 285 条） */
 #define VP_MAX_SOURCES   8
 #define VP_MAX_PLAN      256       /* 一次 install 最多装几个包（含依赖闭包） */
@@ -237,6 +245,15 @@ struct VpStat { long long size; int kind; };   /* kind: 1=文件 2=目录 */
 int   vp_open(const char* path, int flags);                 /* >=0 fd / -errno */
 long  vp_read(int fd, void* buf, long n);
 long  vp_write(int fd, const void* buf, long n);
+/* ★ v0.14.0：按**偏移**读/写（两个后端各一份、签名完全一致）。
+ *   * 为什么加：落盘索引 /var/lib/vpm/index/vpm.db 的分页与搜索必须"按偏移读一条/一页"，
+ *     绝不整文件回读（vp_idx.h 的 §内存口径）。ring3 = pread64(系统调用 17)，
+ *     host = fseeko+fread。
+ *   * vp_pwrite 在 ring3 **没有内核原语**（内核只实现了 17/pread64，18/pwrite 未实现）：
+ *     ring3 侧如实退化成 "lseek+write"（**会移动 fd 游标**，且不是原子写），
+ *     宿主侧是真的 _lseeki64+_write。调用方只能依赖公共子集：顺序写 / 写完自己 close。 */
+long  vp_pread(int fd, void* buf, long len, long long off);   /* 已读字节数 / 负错误 */
+long  vp_pwrite(int fd, const void* buf, long len, long long off);
 int   vp_close(int fd);
 int   vp_unlink(const char* path);
 int   vp_mkdir(const char* path, int mode);
@@ -348,9 +365,14 @@ int  vp_pkg_extract(const char* path, const struct VpPkgHdr* h,
 extern struct VpPool  g_pool;      /* 字符串池（mmap VP_POOL_BYTES） */
 extern struct VpInts  g_ints;      /* 依赖组偏移表（mmap VP_INT_POOL 个 int） */
 extern struct VpFile* g_files;     /* [VP_MAX_FILES] */
-extern struct VpPkg*  g_index;     /* [VP_MAX_PKGS] */
+/* ★ v0.14.0：g_index 的表**不再在 vp_global_init() 里按定长 mmap** ——
+ *   install/list/… 时按落盘索引的实际条数 vp_map(count * sizeof(struct VpPkg))，
+ *   容量记在 g_index_cap（= 表能放几条）。任何 "表满" 判断一律用 g_nindex >= g_index_cap，
+ *   不许再写 VP_MAX_PKGS（那是硬保护上限，见文件头）。g_index_cap == 0 = 还没装载。 */
+extern struct VpPkg*  g_index;     /* [g_index_cap]（0 = 未装载） */
 extern int            g_nindex;
-extern struct VpInst* g_db;        /* [VP_MAX_PKGS] */
+extern int            g_index_cap;
+extern struct VpInst* g_db;        /* [VP_MAX_DB] */
 extern int            g_ndb;
 extern struct VpSource* g_src;     /* [VP_MAX_SOURCES] */
 extern int            g_nsrc;
@@ -432,13 +454,47 @@ int  vp_txn_recover(void);
 /* ==================== vp_src.c：多源 + 索引 ==================== */
 int  vp_sources_load(char* err, int errcap);           /* 读 /etc/vpm/sources.list */
 int  vp_sources_show(void);                            /* `vpm sources` */
-/* 拉取所有启用源的 Packages（file:// 直接读；http:// 走 vp_http）。
- * 每个源一份 /var/lib/vpm/lists/<name>.Packages；随后 vp_index_merge 载入 g_index[]。 */
+/* ★ v0.14.0：update = 逐源拉取（条件请求 + 304）→ 写 lists 下的 Packages + mark
+ *   → **无论 full/delta/unchanged/failed 都重建落盘索引**（vp_idx_build，真源 vp_idx.h）。
+ *   失败源保留上次成功的 lists 参与下次重建（"保留上次成功索引参与分页"）。 */
 int  vp_index_update(char* err, int errcap);
-int  vp_index_merge(char* err, int errcap);            /* 合并（同包同名取最高版本，记录 src）*/
+/* 把 lists 下的 Packages 合并进 g_index（同包同名取最高版本，记录 src）。
+ * 容量按**索引文件的实际条数 + lists 的 stanza 上界**来 vp_map（不再有 4096 定长表）。 */
+int  vp_index_merge(char* err, int errcap);
+/* ★ install/info/文本 list 的入口：先按索引实际条数定容 g_index（g_index_cap），再合并。
+ *   为什么还要合并：200 B 的落盘记录里**没有** Filename/SHA256/Depends —— 只靠索引
+ *   装包会静默丢掉依赖，所以 install 必须回 lists 拿全字段（见交接单的偏差登记）。 */
+int  vp_index_load_full(char* err, int errcap);
+/* 删掉所有 <name>.mark（install/remove 之后调用）：下次 update 按"标记不存在"走 full，
+ * 与方案 §5 的判据 ④ 对齐。失败只是一行日志，不影响命令结果。 */
+void vp_index_marks_drop(void);
 /* 在 g_index 里找 name 的最高版本满足 op/ver 的下标（-1 = 没有）。确定性。 */
 int  vp_index_best(const char* name, int op, const char* ver);
 int  vp_index_provides(const char* name);              /* 虚包：返回提供者下标 / -1 */
+
+/* ★ v0.14.0：**带请求头 + 回传状态码**的 GET（条件请求 / 304 用）。
+ *   旧 vp_http_get / vp_http_get_file 的行为与签名**一个字都不改**（那是已验证过的取包路径）。
+ *   extra/nextra：额外请求行（每条形如 "If-None-Match: \"abc\""，不带 CRLF）。
+ *   out 回传 status / etag / lastmod / content_length / chunked。
+ *   返回：VP_OK（2xx，body 已写进 out_buf 或 dst_path）
+ *         VP_HTTP_NOTMOD（★ = **304 且是成功**：不读 body、不写文件；out->status == 304）
+ *         其它错误码与旧函数一致（404 -> VP_E_UNKNOWN，其余非 2xx -> VP_E_FORMAT）。
+ *   为什么 304 要单独一个码：把它当 200 解析空 body = 静默清空索引；当 FORMAT = 误报警。 */
+#define VP_HTTP_NOTMOD   100      /* 与 VP_E_* 不冲突（那些是 0..18） */
+struct VpHttpResp {
+    int       status;             /* HTTP 状态码；0 = 没拿到状态行 */
+    char      etag[128];          /* ETag（没有就是空串） */
+    char      lastmod[64];        /* Last-Modified（没有就是空串） */
+    long long content_length;     /* -1 = 响应没给 Content-Length */
+    int       chunked;            /* 1 = Transfer-Encoding: chunked */
+};
+int  vp_http_get_hdr(const char* url, const char* const* extra, int nextra,
+                     unsigned char* out, int cap, int* out_len,
+                     struct VpHttpResp* rsp, char* err, int errcap);
+/* 同上的**流式落盘**版本（索引/包体大文件用）。 */
+int  vp_http_get_file_hdr(const char* url, const char* const* extra, int nextra,
+                          const char* dst_path, long long* out_bytes,
+                          struct VpHttpResp* rsp, char* err, int errcap);
 
 /* ==================== vp_http.c：ring3 HTTP/1.1 客户端 ==================== */
 /* GET 一个绝对 URL，把响应体写进 out（cap 上限），*out_len 得实际长度。

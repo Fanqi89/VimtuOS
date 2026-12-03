@@ -532,10 +532,13 @@ static int db_parse(const char* s, int n, int* ftotal, char* err, int errcap) {
                              vp_pool_str(&g_pool, c.in.o_m_exec)[0] != 0 ||
                              vp_pool_str(&g_pool, c.in.o_m_icon)[0] != 0) ? 1 : 0;
 
-        if (g_ndb >= VP_MAX_PKGS) {
+        /* ★ v0.14.0：已装库的容量仍是 VP_MAX_DB（= 旧的 4096，本轮不动库/清单的落盘改造）。
+         *   这里**不能**用 VP_MAX_PKGS —— 那个数已经降级成索引的硬保护上限（200000），
+         *   拿它判 g_db 的下标会直接写出表外。 */
+        if (g_ndb >= VP_MAX_DB) {
             if (err && errcap > 0) {
-                vp_fmt(err, errcap, "state db too big: more than VP_MAX_PKGS=%d stanzas (not truncated)",
-                       VP_MAX_PKGS);
+                vp_fmt(err, errcap, "state db too big: more than VP_MAX_DB=%d stanzas (not truncated)",
+                       VP_MAX_DB);
             }
             return VP_E_NOMEM;
         }

@@ -136,6 +136,15 @@ void ev64_mouse64(uint32_t type, uint32_t code, int32_t x, int32_t y,
 // 目标进程如果正持有焦点/捕获，就把它们清掉并打点（reason = \"exit\"）。
 void ev64_proc_release64(int pid);
 
+// ★ v0.14.0：**内核代客户端设键盘焦点**。
+//   为什么需要：焦点迁移原本只有两条路 —— ① 鼠标按下命中客户窗口（`pointer-hit`）
+//   ② 客户端自己 `ev64_poll64(..., EV64_FLAG_FOCUS64)`。于是"从开始菜单启动一个应用"这条路上，
+//   窗口起来了却谁也拿不到键盘：实测 `/bin/browser` 只打了 `[WL64] surface create … pid=28`、
+//   没有 `[EV64] focus pid=28`，用户打字没反应 = "看起来没打开"。
+//   现在 wl64 在**新窗口创建时**代它设一次焦点（reason=surface-create），这也是桌面系统的常规语义。
+//   pid<=0（内核窗口/共享地址空间模式）或焦点已经是它 → 什么都不做，不产假打点。
+void ev64_focus_set64(int pid, const char* reason);
+
 // ==================== 自检（启动期；位掩码，0 = 全过）====================
 // bit0 结构体布局（40 字节 + 字段偏移）、bit1 队列语义（满丢最旧 + 计数）、
 // bit2 焦点/捕获路由表（申请 -> 路由 -> 释放）、bit3 常量自洽（flags/mods/btn 不重叠）。

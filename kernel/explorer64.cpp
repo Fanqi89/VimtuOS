@@ -43,6 +43,7 @@
 #include "desktopops64.h"   // ★ v0.11.1：拖到桌面的落点（desktopops64_add_file64）
 #include "icons64.h"   // ★ v0.11.4：地址栏三按钮换成图标包里的 chevron 真图标（回落像素三角）
 #include "trash64.h"   // ★ v0.11.6：删除 = 移入 /Recycle（回收站）；恢复 / 永久删除 / 清空都在这一层
+#include "notepad64.h"  // ★ v0.14.0：文本 = 内核记事本（可编辑 + Ctrl+S）；预览仍是回退路径
 
 // ==================== 几何常量（与脚本共享，勿乱改）====================
 #define EXP_WIN_X 120
@@ -2714,9 +2715,30 @@ static void exp_open_item(int i) {
                 }
                 exp_msg(gui64_tr("App store is not available", "应用商店不可用"));
                 return;
-            case EXP_RT_TEXT:
-                exp_open_preview(full, d->name);       // 文本/代码：允许用文本编辑器打开
+            case EXP_RT_TEXT: {
+                // ★ v0.14.0：文本从"只能看"升级成**内核记事本**（kernel/notepad64.*：可编辑 + Ctrl+S 保存）。
+                //   预览那一套（exp_open_preview / prev_draw / prev_wheel）**原样保留**作为回退路径：
+                //   notepad64_open64 失败（路径读不出来 / 没有空闲窗口槽）时回退，并留一行可 grep 的证据。
+                const int nid = notepad64_open64(full);
+                if (nid >= 0) {
+                    // 既有打点**照旧**：tests/viewer64_test.py 与 tests/explorer64_test.py 按这一行计数
+                    // （bytes = 目录项里的字节数；装载成功时它与记事本实际读入的 len 相同）。
+                    dbg64_line_begin64();
+                    dbg64_str("[UI] explorer preview name=");
+                    dbg64_str(d->name);
+                    dbg64_str(" bytes=");
+                    dbg64_dec((uint64_t)d->size);
+                    dbg64_nl();
+                    dbg64_line_end64();
+                    return;
+                }
+                dbg64_line_begin64();
+                dbg64_str("[UI] explorer route fallback=preview reason=notepad");
+                dbg64_nl();
+                dbg64_line_end64();
+                exp_open_preview(full, d->name);       // 文本/代码：回退到只读预览（既有路径，不删）
                 return;
+            }
             case EXP_RT_BINARY:
                 // ⑤ 绝对禁止文本打开
                 exp_msg(gui64_tr("Binary file cannot be previewed (Ctrl+O to choose an app)",

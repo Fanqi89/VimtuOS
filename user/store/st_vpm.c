@@ -1,4 +1,4 @@
-/* st_vpm.c - ★ v0.12.19：商店与 vpm 的**唯一** IPC（预 fork 的 runner + 两条管道 + 进度文件）
+/* st_vpm.c - ★ v0.14.0：商店与 vpm 的**唯一** IPC（预 fork 的 runner + 两条管道 + 进度）
  *
  * 为什么不是"每次 install 现 fork 一次"：
  *   本内核的 fork 是**整页物理复制**，上限 256 页（≈1 MiB，见 kernel/proc64.cpp 的
@@ -8,13 +8,16 @@
  *
  * 结构（两条管道，都是"父写子读/子写父读"的单向流）：
  *
- *   store ──cmd pipe──▶ runner ──fork+exec──▶ /bin/vpm list|install|remove
+ *   store ──cmd pipe──▶ runner ──fork+exec──▶ /bin/vpm update|search|install|remove
  *     ▲                                          │
  *     └──────────out pipe（vpm 的 stdout）◀──────┘
  *
  *   * vpm 的 stdout 直接就是 out pipe：runner 在 exec 前只 dup2 了 stdout，**vpm 一行都没改**；
  *   * runner 自己只在每条命令结束时写一行内部协议 `##ST-DONE <code>`，
  *     父进程把它截走（不上串口、不进日志），所以对用户来说看到的全是 vpm 自己的输出。
+ *   * ★ v0.14.0：runner 把命令的 arg 段**按空格拆成多个 argv 词元**再 exec（见下面那段注释），
+ *     所以 `search --json --limit 24 --skip 0 <kw>` 能被 vpm 正确解析成 5 个参数；
+ *     `list --json` 那条路已整体删除（浏览态改走落盘索引分页，见 st_db.c）。
  *   * 进度**也走管道**（★ v0.12.20 起）：runner 给每条 vpm 命令追加 --machine-progress，
  *     vpm 每个阶段多打一行 `##ST-PROG <phase> <pct> <name>`，父进程截走并喂 st_vpm_progress_feed。
  *     v0.12.19 是"商店每 150 ms 读一次 /var/lib/vpm/progress"，那是真实的磁盘访问，
@@ -22,7 +25,7 @@
  *
  * 打点（验收脚本按这些串 grep）：
  *   [STORE] runner pid=<n> argv=/bin/vpm
- *   [STORE] vpm spawn cmd=<list|install|remove> arg=<x>
+ *   [STORE] vpm spawn cmd=<update|search|install|remove> arg=<x>
  *   [STORE] vpm line "<vpm 的原话>"
  *   [STORE] vpm exit code=<n> lines=<n>
  */
@@ -52,12 +55,12 @@ static void sys_exit(int code) { (void)__v64_int80(2, code, 0, 0, 0); for (;;) {
 static long sys_nonblock(int fd) { return __v64_syscall(72, fd, 4, 0x800, 0, 0); }
 
 /* 每次 fork 都在父/子各拷一份的静态缓冲（子进程里用，父进程看不见） */
-static char g_line[160];
+static char g_line[192];
 
 /* ==================== runner（子进程那一侧）==================== */
 static void runner_loop(int rfd) {
-    static char cmd[32];
-    static char arg[40];
+    static char cmd[36];
+    static char arg[96];              /* ★ v0.14.0：搜索命令更长（--json --limit 24 --skip 0 <kw>） */
     char chunk[64];
     int have = 0;                       /* g_line 里已有的字节数（跨 chunk 续行用） */
     g_line[0] = 0;
@@ -95,12 +98,32 @@ static void runner_loop(int rfd) {
              *   `##ST-PROG <phase> <pct> <name>` 到 stdout（= 我们接着的这条 out pipe）。
              *   这就是**并发修复的落地**：商店不再去读 /var/lib/vpm/progress，
              *   一次盘都不用碰，vpm 写盘期间没有任何并发读者（原因见 st_vpm.c 文件头）。 */
+            /* ★ v0.14.0：把 arg 按空格**拆成多个 argv 词元**再交给 vpm。
+             *   之前整段 arg 只当一个参数：`list --json` 恰好只有一个词元所以看不出问题，
+             *   但 `search --json --limit 24 --skip 0 <kw>` 若整段当一个参数，vpm 收到的是
+             *   一个带空格的畸形参数（必挂）。拆词后两条命令的 argv 形态都正确：
+             *     vpm list --json --machine-progress
+             *     vpm search --json --limit 24 --skip 0 <kw> --machine-progress
+             *   ★ 内部协议（##ST-DONE/##ST-PROG/##ST-PID/##ST-CMD）一个字都没改。 */
             static char mflag[] = "--machine-progress";
-            char* argv[6];
-            argv[0] = (char*)(unsigned long)ST_VPM_PATH;
-            argv[1] = cmd;
-            int narg = 2;
-            if (arg[0]) { argv[2] = arg; narg = 3; }
+            static char toks[6][40];
+            char* argv[10];
+            int narg = 0;
+            argv[narg++] = (char*)(unsigned long)ST_VPM_PATH;
+            argv[narg++] = cmd;
+            {
+                int ti = 0, i3 = 0;
+                while (arg[i3] && ti < (int)(sizeof(toks) / sizeof(toks[0]))) {
+                    int k2 = 0;
+                    while (arg[i3] == ' ') i3++;
+                    if (!arg[i3]) break;
+                    while (arg[i3] && arg[i3] != ' ' && k2 < (int)sizeof(toks[0]) - 1)
+                        toks[ti][k2++] = arg[i3++];
+                    toks[ti][k2] = 0;
+                    ti++;
+                }
+                for (int t = 0; t < ti && narg < 8; t++) argv[narg++] = toks[t];
+            }
             argv[narg++] = mflag;
             argv[narg] = 0;
             static char* envp[1];
@@ -171,11 +194,17 @@ int st_run_submit(const char* line) {
 
 /* 非阻塞读：把 out pipe 里现有的字节全读走，按行切分。
  *   * 内部协议行（##ST-DONE）→ 写 *code_out，不进日志；
- *   * 其它行 → 进日志（[STORE] vpm line "..."）+ 若是 list 命令则同时进 JSON 缓冲。
- * 返回处理的行数。 */
+ *   * 其它行 → 进日志（[STORE] vpm line "..."）+ 若是 search 命令则同时进 JSON 缓冲。
+ * 返回处理的行数。
+ *
+ * ★ v0.14.0：JSON 缓冲只服务 `vpm search --json`（浏览态走落盘索引的分页读取，
+ *   不再有 `list --json` 全量灌数组那条路）。行缓冲从 512 涨到 1024：
+ *   一条 JSON 对象最长约 400 B（summary 96 + name 64 + 版本/类型/尺寸），
+ *   缓冲区不够时**如实打** [STORE] vpm truncated bytes=<n>，不假装解析完整。 */
 int st_run_poll(struct StApp* a, int* code_out) {
-    static char acc[512];
+    static char acc[1024];
     static int acc_n = 0;
+    static int acc_drop = 0;              /* 本行因缓冲不够被丢掉的字节数（如实记账） */
     int lines = 0;
     if (g_out_fd < 0 || !a) return 0;
 
@@ -192,10 +221,17 @@ int st_run_poll(struct StApp* a, int* code_out) {
             if (c == '\r') continue;
             if (c != '\n') {
                 if (acc_n < (int)sizeof(acc) - 1) acc[acc_n++] = c;
+                else acc_drop++;
                 continue;
             }
             acc[acc_n] = 0;
             acc_n = 0;
+            if (acc_drop > 0) {
+                /* 一行超长：这一行解析必然不完整 —— 如实打点，绝不当作完整 JSON 用 */
+                printf("[STORE] vpm truncated bytes=%d\n", acc_drop);
+                (void)fflush(0);
+                acc_drop = 0;
+            }
             if (!acc[0]) continue;
             if (acc[0] == '#' && acc[1] == '#' && acc[2] == 'S') {
                 /* 取标签**后面**那个十进制数（标签自己带 '-'，不能从行首开始扫数字，
@@ -273,7 +309,8 @@ int st_run_poll(struct StApp* a, int* code_out) {
             }
             /* 真正的 vpm 输出行 */
             a->vcmd_lines++;
-            if (a->vcmd == ST_CMD_LIST && a->vjson_n + acc_n + 2 < (int)sizeof(a->vjson)) {
+            /* JSON 只截 `vpm search --json` 的输出（v0.14.0：list --json 已整体删除） */
+            if (a->vcmd == ST_CMD_SEARCH && a->vjson_n + acc_n + 2 < (int)sizeof(a->vjson)) {
                 for (int k = 0; acc[k] && a->vjson_n + 1 < (int)sizeof(a->vjson); k++)
                     a->vjson[a->vjson_n++] = acc[k];
                 a->vjson[a->vjson_n++] = '\n';

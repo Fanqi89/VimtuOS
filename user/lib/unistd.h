@@ -28,6 +28,11 @@ int     unlink(const char* path);
 int     chdir(const char* path);
 char*   getcwd(char* buf, size_t size);
 off_t   lseek(int fd, off_t off, int whence);
+/* ★ v0.14.0：pread(fd, buf, len, off) —— Linux 号段 17（V64_LX_PREAD），内核 kernel/syscall64.cpp:2016
+ *   有真实现：按偏移读、**不动** fd 游标、单次最多 LX64_READ_MAX=4096 字节（超了自己截）。
+ *   返回已读字节数 / -1 + errno。这里只给一处包装，落盘索引（vpm）与商店共用同一条原语。
+ *   ★ 内核**没有** pwrite（18 号未实现），所以这里也不提供假的 pwrite。 */
+ssize_t pread(int fd, void* buf, size_t len, off_t off);
 
 int     getpid(void);
 unsigned sleep(unsigned seconds);          /* 秒 -> 内核 ms 睡眠（向上取整到 ms） */

@@ -59,20 +59,48 @@ SOURCES_VOL = "/etc/vpm/sources.list"
 REPO_VOL = "/opt/vpm/repo"
 STORE_VOL = "/bin/store"
 STORE_TASK_VOL = "/etc/store/task"
-STATE_DIRS = ["/var/lib/vpm", "/var/lib/vpm/lists", "/var/lib/vpm/backup", "/var/lib/vpm/cache"]
+STATE_DIRS = ["/var/lib/vpm", "/var/lib/vpm/lists", "/var/lib/vpm/backup", "/var/lib/vpm/cache",
+              # ★ v0.14.0：落盘索引目录也要在**构建期**建好（= user/vpm/vp_idx.h 的 VP_DIR_INDEX）。
+              #   两个理由：
+              #   ① 验收夹具（tests/vpm64_test.py 的 P2）要把**上一轮 vpm 自己写的** vpm.db 预置进卷；
+              #      put() 会顺手把 /var/lib/vpm/index 建成 root:0755，于是 uid=1000 的会话写不了
+              #      vpm.db.tmp（EPERM，而不是我们要验的"坏源"）。
+              #   ② 与本列表其余项同一条纪律：0777 让非 root 会话也能写状态（真实发行版应 root 装包）。
+              "/var/lib/vpm/index"]
 
+# ★ v0.14.0（任务书【第五铁律 §1】）：**一个离线兜底 + 三条 HTTP 源**，覆盖三种生态。
+#   字段与解析语义**一个字都没动**（真源是 user/vpm/vp_src.c）：行内 key=value 空格分隔、
+#   type 只认 native|linux|windows、enabled 只认 0/1、name 重名必须报错、order=行号。
+#   只是"默认内容"变成了三源 + 兜底 —— 这样「5000 条索引 / 分页 / 搜索 / 逐源报错」这些
+#   验收路径在一个**未改过的**发行版 sources.list 上就能走通，不需要测试再偷偷塞配置。
+#
+#   ★ 下面三条 http://10.0.2.2:8765/<dir> 是**开发期夹具地址**（QEMU slirp 的宿主回环别名，
+#     由 tools/vpm_serve.py 托管 <root>/{native,linux,windows}）。发布时**必须**替换成真实源 URL。
+#   ★ 服务不可达时 UI 必须**逐源报错**（[VPM] update source=<name> … mode=failed 一条一条列出来），
+#     **不许拿旧缓存装绿**：索引里"上次成功"的条目照旧可分页，但顶栏/列表必须明示该源失败，
+#     不许把失败算成"已是最新"（判据见 docs/商店重构方案_v0140.md §5 与 tests/vpm64_test.py 的 P2）。
 SOURCES_DEFAULT = (
     "# vpm sources.list - 每行一个源；# 开头是注释\n"
-    "# 字段：type=<native|linux|windows>  name=<源标识>  url=<文件或 HTTP 目录>\n"
+    "# 字段：type=<native|linux|windows>  name=<源标识>  url=<文件或 HTTP 目录>  [enabled=<0|1>]\n"
     "#   type=native  -> 自研 .vpm 包（本发行版的自家生态）\n"
     "#   type=linux   -> Debian .deb（ar + control.tar + data.tar，gz 或无压缩）\n"
     "#   type=windows -> 带 PE 载荷的包（安装后由 /bin/peload 运行）\n"
-    "#\n"
-    "# 自家生态源（占位，暂空；发布时把官方源填在这里）\n"
-    "# type=native  name=vimtu-official  url=https://packages.vimtuos.org/native\n"
+    "# 语义（真源 user/vpm/vp_src.c，勿在此处另立规矩）：\n"
+    "#   * name 必须唯一（重名报错，因为 /var/lib/vpm/lists/<name>.Packages 按名字落盘）；\n"
+    "#   * enabled 只认 0/1；缺省 = 1；\n"
+    "#   * url 只认 file:///绝对路径 与 http://；https:// 目前如实报 VP_E_UNSUP；\n"
+    "#   * 源顺序 = 行号（order），索引按 name 去重、按 name 升序落盘。\n"
     "\n"
-    "# 本地仓库（构建期由 tools/vpm_pack_win.py 写入 /opt/vpm/repo）\n"
-    "type=native  name=local  url=file:///opt/vpm/repo\n"
+    "# ---- 离线兜底：本地仓库（构建期由 tools/vpm_pack_win.py 写入 /opt/vpm/repo）----\n"
+    "type=native  name=local  url=file:///opt/vpm/repo  enabled=1\n"
+    "\n"
+    "# ---- 开发期夹具地址（tools/vpm_serve.py；发布时替换成真实源 URL）----\n"
+    "#   三条覆盖三种生态：native / linux / windows，name 各不重复。\n"
+    "#   ★ 夹具起法：py -3 tools/vpm_serve.py --root build64/bigrepo --port 8765\n"
+    "#   ★ 服务不可达时 UI 必须逐源报错（mode=failed 一条一条列），不许拿旧缓存装绿。\n"
+    "type=native   name=vimtu-dev-native   url=http://10.0.2.2:8765/native   enabled=1\n"
+    "type=linux    name=vimtu-dev-linux    url=http://10.0.2.2:8765/linux    enabled=1\n"
+    "type=windows  name=vimtu-dev-windows  url=http://10.0.2.2:8765/windows  enabled=1\n"
 )
 
 
@@ -264,6 +292,10 @@ def main():
     ap.add_argument("--target-sectors", type=int, default=0, help="拼盘目标扇区数")
     ap.add_argument("--fixture-img", default=None, help="夹具盘输出（与 --fresh-vol + --system 一起用）")
     ap.add_argument("--fresh-vol", type=int, default=0, help="从零格式化 N 扇区的卷")
+    ap.add_argument("--no-compact", action="store_true",
+                    help="夹具：拼盘时**不**按内容收口卷（保留 --fresh-vol 的容量）。"
+                         "给『运行时往卷里写大量状态』的验收用"
+                         "（5000 条索引 ≈ 1 MB vpm.db + 3×410 KB lists，收口只留 2 MiB 空闲会撞 ENOSPC）")
     ap.add_argument("--task", default=None,
                     help="夹具：把这份文件装成 /etc/vpm/task（vpm 无参数时逐行执行 = 零键盘验收）")
     # ---- ★ GUI 应用商店 /bin/store（与 --vpm 完全同构的夹具入口）----
@@ -420,11 +452,12 @@ def main():
             return 2
         system_bytes = open(args.system, "rb").read()
         target = (args.fresh_vol + PART_MAIN_LBA) if args.fresh_vol > 0 else args.target_sectors
-        disk = SV.build_disk(system_bytes, out, target)
+        disk = SV.build_disk(system_bytes, out, target, compact=not args.no_compact)
         with open(args.fixture_img, "wb") as f:
             f.write(disk)
-        print("    夹具盘：%s（%d B = %d 扇区；主分区 LBA %d 起）"
-              % (args.fixture_img, len(disk), target, PART_MAIN_LBA))
+        print("    夹具盘：%s（%d B = %d 扇区；主分区 LBA %d 起%s）"
+              % (args.fixture_img, len(disk), target, PART_MAIN_LBA,
+                 "；--no-compact 保留容量" if args.no_compact else ""))
         return 0
 
     if not args.vol_out:

@@ -141,6 +141,9 @@ struct Fb64Info {
 #define V64_LX_STAT        4
 #define V64_LX_FSTAT       5
 #define V64_LX_LSEEK       8
+#define V64_LX_PREAD      17   /* ★ v0.14.0：pread64(fd, buf, len, off) —— 内核 kernel/syscall64.cpp:2016/3856
+                                *   有真实现（不碰 fd 游标，单次 ≤ LX64_READ_MAX=4096）。落盘索引的分页/搜索
+                                *   全靠它按偏移读，绝不整文件回读。pwrite(18) 内核**没有**实现。 */
 #define V64_LX_GETCWD     79
 #define V64_LX_UNLINK     87
 #define V64_INSN_MARK     0x180u  /* 只作说明：内核帧里的路径标记（用户侧看不到） */

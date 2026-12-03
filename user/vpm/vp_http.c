@@ -156,14 +156,34 @@ static int url_split(const char* url, struct VpUrl* u, char* err, int errcap)
     return VP_OK;
 }
 
-static int build_req(char* req, int cap, const struct VpUrl* u)
+/* 建请求。★ v0.14.0：多了 extra/nextra（条件请求头，比如 If-None-Match），
+ * 每一条自己带完整 "Name: value"（不带 CRLF），这里负责补 CRLF；
+ * 旧调用（extra==0/nextra==0）建出来的字节与改动前**逐字节相同**。 */
+static int build_req(char* req, int cap, const struct VpUrl* u,
+                     const char* const* extra, int nextra)
 {
     int k = vp_fmt(req, cap,
                    "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: vpm/1.0 (VimtuOS)\r\n"
-                   "Connection: close\r\nAccept: */*\r\n\r\n", u->path, u->host);
+                   "Connection: close\r\nAccept: */*\r\n", u->path, u->host);
     int L;
     if (k <= 0 || k >= cap) return -1;
     L = vp_strlen(req);
+    for (int i = 0; extra && i < nextra; i++) {
+        const char* h = extra[i];
+        int hl, o = L;
+        if (!h || !h[0]) continue;
+        hl = vp_strlen(h);
+        if (o + hl + 2 >= cap) return -1;            /* 头放不下：如实失败，不截断 */
+        for (int j = 0; j < hl; j++) req[o++] = h[j];
+        req[o++] = '\r';
+        req[o++] = '\n';
+        req[o] = 0;
+        L = o;
+    }
+    if (L + 2 >= cap) return -1;
+    req[L++] = '\r';
+    req[L++] = '\n';
+    req[L] = 0;
     /* 头必须完整：末 4 字节是 CRLFCRLF（vp_fmt 的截断行为不写进契约，所以自己验一遍） */
     if (L < 4 || req[L - 1] != '\n' || req[L - 2] != '\r' || req[L - 3] != '\n' || req[L - 4] != '\r') {
         return -1;
@@ -350,8 +370,10 @@ static int rd_chunked(struct VpRd* r, int ofd, unsigned char* out, int cap,
 
 /* ------------------------------------------------------------------ 响应头 */
 
+/* 解析响应头。★ v0.14.0：多一个 rsp（可为 0）—— 把 status / etag / lastmod / content_length /
+ * chunked 回传出去（条件请求与 304 判定要用）。旧调用传 0 时行为与改动前完全一致。 */
 static int hdr_parse(char* h, int len, int* code_out, long long* cl_out,
-                     int* chunked_out, char* err, int errcap)
+                     int* chunked_out, struct VpHttpResp* rsp, char* err, int errcap)
 {
     int pos = 0, first = 1;
     *code_out = 0;
@@ -403,6 +425,10 @@ static int hdr_parse(char* h, int len, int* code_out, long long* cl_out,
                 *cl_out = n;
             } else if (key_ci(ls, kl, "transfer-encoding")) {
                 if (vp_icontains(v, "chunked")) *chunked_out = 1;
+            } else if (rsp && key_ci(ls, kl, "etag")) {
+                vp_strcpy_cap(rsp->etag, (int)sizeof rsp->etag, v);
+            } else if (rsp && key_ci(ls, kl, "last-modified")) {
+                vp_strcpy_cap(rsp->lastmod, (int)sizeof rsp->lastmod, v);
             }
         }
     }
@@ -415,8 +441,12 @@ static int hdr_parse(char* h, int len, int* code_out, long long* cl_out,
 
 /* ------------------------------------------------------------------ 主流程 */
 
+/* ★ v0.14.0：多三个入口参数（extra/nextra 条件请求头、rsp 状态回传），
+ * 旧的两个公开函数在文件末尾用 0/0/0 调它 —— 它们的**行为与签名一个字都没改**。 */
 static int http_do(const char* url, unsigned char* out, int cap, int* out_len,
-                   const char* dst_path, long long* out_bytes, char* err, int errcap)
+                   const char* dst_path, long long* out_bytes,
+                   const char* const* extra, int nextra, struct VpHttpResp* rsp,
+                   char* err, int errcap)
 {
     struct VpUrl u;
     struct VpRd r;
@@ -472,7 +502,7 @@ static int http_do(const char* url, unsigned char* out, int cap, int* out_len,
         vp_log(VP_TAG, "http fail url=%s reason=%s", url, err);
         return VP_E_IO;
     }
-    rc = build_req(req, VP_HTTP_REQ_MAX, &u);
+    rc = build_req(req, VP_HTTP_REQ_MAX, &u, extra, nextra);
     if (rc < 0) {
         vp_fmt(err, errcap, "request head too long (%d)", (int)VP_HTTP_REQ_MAX);
         rc = VP_E_SIZE;
@@ -530,8 +560,25 @@ static int http_do(const char* url, unsigned char* out, int cap, int* out_len,
     code = 0;
     cl = -1;
     chunked = 0;
-    rc = hdr_parse(hb, hl, &code, &cl, &chunked, err, errcap);
+    rc = hdr_parse(hb, hl, &code, &cl, &chunked, rsp, err, errcap);
     if (rc != VP_OK) goto done;
+    if (rsp) {
+        rsp->status = code;
+        rsp->content_length = cl;
+        rsp->chunked = chunked;
+    }
+    /* ★ 304 Not Modified：**成功**，不是错误，也不许当 200 解析空 body。
+     * 只有"要状态码"的调用方（rsp != 0）能拿到它；旧调用（rsp == 0）走的还是老路
+     * -> 落到下面的非 2xx 分支 = VP_E_FORMAT，**旧行为逐字不变**。
+     * 不读 body、不建/不写 dst_path（调用方自己决定 lists 一个字节都不动）。 */
+    if (code == 304 && rsp) {
+        if (ofd >= 0) { (void)vp_close(ofd); ofd = -1; }
+        if (fd >= 0) { (void)vp_net_close(fd); fd = -1; }
+        if (out_len) *out_len = 0;
+        if (out_bytes) *out_bytes = 0;
+        vp_log(VP_TAG, "http notmod url=%s code=304 etag=%s", url, rsp->etag[0] ? rsp->etag : "-");
+        return VP_HTTP_NOTMOD;
+    }
     if (code == 404) {
         vp_fmt(err, errcap, "http 404 %s", url);
         rc = VP_E_UNKNOWN;
@@ -591,7 +638,7 @@ int vp_http_get(const char* url, unsigned char* out, int cap, int* out_len,
         if (err && errcap > 0) vp_fmt(err, errcap, "bad out buffer");
         return VP_E_USAGE;
     }
-    return http_do(url, out, cap, out_len, 0, 0, err, errcap);
+    return http_do(url, out, cap, out_len, 0, 0, 0, 0, 0, err, errcap);
 }
 
 int vp_http_get_file(const char* url, const char* dst_path, long long* out_bytes,
@@ -601,5 +648,43 @@ int vp_http_get_file(const char* url, const char* dst_path, long long* out_bytes
         if (err && errcap > 0) vp_fmt(err, errcap, "empty dst path");
         return VP_E_USAGE;
     }
-    return http_do(url, 0, 0, 0, dst_path, out_bytes, err, errcap);
+    return http_do(url, 0, 0, 0, dst_path, out_bytes, 0, 0, 0, err, errcap);
+}
+
+/* ★ v0.14.0：要状态码 / 条件请求头的两个入口（304 = VP_HTTP_NOTMOD，是**成功**）。
+ * 语义与旧函数一致（404 -> VP_E_UNKNOWN，其它非 2xx -> VP_E_FORMAT），只是多了 extra 头与 rsp。 */
+int vp_http_get_hdr(const char* url, const char* const* extra, int nextra,
+                    unsigned char* out, int cap, int* out_len,
+                    struct VpHttpResp* rsp, char* err, int errcap)
+{
+    if (rsp) {
+        rsp->status = 0;
+        rsp->etag[0] = 0;
+        rsp->lastmod[0] = 0;
+        rsp->content_length = -1;
+        rsp->chunked = 0;
+    }
+    if (!out || cap <= 0) {
+        if (err && errcap > 0) vp_fmt(err, errcap, "bad out buffer");
+        return VP_E_USAGE;
+    }
+    return http_do(url, out, cap, out_len, 0, 0, extra, nextra, rsp, err, errcap);
+}
+
+int vp_http_get_file_hdr(const char* url, const char* const* extra, int nextra,
+                         const char* dst_path, long long* out_bytes,
+                         struct VpHttpResp* rsp, char* err, int errcap)
+{
+    if (rsp) {
+        rsp->status = 0;
+        rsp->etag[0] = 0;
+        rsp->lastmod[0] = 0;
+        rsp->content_length = -1;
+        rsp->chunked = 0;
+    }
+    if (!dst_path || !*dst_path) {
+        if (err && errcap > 0) vp_fmt(err, errcap, "empty dst path");
+        return VP_E_USAGE;
+    }
+    return http_do(url, 0, 0, 0, dst_path, out_bytes, extra, nextra, rsp, err, errcap);
 }

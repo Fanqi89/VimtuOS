@@ -9,17 +9,22 @@
  *   ⑥ shm_create(2 MB) + wl_surface_create(900x560) + 28 号装饰 + 32 号应用身份
  *   ⑦ seat 绑定（不调就一条事件也收不到 —— v0.11.3 踩过）
  *   ⑧ 读 /etc/store/task（可选：验收链路写在文件里）
- *   ⑨ 帧循环：dispatch → 输入 → poll vpm → 任务 → 局部重绘 flush
+ *   ⑨ 首屏：st_db_open() + 只读索引第 1 页（24 条）→ 画卡片网格 → flush（full=1）
+ *   ⑩ 帧循环：dispatch → 输入(含 MOUSE_MOVE 悬停) → poll vpm → 任务 → 局部重绘 flush
  *
  * 打点（验收脚本按这些串 grep）：
  *   [STORE] ver=1 pid=<n>
  *   [STORE] wm path=/lib/wm.elf pid=<n>
  *   [STORE] fonts latin=<bytes> cjk=<bytes> ok=<0|1>
  *   [STORE] surf id=<n> w=900 h=560 shm=<n> map=<rc>
- *   [STORE] ui rows=<n> rowh=<n> listy=<n> listh=<n> px=<n> bytes=<n>
+ *   [STORE] ui cols=<n> rows=<n> card=216x112 gap=12 page=24 listy=<n> listh=<n> px=<n> bytes=<n>
  *   [STORE] seat=<n> warm=<rc>
  *   [STORE] progress name=<pkg> pct=<p> phase=<ph> distinct=<n>
+ *   [STORE] damage …（每次 st_flush 一行，见 st_ui.c）
  *   [STORE] done frames=<n> blit_min=<h> blit_max=<h> full=<n> partial=<n> paints=<n>
+ *   ★ v0.14.0：真的鼠标**移动**事件走 V64_EV_MOUSE_MOVE（3）—— 内核 wl64.cpp:1176-1219
+ *     的 seat 路由对非键盘事件一律做命中测试并回填 surface 局部坐标，所以游标在窗口里
+ *     移动时能收到它，悬停高亮走的是真事件，不是"最近一次按下位置"的近似。
  */
 #include "st.h"
 #include <unistd.h>
@@ -80,7 +85,9 @@ int main(int argc, char** argv) {
     g_app.vpid = 0;
     g_app.vcmd = ST_CMD_NONE;
     g_app.detail_pkg = -1;
-    g_app.hot_row = -1;
+    g_app.hot_card = -1;
+    g_app.ptr_x = -1;
+    g_app.ptr_y = -1;
     g_app.pct = -1;
     g_app.blit_min = 1 << 20;
     g_app.blit_max = 0;
@@ -117,8 +124,9 @@ int main(int argc, char** argv) {
     g_app.cv.px = g_app.px;
     g_app.cv.w = ST_W;
     g_app.cv.h = ST_H;
-    printf("[STORE] ui rows=%d rowh=%d listy=%d listh=%d px=%d bytes=%d\n",
-           ST_ROWS, ST_ROW_H, ST_LIST_Y, ST_LIST_H, ST_PX, ST_BYTES);
+    printf("[STORE] ui cols=%d rows=%d card=%dx%d gap=%d page=%d listy=%d listh=%d px=%d bytes=%d\n",
+           ST_GRID_COLS, ST_GRID_ROWS, ST_CARD_W, ST_CARD_H, ST_GAP, ST_PAGE,
+           ST_LIST_Y, ST_LIST_H, ST_PX, ST_BYTES);
 
     {
         const int drc = wl_surface_set_decor(g_app.surf, V64_WL_DECOR_WINDOW, "应用商店");
@@ -142,15 +150,20 @@ int main(int argc, char** argv) {
     /* ⑧ 任务文件（可选） */
     st_task_load(&g_app);
 
-    /* 首屏 + 首次索引刷新（先 update 刷缓存索引，update 收尾自动接 list） */
+    /* ⑨ 首屏：先**只读索引第 1 页**（24 条，绝不整文件读进内存）再画。
+     *   索引还没建（第一次启动）时 st_db_open 会打 `[STORE] db ERR reason=no-file`，
+     *   列表区画明确空态 —— 不白屏，也不假装有数据。 */
+    (void)st_action_reload(&g_app, "boot");
     st_paint_all(&g_app);
-    st_dirty_add(&g_app.dirty, 0, 0, ST_W, ST_H);
+    st_dirty_add(&g_app.dirty, 0, 0, ST_W, ST_H);      /* 首屏：允许 full=1 的两种场合之一 */
     (void)st_flush(&g_app);
+    /* 再去拉一次源索引（vpm update 重建 vpm.db）；它的 ##ST-DONE 会走 st_action_reload
+     * 重载第 1 页并重绘 —— 304/无变化同样走这一步（任务书硬要求）。 */
     (void)st_action_update(&g_app);
 
     /* ⑨ 帧循环 */
     static struct Wl64SeatEvent evs[32];
-    int first_list_seen = 0;
+    int first_load_seen = 0;
     unsigned long last_ticks = vimtu64_ticks();
 
     while (!g_app.quit) {
@@ -161,9 +174,9 @@ int main(int argc, char** argv) {
             code = -1;
         }
 
-        /* 首次 list 完成后才处理"打开包文件"（否则索引还是空的，详情必然找不到） */
-        if (!first_list_seen && g_app.vcmd == ST_CMD_NONE && g_app.m.n > 0) {
-            first_list_seen = 1;
+        /* 首次索引页加载完成后才处理"打开包文件"（否则一条记录都没有，详情必然找不到） */
+        if (!first_load_seen && g_app.vcmd == ST_CMD_NONE && g_app.m.n_loaded > 0) {
+            first_load_seen = 1;
             if (open_path[0]) (void)st_action_open(&g_app, open_path);
         }
 
@@ -188,10 +201,17 @@ int main(int argc, char** argv) {
             const int got = wl_display_dispatch(16, evs, 32);
             for (int i = 0; i < got; i++) {
                 const struct Ev64Event* e = &evs[i].ev;
-                if (e->type == V64_EV_MOUSE_DOWN) {
+                if (e->type == V64_EV_MOUSE_MOVE) {
+                    /* ★ 真·鼠标移动事件（内核 wl64.cpp 的 seat 路由对非键盘事件做命中测试
+                     *   并回填 surface 局部坐标 sx/sy）：悬停高亮只脏旧/新两张卡片矩形。 */
+                    if (evs[i].inside) (void)st_hover(&g_app, evs[i].sx, evs[i].sy);
+                    else (void)st_hover(&g_app, -1, -1);      /* 指针离开 surface：清掉悬停 */
+                } else if (e->type == V64_EV_MOUSE_DOWN) {
                     const int x = evs[i].sx, y = evs[i].sy;
                     if (evs[i].inside) (void)st_click(&g_app, x, y);
                 } else if (e->type == V64_EV_WHEEL && e->dy != 0) {
+                    g_app.ptr_x = evs[i].sx;
+                    g_app.ptr_y = evs[i].sy;
                     (void)st_scroll(&g_app, (e->dy > 0) ? -1 : 1);
                 } else if (e->type == V64_EV_KEY_DOWN) {
                     (void)st_key(&g_app, e->code);

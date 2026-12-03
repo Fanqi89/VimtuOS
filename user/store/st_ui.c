@@ -1,27 +1,29 @@
-/* st_ui.c - ★ v0.12.19：商店的全部绘制（顶栏 / 侧栏 / 列表 / 状态栏 / 详情 / 日志）
+/* st_ui.c - ★ v0.14.0：商店的全部绘制（顶栏 / 侧栏 / 卡片网格 / 状态栏 / 详情 / 日志）
  *
  * 纯 CPU 渲染（直接写 shm 画布），没有 GPU 后端、没有控件库 —— 只有 st_draw.c 的
  * 矩形/圆角/文字原语。这一层是**唯一**知道"界面长什么样"的地方：
  *
- *   ┌──────────────────────────────────────────────────────────────┐
- *   │ 顶栏 52px：[搜索框                      ] [日志] [刷新]        │
- *   ├───────────┬──────────────────────────────────────────────────┤
- *   │ 侧栏 176px │ 列表区 724x478：每行 56px（图标/名称/版本/摘要/按钮）          │
- *   │ 全部/已装/ │  8 行可见（8*56 = 448）                            │
- *   │ 可升级     │                                                  │
- *   │ native ───│                                                  │
- *   │ linux     │                                                  │
- *   │ windows   │                                                  │
- *   ├───────────┴──────────────────────────────────────────────────┤
- *   │ 状态栏 30px：仓库 3 个包 · 已装 0 · 源 1        进度条 [45%]      │
- *   └──────────────────────────────────────────────────────────────┘
+ *   ┌──────────────────────────────────────────────────────────────────┐
+ *   │ 顶栏 52px：[搜索框                              ] [日志] [刷新索引] │
+ *   ├───────────┬──────────────────────────────────────────────────────┤
+ *   │ 侧栏 176px │ 列表区 724×478：Win10 风格卡片网格 3 列 × 3 行         │
+ *   │ 全部/已装/ │   ┌────────┐┌────────┐┌────────┐                    │
+ *   │ 可升级     │   │216×112 ││        ││        │  card=216x112 gap=12│
+ *   │ native ───│   └────────┘└────────┘└────────┘                    │
+ *   │ linux     │   （ST_PAD=12 内边距 + row_h=124 行距；公式见 st.h）    │
+ *   ├───────────┴──────────────────────────────────────────────────────┤
+ *   │ 状态栏 30px：仓库 N 个包 · 已装 x · 已加载 y · 源 z     进度条 [45%] │
+ *   └──────────────────────────────────────────────────────────────────┘
  *
- * **局部重绘的硬事实**（验收判据）：
- *   * 滚动 → 只重画列表区（脏矩形高 = 478 < 窗口高 560）；
- *   * 点行/选择 → 只重画那一行（高 56）；
+ * **局部重绘的硬事实**（验收判据，v0.14.0 收窄之后）：
+ *   * 滚动 → 自家 shm 里 memmove 条带 + **只重画新露出的那一条带**（高 = dy = row_h = 124）；
+ *   * 悬停 → 只重画旧卡片矩形 + 新卡片矩形（216×112 各一个）；
+ *   * 选中 → 同上；
+ *   * 追加一页 → 只重画**新增行矩形**；
  *   * 进度变化 → 只重画状态栏（高 30）；
- *   * 详情/日志面板 → 只重画列表区（它们盖在列表上，最大 478）。
- *   st_flush() 交出去的 damage 就是这些矩形，合成器按它 blit —— 不是"重画全窗再裁"。
+ *   * 详情/日志面板 → 列表区整块（478 < 560，仍不是整窗）；
+ *   * full=1 只出现在**首屏**与**强制刷新**（st_action_reload 里那一次 st_dirty_add(0,0,ST_W,ST_H)）。
+ *   st_flush() 交出去的 damage 就是这个 bbox，合成器按它 blit —— 不是"重画全窗再裁"。
  */
 #include "st.h"
 #include <stdarg.h>
@@ -127,8 +129,8 @@ static uint32_t icon_col(const char* nm, int idx) {
     };
     unsigned h = 0;
     for (int i = 0; nm && nm[i]; i++) h = h * 131u + (unsigned char)nm[i];
-    /* ★ 加上行号：三个包名字哈希撞到同一个色是常有的事（实测 greet-app/libcore/libgreet
-     *   撞成一个颜色，整列图标一模一样），混入行号后同屏至少不会重样。 */
+    /* ★ 加上卡片序号：三个包名字哈希撞到同一个色是常有的事（实测 greet-app/libcore/libgreet
+     *   撞成一个颜色，整屏色块一模一样），混入序号后同屏至少不会重样。 */
     return C[(h + (unsigned)idx * 2u) % 6u];
 }
 
@@ -140,12 +142,24 @@ static char letter_of(const char* nm, int cap) {
     return c;
 }
 
+/* 尺寸文本（索引里没有就如实画 "—"，不编一个 0 B 出来） */
+static void size_text(char* out, int cap, uint32_t size) {
+    if (!size) { (void)st_fmt(out, cap, "—"); return; }
+    const unsigned long kb10 = ((unsigned long)size * 10UL + 512UL) / 1024UL;
+    if (kb10 < 10240UL) {
+        (void)st_fmt(out, cap, "%u.%u KB", (unsigned)(kb10 / 10UL), (unsigned)(kb10 % 10UL));
+    } else {
+        const unsigned long mb10 = ((unsigned long)size * 10UL + 512UL * 1024UL) / (1024UL * 1024UL);
+        (void)st_fmt(out, cap, "%u.%u MB", (unsigned)(mb10 / 10UL), (unsigned)(mb10 % 10UL));
+    }
+}
+
 /* 按宽度折行绘制（最多 maxlines 行）；返回实际画出的行数 */
 static int draw_wrapped(struct StApp* a, int x, int y, int w, const char* s, int px,
                         uint32_t color, int maxlines) {
     if (!a->font || !s || !s[0]) return 0;
     int line = 0, o = 0, acc = 0;
-    char buf[ST_SUM_MAX + 8];
+    char buf[VPIDX_SUM + 8];
     const char* p = s;
     while (*p && line < maxlines) {
         int adv = 1;
@@ -191,11 +205,10 @@ void st_paint_top(struct StApp* a) {
         (void)st_fmt(b, (int)sizeof(b), "%s", a->m.kw);
         st_text(a, ST_SEARCH_X + 34, ST_SEARCH_Y + 7, b, 14, CO_TEXT);
     } else {
-        st_text(a, ST_SEARCH_X + 34, ST_SEARCH_Y + 7, "搜索包名 / 摘要…", 14, CO_MUTED);
+        st_text(a, ST_SEARCH_X + 34, ST_SEARCH_Y + 7, "搜索包名 / 摘要…（回车）", 14, CO_MUTED);
     }
-    /* ★ v0.12.20：有焦点时画光标 + 焦点框。
-     *   光标 x = 前缀（kw[0..caret)）的像素宽 —— 用 st_text_w 量，不自己算字宽
-     *   （字库是抗锯齿的，字符宽度不等宽）。 */
+    /* 有焦点时画光标 + 焦点框。光标 x = 前缀（kw[0..caret)）的像素宽 —— 用 st_text_w 量，
+     * 不自己算字宽（字库是抗锯齿的，字符宽度不等宽）。 */
     if (a->kwfocus) {
         char pre[ST_KW_MAX];
         int n = 0;
@@ -237,7 +250,7 @@ void st_paint_side(struct StApp* a) {
             st_fill(a, x, y + 8, 3, h - 16, CO_ACCENT);
         }
         st_text(a, x + 16, y + 9, nav_label(i), 13, on ? CO_TEXT : CO_MUTED);
-        /* 右侧计数 */
+        /* 右侧计数：**基于已加载记录**（不是全库 —— 全库总数在下面的"索引"行单独说） */
         {
             char b[16];
             (void)st_fmt(b, (int)sizeof(b), "%d", a->m.cnt[i]);
@@ -254,72 +267,110 @@ void st_paint_side(struct StApp* a) {
         st_text(a, 16, y0, "包管理器", 11, CO_MUTED);
         (void)st_fmt(b, (int)sizeof(b), "/bin/vpm · 源 %d", a->m.sources);
         st_text(a, 16, y0 + 20, b, 11, CO_MUTED);
-        (void)st_fmt(b, (int)sizeof(b), "索引 %d 个包", a->m.n);
+        (void)st_fmt(b, (int)sizeof(b), "索引 %d 个包", a->m.total);
         st_text(a, 16, y0 + 38, b, 11, CO_MUTED);
+        (void)st_fmt(b, (int)sizeof(b), "已加载 %d 条", a->m.n_loaded);
+        st_text(a, 16, y0 + 56, b, 11, CO_MUTED);
     }
 }
 
-/* ==================== 列表 ==================== */
-static void draw_row(struct StApp* a, int slot, int pkgidx) {
-    const struct StPkg* p = &a->m.p[pkgidx];
-    const int x = ST_LIST_X, y = ST_LIST_Y + slot * ST_ROW_H, w = ST_LIST_W;
-    const int sel = (a->m.sel == pkgidx);
-    const int hot = (a->hot_row == slot);
+/* ==================== 卡片网格 ==================== */
+static void draw_badge(struct StApp* a, int x, int y, const char* txt, uint32_t fill, uint32_t tc) {
+    const int tw = st_text_w(a, txt, 10);
+    const int w = tw + 14, h = 16;
+    st_round(a, x, y, w, h, 8, fill);
+    st_text(a, x + 7, y + 3, txt, 10, tc);
+}
 
-    if (sel)      st_fill(a, x, y, w, ST_ROW_H - 1, CO_SEL);
-    else if (hot) st_fill(a, x, y, w, ST_ROW_H - 1, CO_PANEL2);
+static void draw_card(struct StApp* a, int vis) {
+    if (vis < 0 || vis >= a->m.nview) return;
+    const struct VpIdxRec* r = &a->m.pg[a->m.view[vis]];
+    int x, y, w, h;
+    st_card_rect(a, vis, &x, &y, &w, &h);
+    if (y + h <= ST_LIST_Y || y >= ST_LIST_Y + ST_LIST_H) return;        /* 完全在视口外 */
+    const int sel = (a->m.sel == vis);
+    const int hot = (a->hot_card == vis);
+    const int st = st_model_state(r);
 
-    /* 图标：圆角方块 + 首字母（没有图标包时的现代扁平做法，不假装有真图标） */
-    st_round(a, x + ST_ICON_X, y + ST_ICON_Y, ST_ICON, ST_ICON, 10, icon_col(p->name, slot));
+    /* 卡面：普通 / 悬停 / 选中 三档（悬停高亮 = 换底色 + 描边，不改布局） */
+    st_round(a, x, y, w, h, 10, sel ? CO_SEL : (hot ? CO_CARD_HOT : CO_CARD));
+    st_round_line(a, x, y, w, h, 10, (hot || sel) ? CO_ACCENT_D : CO_LINE);
+
+    /* 左上圆角色块 + 首字母。★ 这就是 v0.12.19 的原做法：**不假装有真图标** ——
+     * `Manifest-Icon` 只是一个名字，图片解码链路本轮不做（方案 §6 明确登记）。
+     * 真实图标未实现，交接单与 README 都按这个口径写。 */
+    st_round(a, x + 12, y + 12, ST_CARD_ICON, ST_CARD_ICON, 10, icon_col(r->name, vis));
     {
         char L[2];
-        L[0] = letter_of(p->name, 1);
+        L[0] = letter_of(r->name, 1);
         L[1] = 0;
-        st_text(a, x + ST_ICON_X + 14, y + ST_ICON_Y + 11, L, 17, CO_WHITE);
+        st_text(a, x + 12 + 14, y + 12 + 11, L, 17, CO_WHITE);
     }
 
-    /* 名称（第一行，靠左）+ 版本/源类型（第二行） */
-    st_text_fit(a, x + ST_TEXT_X, y + 7, w - ST_TEXT_X - ST_BTN_ROW_W - 40, p->name, 15,
-                sel ? CO_WHITE : CO_TEXT);
-    {
-        char b[64];
-        (void)st_fmt(b, (int)sizeof(b), "%s · %s", p->ver, p->type[0] ? p->type : "?");
-        st_text(a, x + ST_TEXT_X, y + 30, b, 11, CO_MUTED);
-    }
-    /* 摘要（第二行右侧） */
-    st_text_fit(a, x + ST_SUM_X, y + 30, w - ST_SUM_X - ST_BTN_ROW_W - 40,
-                p->summary[0] ? p->summary : "(无摘要)", 11, CO_MUTED);
+    /* 第一行：包名（截断 + 省略号） */
+    st_text_fit(a, x + 60, y + 14, w - 72, r->name, 14, sel ? CO_WHITE : CO_TEXT);
+    /* 第二行：summary（截断 + 省略号；st_text_fit 按码点推进，超宽才补 "..."） */
+    st_text_fit(a, x + 12, y + 58, w - 24, r->summary[0] ? r->summary : "(无摘要)", 11, CO_MUTED);
 
-    /* 状态按钮 */
+    /* 底部一行：左侧状态角标（已安装 / 可升级）+ 版本·源，右下角尺寸（索引没给就画 "—"） */
     {
-        const int bx = x + ST_BTN_ROW_X, by = y + ST_BTN_ROW_Y;
-        const char* txt = "安装";
-        uint32_t fill = CO_ACCENT, tc = CO_WHITE;
-        if (p->state == ST_INST) { txt = "已安装"; fill = CO_PANEL2; tc = CO_OK; }
-        else if (p->state == ST_UPG) { txt = "更新"; fill = CO_WARN; tc = CO_BLACK; }
-        st_round(a, bx, by, ST_BTN_ROW_W, ST_BTN_ROW_H, 7, fill);
-        if (p->state == ST_INST) st_round_line(a, bx, by, ST_BTN_ROW_W, ST_BTN_ROW_H, 7, CO_LINE);
+        int bx = x + 12;
+        if (st != ST_AVAIL) {
+            const char* txt = (st == ST_INST) ? "已安装" : "可升级";
+            const uint32_t fill = (st == ST_INST) ? CO_OK : CO_WARN;
+            const int tw = st_text_w(a, txt, 10);
+            draw_badge(a, bx, y + h - 24, txt, fill, CO_BLACK);
+            bx += tw + 14 + 6;
+        }
         {
-            const int tw = st_text_w(a, txt, 13);
-            st_text(a, bx + (ST_BTN_ROW_W - tw) / 2, by + 6, txt, 13, tc);
+            char vb[48];
+            (void)st_fmt(vb, (int)sizeof(vb), "%s · %s", r->ver[0] ? r->ver : "-",
+                         r->type[0] ? r->type : "?");
+            const int maxw = (x + w - 12 - 44) - bx;
+            if (maxw > 8) st_text_fit(a, bx, y + h - 20, maxw, vb, 10, CO_MUTED);
         }
     }
-    st_fill(a, x + 12, y + ST_ROW_H - 1, w - 24, 1, CO_LINE);
+    {
+        char sz[24];
+        size_text(sz, (int)sizeof(sz), r->size);
+        const int tw = st_text_w(a, sz, 10);
+        st_text(a, x + w - 12 - tw, y + h - 20, sz, 10, CO_MUTED);
+    }
+}
+
+/* 只重画列表区里 [y0,y1) 这一条带（滚动/悬停/选中的落地点） */
+void st_paint_list_band(struct StApp* a, int y0, int y1) {
+    const int ly1 = ST_LIST_Y + ST_LIST_H;
+    if (y1 > ly1) y1 = ly1;
+    if (y0 < ST_LIST_Y) y0 = ST_LIST_Y;
+    if (y0 >= y1) return;
+    st_fill(a, ST_LIST_X, y0, ST_LIST_W, y1 - y0, CO_BG);
+
+    if (a->m.nview == 0) {
+        /* 空态：**不白屏**，三种情形分别说清楚（索引没建 ≠ 搜索无结果 ≠ 分类空） */
+        const int ey = ST_LIST_Y + 60;
+        if (ey + 40 >= y0 && ey <= y1) {
+            const char* l1;
+            const char* l2;
+            if (a->m.search)        { l1 = "没有匹配的包"; l2 = "换一个搜索词，或清空搜索回到索引浏览"; }
+            else if (a->m.total == 0) { l1 = "索引还是空的"; l2 = "点顶栏「刷新索引」：vpm update 会建 /var/lib/vpm/index/vpm.db"; }
+            else                    { l1 = "这个分类下没有包"; l2 = "切回「全部」看看（分类计数只基于已加载页）"; }
+            st_text_fit(a, ST_LIST_X + 24, ey, ST_LIST_W - 48, l1, 15, CO_TEXT);
+            st_text_fit(a, ST_LIST_X + 24, ey + 26, ST_LIST_W - 48, l2, 11, CO_MUTED);
+        }
+        return;
+    }
+
+    for (int vis = 0; vis < a->m.nview; vis++) {
+        int x, y, w, h;
+        st_card_rect(a, vis, &x, &y, &w, &h);
+        if (y + h <= y0 || y >= y1) continue;
+        draw_card(a, vis);
+    }
 }
 
 void st_paint_list(struct StApp* a) {
-    st_fill(a, ST_LIST_X, ST_LIST_Y, ST_LIST_W, ST_LIST_H, CO_BG);
-    int v[ST_MAX_PKGS];
-    const int n = st_model_view(&a->m, v, ST_MAX_PKGS);
-    if (n == 0) {
-        st_text(a, ST_LIST_X + 24, ST_LIST_Y + 40, "没有匹配的包", 15, CO_MUTED);
-        if (a->m.kw[0]) st_text(a, ST_LIST_X + 24, ST_LIST_Y + 64, "试试清空搜索或换一个分类", 12, CO_MUTED);
-    }
-    for (int i = 0; i < ST_ROWS; i++) {
-        const int vi = a->m.top + i;
-        if (vi >= n) break;
-        draw_row(a, i, v[vi]);
-    }
+    st_paint_list_band(a, ST_LIST_Y, ST_LIST_Y + ST_LIST_H);
 }
 
 /* ==================== 状态栏 ==================== */
@@ -328,11 +379,16 @@ void st_paint_status(struct StApp* a) {
     st_fill(a, 0, y, ST_W, ST_STATUS_H, CO_PANEL);
     st_fill(a, 0, y, ST_W, 1, CO_LINE);
 
-    char b[96];
+    char b[128];
     int inst = 0;
-    for (int i = 0; i < a->m.n; i++) if (a->m.p[i].state != ST_AVAIL) inst++;
-    (void)st_fmt(b, (int)sizeof(b), "仓库 %d 个包 · 已安装 %d · 源 %d · 分类 %s",
-                 a->m.n, inst, a->m.sources, nav_label(a->m.cat));
+    for (int i = 0; i < a->m.n_loaded; i++)
+        if (st_model_state(&a->m.pg[i]) != ST_AVAIL) inst++;
+    if (a->m.search)
+        (void)st_fmt(b, (int)sizeof(b), "搜索 %s 命中 %d · 已取回 %d · 全库 %d",
+                     a->m.kw, a->m.hits, a->m.n_loaded, a->m.total);
+    else
+        (void)st_fmt(b, (int)sizeof(b), "仓库 %d 个包 · 已装 %d · 已加载 %d · 源 %d · 分类 %s",
+                     a->m.total, inst, a->m.n_loaded, a->m.sources, nav_label(a->m.cat));
     st_text_fit(a, 16, y + 9, ST_W - 300, b, 11, CO_MUTED);
 
     /* 进度条（右）：pct >= 0 时填充，否则只画槽 */
@@ -357,11 +413,13 @@ void st_paint_detail(struct StApp* a) {
     st_round_line(a, ST_DET_X, ST_DET_Y, ST_DET_W, ST_DET_H, 12, CO_LINE);
 
     const int pkg = a->detail_pkg;
-    const char* nm = (pkg >= 0 && pkg < a->m.n) ? a->m.p[pkg].name : "(未找到)";
+    const int has = (pkg >= 0 && pkg < a->m.n_loaded);
+    const struct VpIdxRec* r = has ? &a->m.pg[pkg] : 0;
+    const char* nm = has ? r->name : "(未找到)";
     st_text(a, ST_DET_X + 22, ST_DET_Y + 16, "包详情", 12, CO_MUTED);
 
     /* 图标 + 名称 */
-    if (pkg >= 0 && pkg < a->m.n) {
+    if (has) {
         st_round(a, ST_DET_X + 22, ST_DET_Y + 40, 48, 48, 12, icon_col(nm, 0));
         {
             char L[2];
@@ -372,30 +430,35 @@ void st_paint_detail(struct StApp* a) {
         st_text_fit(a, ST_DET_X + 84, ST_DET_Y + 44, ST_DET_W - 120, nm, 20, CO_TEXT);
         {
             char b[96];
+            const int stt = st_model_state(r);
             (void)st_fmt(b, (int)sizeof(b), "版本 %s · 源 %s · %s",
-                         a->m.p[pkg].ver, a->m.p[pkg].type[0] ? a->m.p[pkg].type : "?",
-                         a->m.p[pkg].state == ST_INST ? "已安装" :
-                         (a->m.p[pkg].state == ST_UPG ? "可升级" : "未安装"));
+                         r->ver[0] ? r->ver : "-", r->type[0] ? r->type : "?",
+                         stt == ST_INST ? "已安装" : (stt == ST_UPG ? "可升级" : "未安装"));
             st_text(a, ST_DET_X + 84, ST_DET_Y + 70, b, 12, CO_MUTED);
         }
         draw_wrapped(a, ST_DET_X + 22, ST_DET_Y + 108, ST_DET_W - 44,
-                     a->m.p[pkg].summary[0] ? a->m.p[pkg].summary : "(没有摘要)", 13, CO_TEXT, 4);
+                     r->summary[0] ? r->summary : "(没有摘要)", 13, CO_TEXT, 4);
         {
             char b[96];
+            char sz[24];
+            size_text(sz, (int)sizeof(sz), r->size);
             (void)st_fmt(b, (int)sizeof(b), "包名 %s", nm);
-            st_text(a, ST_DET_X + 22, ST_DET_Y + 196, b, 11, CO_MUTED);
+            st_text(a, ST_DET_X + 22, ST_DET_Y + 190, b, 11, CO_MUTED);
+            (void)st_fmt(b, (int)sizeof(b), "包体 %s（索引中的 Filename 字节数，没有就是 —）", sz);
+            st_text_fit(a, ST_DET_X + 22, ST_DET_Y + 208, ST_DET_W - 44, b, 11, CO_MUTED);
             (void)st_fmt(b, (int)sizeof(b), "安装位置 /bin/%s（由 vpm 事务落盘）", nm);
-            st_text(a, ST_DET_X + 22, ST_DET_Y + 216, b, 11, CO_MUTED);
+            st_text_fit(a, ST_DET_X + 22, ST_DET_Y + 226, ST_DET_W - 44, b, 11, CO_MUTED);
         }
     } else {
-        st_text(a, ST_DET_X + 22, ST_DET_Y + 48, "索引里没有这个包", 16, CO_TEXT);
-        st_text(a, ST_DET_X + 22, ST_DET_Y + 76, "它可能来自未启用的源，或文件名与包名不一致", 12, CO_MUTED);
+        st_text(a, ST_DET_X + 22, ST_DET_Y + 48, "已加载页里没有这个包", 16, CO_TEXT);
+        st_text(a, ST_DET_X + 22, ST_DET_Y + 76,
+                "它可能来自未加载的索引页、被分类过滤掉了，或文件名与包名不一致", 12, CO_MUTED);
     }
 
     /* 两个按钮：[安装/卸载] [关闭] */
     {
         const int by = ST_DET_Y + ST_DET_H - 58;
-        const int installed = (pkg >= 0 && pkg < a->m.n && a->m.p[pkg].state != ST_AVAIL);
+        const int installed = (has && st_model_state(r) != ST_AVAIL);
         st_round(a, ST_DET_X + 22, by, 132, 38, 9, installed ? CO_WARN : CO_ACCENT);
         {
             const char* t = installed ? "卸载" : "安装";
@@ -433,13 +496,16 @@ void st_paint_log(struct StApp* a) {
     }
 }
 
-/* ★ v0.12.19：**按脏区重画**（这是"局部重绘"真正落地的地方）
+/* ★ **按脏区重画**（这是"局部重绘"真正落地的地方）
  *
  * 之前的坑（v0.12.19 第一版，screendump 抓出来的）：动作只 st_dirty_add + st_flush，
  * 而 st_flush 只做 damage/commit/dispatch —— **画布一个像素都没重画**，
  * 于是首帧之后屏幕上一直是旧像素（列表空了、详情面板不出现）。
  * 现在每个脏区先按分区重画，再把同一块区域交上去；两者用的是同一个 bbox，
- * 所以"重画了什么"与"上屏了什么"严格一致，不会出现画了没提交/提交了没画。 */
+ * 所以"重画了什么"与"上屏了什么"严格一致，不会出现画了没提交/提交了没画。
+ *
+ * ★ v0.14.0：列表区不再"碰一下就整块重画" —— 没开面板时只重画脏区落进列表区的那一条带
+ *   （band）。滚动/悬停/选中的 dirty rect 都很小，缓存友好的同时也让合成器少搬像素。 */
 void st_paint_dirty(struct StApp* a) {
     if (st_dirty_empty(&a->dirty)) return;
     const int x0 = a->dirty.x0, y0 = a->dirty.y0, x1 = a->dirty.x1, y1 = a->dirty.y1;
@@ -447,7 +513,13 @@ void st_paint_dirty(struct StApp* a) {
     if (y0 < ST_TOP_H) st_paint_top(a);                       /* 顶栏 */
     if (x0 < ST_SIDE_W && y1 > ST_TOP_H) st_paint_side(a);    /* 侧栏 */
     if (x1 > ST_LIST_X && y1 > ST_LIST_Y && y0 < ST_LIST_Y + ST_LIST_H) {
-        st_paint_list(a);                                     /* 列表区（含覆盖其上的面板） */
+        if (a->detail || a->logopen) {
+            st_paint_list(a);                                 /* 面板是模态的：列表区整块（478 < 560） */
+        } else {
+            const int by0 = (y0 > ST_LIST_Y) ? y0 : ST_LIST_Y;
+            const int by1 = (y1 < ST_LIST_Y + ST_LIST_H) ? y1 : (ST_LIST_Y + ST_LIST_H);
+            st_paint_list_band(a, by0, by1);                  /* 只画这一条带 */
+        }
         st_paint_log(a);
         st_paint_detail(a);
     }
@@ -468,6 +540,7 @@ void st_paint_all(struct StApp* a) {
 
 int st_flush(struct StApp* a) {
     if (st_dirty_empty(&a->dirty)) return 0;
+    const int n = a->dirty.n;
     const int x = a->dirty.x0, y = a->dirty.y0;
     const int w = st_dirty_w(&a->dirty), h = st_dirty_h(&a->dirty);
     int rc = wl_surface_damage(a->surf, x, y, w, h);
@@ -478,6 +551,12 @@ int st_flush(struct StApp* a) {
     if (h < a->blit_min) a->blit_min = h;
     if (h > a->blit_max) a->blit_max = h;
     a->frame++;
+
+    /* ★ 每次 st_flush 一行 damage（验收对账：矩形数 / 面积 / 是不是整窗）。
+     *   full=1 只允许出现在**首屏**与**强制刷新**（st_action_reload）两处。 */
+    const int full = (w >= ST_W && h >= ST_H) ? 1 : 0;
+    printf("[STORE] damage n=%d x0=%d y0=%d x1=%d y1=%d area=%d full=%d\n",
+           n, x, y, x + w, y + h, w * h, full);
 
     if (a->frame <= 12 || (a->frame % 25) == 0 || a->task_on) {
         printf("[STORE] frame f=%d dirty=%d,%d,%d,%d blith=%d\n", a->frame, x, y, w, h, h);

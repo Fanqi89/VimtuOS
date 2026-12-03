@@ -110,6 +110,35 @@ long vp_write(int fd, const void* buf, long n) {
     return done;
 }
 
+/* ★ v0.14.0：按偏移读/写（与 vp_os_ring3.c 同名同签名，行为差异如实标注）。
+ *   宿主侧没有可靠的 pread（mingw 的实现要看 CRT 版本），所以统一用
+ *   _lseeki64 + _read/_write 实现 —— 会移动 fd 游标，但本进程没有第二个读者
+ *   （vpm_host_test 是单进程单线程）。ring3 侧也是同一套"游标会动"的公共子集
+ *   （内核只有 pread64、没有 pwrite），所以调用方看到的行为是一致的。 */
+long vp_pread(int fd, void* buf, long len, long long off) {
+    long done = 0;
+    if (fd < 0 || !buf || len <= 0 || off < 0) return -EINVAL;
+    if (_lseeki64(fd, (__int64)off, 0 /* SEEK_SET */) < 0) return h_neg_errno();
+    /* 与 ring3 后端同一语义：循环到读满或 EOF（**短读只可能发生在文件尾**）。 */
+    while (done < len) {
+        long chunk = len - done;
+        int got;
+        if (chunk > 0x40000000L) chunk = 0x40000000L;
+        got = _read(fd, (unsigned char*)buf + done, (unsigned int)chunk);
+        if (got < 0) return (done > 0) ? done : (long)h_neg_errno();
+        if (got == 0) break;
+        done += got;
+        if (got < chunk) break;
+    }
+    return done;
+}
+
+long vp_pwrite(int fd, const void* buf, long len, long long off) {
+    if (fd < 0 || !buf || len <= 0 || off < 0) return -EINVAL;
+    if (_lseeki64(fd, (__int64)off, 0 /* SEEK_SET */) < 0) return h_neg_errno();
+    return vp_write(fd, buf, len);
+}
+
 int vp_close(int fd) { return (_close(fd) == 0) ? 0 : h_neg_errno(); }
 
 int vp_unlink(const char* path) { return (_unlink(path) == 0) ? 0 : h_neg_errno(); }

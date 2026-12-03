@@ -38,6 +38,7 @@ struct Window;
 #define APP_ID_MYPC      7      // 我的电脑
 #define APP_ID_ABOUT     8      // 关于 VimtuOS
 #define APP_ID_RECYCLE   9      // 回收站
+#define APP_ID_NOTEPAD   10     // ★ v0.14.0：记事本（内核窗口；文本双击 / 开始菜单「记事本」）
 
 // ==================== 窗口回调 ====================
 typedef void (*WindowDrawFn)(Window*);
@@ -225,6 +226,14 @@ void app_recycle_open64();
 //   exec = "builtin:<短名>" 或卷内路径（ELF/VAP64 按文件头分派，见函数注释）。
 //   开始菜单与桌面快捷方式都走这一条路（"一处登记、各入口同一行为"）。
 int app_launch_exec64(const char* exec, const char* via);
+
+// ★ v0.14.0：**带 argv 的注册表启动入口**（`arg1` = 程序收到的 argv[1]，NULL/空串 = 等价于
+//   老入口）。为什么需要它：资源管理器双击走的是 `exp_spawn64` -> `proc64_start_elf64_argv64`
+//   （argv[1] = 被双击文件的绝对路径），而开始菜单 / Dock / 桌面图标原来只有 exec、没有 arg ——
+//   同一个程序从两条入口拿到**不同的 argv**（/bin/viewer 没有 argv[1] 就一个窗口都不开）。
+//   老入口 `app_launch_exec64` 保留为只带 1 个参数的薄壳（`arg1 = nullptr`），所有既有调用点
+//   行为不变。
+int app_launch_exec_argv64(const char* exec, const char* arg1, const char* via);
 
 // ==================== 桌面外壳主入口 ====================
 // 由 kernel64.cpp 的已安装系统启动路径调用（不返回）。内部会：

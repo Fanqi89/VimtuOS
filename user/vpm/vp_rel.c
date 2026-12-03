@@ -540,7 +540,14 @@ int vp_resolve(const char* const* want, int nwant,
     set = (int*)vp_map((long)VP_MAX_PLAN * 4);
     indeg = (int*)vp_map((long)VP_MAX_PLAN * 4);
     done = (int*)vp_map((long)VP_MAX_PLAN * 4);
-    s_pos = (int*)vp_map((long)VP_MAX_PKGS * 4);
+    /* ★ v0.14.0：s_pos 是"索引下标 -> 计划槽"的标记表，尺寸必须 ≥ 索引条数。
+     *   原来按 VP_MAX_PKGS(=4096) 映射；现在按 g_index_cap（= 索引实际条数）映射，
+     *   索引多大就多大，不再有 4096 这道暗上限。表没装载（cap==0）时用 1 兜底，
+     *   后面任何 gi 都会先被 g_nindex 挡掉。 */
+    {
+        const long ncap = (g_index_cap > 0) ? (long)g_index_cap : 1L;
+        s_pos = (int*)vp_map(ncap * 4);
+    }
     eu = (int*)vp_map((long)VPR_MAX_EDGES * 4);
     ev = (int*)vp_map((long)VPR_MAX_EDGES * 4);
     path = (int*)vp_map((long)VP_MAX_PLAN * 4);
@@ -549,7 +556,7 @@ int vp_resolve(const char* const* want, int nwant,
         vp_fmt(err, errcap, "resolve: nomem (work tables)");
         return VP_E_NOMEM;
     }
-    for (int i = 0; i < VP_MAX_PKGS; i++) s_pos[i] = -1;
+    for (int i = 0; i < ((g_index_cap > 0) ? g_index_cap : 1); i++) s_pos[i] = -1;
     for (int i = 0; i < VP_MAX_PLAN; i++) { indeg[i] = 0; done[i] = 0; seen[i] = -1; }
 
     /* ---- ① 顶层 want：文件路径跳过；已是最新跳过；其余进集合 ---- */

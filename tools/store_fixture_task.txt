@@ -72,4 +72,23 @@ key esc
 
 clear
 
+# ---- ★ v0.14.0：把整份索引翻到底（夹具 63 条 = 21 行，一页只装 24 条 = 8 行）----
+# 目的：① 证明"分页能把整份索引加载完"（cats all=63 = 索引总数，不是只加载第 1 页的 24）；
+#       ② 证明三生态（native/linux/windows）**同屏都在**——只加载第 1 页时 windows 恒为 0
+#          （排序上 wn-* 在 nv-* 之后，第 1 页只到 nv-00001），那是排序事实，不是分类缺失。
+# 每次 scroll 只会 maybe_lazy_load 拉**一页**，所以翻三次确保第 2/3 页都到手。
+scroll 30
+
+wait 600
+
+scroll 30
+
+wait 600
+
+scroll 30
+
+wait 800
+
+cats
+
 done

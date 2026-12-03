@@ -111,6 +111,42 @@ long vp_write(int fd, const void* buf, long n) {
     return done;
 }
 
+/* ★ v0.14.0：按偏移读（系统调用 17 = pread64，内核 kernel/syscall64.cpp:2016 -> fs64_read_range64）。
+ *   * **不动** fd 游标（Linux 语义），落盘索引的分页/搜索全靠它；
+ *   * 内核单次上限 LX64_READ_MAX = 4096（超了内核**自己夹短**，不报错）——
+ *     ★ 实测坑：`page --page-size 24` 一次要 4800 B，内核只给 4096，
+ *       调用方若把"短读"当 IO 错就永远读不出第 1 页（v0.14.0 第一轮 P1-4a/5a 就是这么红的）。
+ *     所以这里**替调用方循环**，语义与 POSIX pread 一致：**只有到 EOF 才可能短读**；
+ *   * off < 0 直接拒（内核会把 off 截成 uint32，不能让它把"负偏移"变成"从 4 GiB 处读"）。 */
+long vp_pread(int fd, void* buf, long len, long long off) {
+    long done = 0;
+    if (fd < 0 || !buf || len <= 0 || off < 0) return -22;      /* -EINVAL */
+    while (done < len) {
+        long chunk = len - done;
+        long got;
+        if (chunk > VP_SYS_READ_MAX) chunk = VP_SYS_READ_MAX;
+        got = __v64_syscall(V64_LX_PREAD, (long)fd,
+                            (long)(unsigned long)((unsigned char*)buf + done),
+                            chunk, (long)(off + done), 0);
+        if (got < 0) return (done > 0) ? done : got;      /* 读了一部分就先交代已读的 */
+        if (got == 0) break;                              /* EOF */
+        done += got;
+        if (got < chunk) break;                           /* 短读 = 到文件尾 */
+    }
+    return done;
+}
+
+/* ★ v0.14.0：按偏移写 —— **内核没有 pwrite（18 号未实现）**，这里如实退化成 lseek+write：
+ *   * 会移动 fd 游标（顺序写无所谓；随机写要靠调用方自己恢复）；
+ *   * 不是原子写（内核 write 也没有跨块的原子性承诺）；
+ *   * 落盘索引构建只用"顺序追加 + 末尾回填头"这一种写法，正好落在公共子集里。 */
+long vp_pwrite(int fd, const void* buf, long len, long long off) {
+    if (fd < 0 || !buf || off < 0) return -22;
+    const long s = __v64_syscall(V64_LX_LSEEK, (long)fd, (long)off, 0 /*SEEK_SET*/, 0, 0);
+    if (s < 0) return s;
+    return vp_write(fd, buf, len);
+}
+
 int vp_close(int fd) { return (int)__v64_syscall(V64_LX_CLOSE, fd, 0, 0, 0, 0); }
 
 int vp_unlink(const char* path) {
