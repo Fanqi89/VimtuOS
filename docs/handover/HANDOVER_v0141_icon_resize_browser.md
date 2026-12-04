@@ -248,9 +248,27 @@ row_h = 124 不变；x(i) = LIST_X + PAD + (i%cols)*212；y(i) = LIST_Y + PAD + 
 
 ---
 
-## §9 下一批建议
-1. 读盘性能（16 KiB/103 ms）：`read_at_inode` 的批大小、是否 PIO/LBA48 路径重复、能否走 DMA 多扇区。
-2. 系统图标名解码（把 iconpack 解进商店）+ `.deb` 里 `/usr/share/icons/**` 的 hicolor 约定。
-3. `st_task.c` 加 `resize <w> <h>` → 补齐 R9 反证。
-4. 图标缓存改 mmap 池（压回 store.elf 体积）。
-5. frameprobe 20 次长统计（同版本同镜像，48 min 一路）。
+## §9 下一批建议（★ 用户已点名的三件事排最前）
+
+**用户本轮点名、下一批必做（按此优先级）**：
+1. **系统图标接入解码链路**：把"此电脑""设置"这类**系统图标名**（`Manifest-Icon` 不是 `/` 开头）也解出来 ——
+   现在只打 `[STORE] icon fallback reason=sysname`。做法：把 `kernel/icons64` 的 iconpack（`/etc/iconpack.bin`
+   + `/usr/share/vimtu/icons/<name>@<size>.png`）的解码/查找搬进商店侧（`st_img.c` 增加"名字 → 卷内 PNG"的解析），
+   或在 ABI 上开一条"名字取图标"的调用。判据：卡片上出现**与内核开始菜单同源**的系统图标，且仍保留
+   `fallback reason=name-missing` 这一条真回退。
+2. **查文件系统 160 KB/s 的读盘瓶颈**：本轮实测 `[ELF64] perf` 里 `copy_ms=16125`（157 次 16 KiB 读 ≈ **103 ms/次**），
+   浏览器 2.89 MB 因此要 16.3 s。要回答两个问题：**是不是逻辑块太小**（`read_at_inode` 按 32 扇区 = 16 KiB 一批，
+   每批一次 `dev_read`）**还是缺预读**（顺序读没有预取、也没有跨批合并）。靶子：`kernel/vfs64.cpp` 的
+   `read_at_inode`/`dev_read` 批大小、ATA PIO vs DMA 路径、是否每批都重算 LBA/等中断；
+   交付"改前 160 KB/s / 改后 X KB/s"的同一 ELF 装载计时对照。
+3. **补 `resize <w> <h>` 任务命令**，让 `store_resize64_test` 的 **R9** 从 UNVERIFIED 变绿：
+   在 `user/store/st_task.c` 加一条命令，直接调 `st_action_resize(a, w, h)`（与内核 `V64_WL_EV_RESIZE` 同一入口），
+   测试里用 `resize 0 560` / `resize 4000 4000` 判 `reason=invalid|overflow`，且画布不越界。
+
+**其余既有欠账（沿用）**：
+4. 图标缓存改 mmap 池（现在 307 KB 在 `.data`，`store.elf` 128 KB → 518 KB）。
+5. `vpi_diff` 的"替换"判据不含 `icon` → 只改图标不计 `~chg`。
+6. frameprobe 20 次同版本长统计（要同时看到 `[TASK64] frameprobe allow=1` 计数 > 0 才算确证 H1）。
+7. 商店缩到 wm 下限（客户区≈318×213）的像素级验收。
+8. 软件库联动（`package.json` 的 `manifest.icon` 走卷内 PNG + `files[]` 携带图标）—— 属下一批，本轮未改 VimtuOS-Software。
+9. 旧账仍在：`.deb` 只支持 gzip/无压缩、索引签名未做、dpkg preinst/postinst 未执行。
