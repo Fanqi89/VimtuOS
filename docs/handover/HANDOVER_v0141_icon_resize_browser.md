@@ -1,7 +1,9 @@
 # HANDOVER v0.14.0 → v0.14.1（第二批）· 真实图标 / 窗口自适应网格 / 浏览器装载与启动偶发
 
-> 版本真源：`build64.sh:97` = `VIMTUOS_VERSION="0.14.1"`（**0.14.0 从未发版**，本轮把内部版本推进一格只为区分产物；
-> **不打 tag、不发 Release、不做封存**）。最新**已发布**仍是 v0.13.1（tag `49f706e3…` → peeled `5e79781c…`，Release `467312772`）。
+> 版本真源：`build64.sh:97` = `VIMTUOS_VERSION="0.14.1"`。
+> **已发版（2026-12-04）**：tag `v0.14.1`（annotated `21c20a11…` → commit `a652259c…`）、Release **`468685240`**，
+> 附件 ISO 99,022,848 B `sha256:d88a5b6a…`、IMG 48,248,832 B `sha256:c2ca2367…`；旧版 v0.13.1（`467312772`）
+> 附件 id/size/digest/updated_at 发布前后**全等未动**。
 > 方案（第 0 步交付物）：[docs/方案_v0141_icon_resize_browser.md](../方案_v0141_icon_resize_browser.md)。
 > 上一版交接单：[HANDOVER_v0140_appstore_notepad.md](HANDOVER_v0140_appstore_notepad.md)。
 
@@ -18,7 +20,7 @@
 | 最新 Release | `467312772` = v0.13.1，`published_at 2026-12-03T05:53:16Z` = **北京 2026-12-03 13:53:16**，`draft=false` `prerelease=false` | API 实取 |
 | v0.13.1 附件（API） | ISO **98,555,904 B** `sha256:463e5e91…81ad`；IMG **47,780,864 B** `sha256:cc454842…9fb9` | ★ 任务书回执写 IMG `47,788,064`（+7,200 B）→ **判定回执笔误**，以 API 实取 `47,780,864` 为准 |
 | 本地 v0.14.0 产物（上一批） | ISO 98,623,488 B `a9e95c6a…ff878`；IMG 47,849,984 B `d2833605…84c2` | 两组 ISO/IMG **分开登记、不许混用**。★ 任务书回执写 `d2833665…` → 实测 `d2833605…`（笔误） |
-| 本轮 v0.14.1 产物 | 见 §6（重新构建后的大小/sha256） | 本地构建，**不发布** |
+| 本轮 v0.14.1 产物 | 见 §6（本地构建 + **已发布**为 Release `468685240`，附件 sha256 与本地逐字相同） | 已发布，**不回填 v0.13.1** |
 | QEMU / git status | 收尾 `qemu-system-x86_64` = 0；`git status --short` 只剩 ` D res/wallpapers/5.jpg` + `Fonts/*`（历史遗留） | 一致 |
 
 **未取回项（如实登记）**：① VimtuOS-Software 仓库本轮**未独立复核**（按任务书口径：tags=0、Packages 未生成，本轮只用本地夹具，未改该仓库）；
