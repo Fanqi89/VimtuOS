@@ -311,6 +311,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8775)
     ap.add_argument("--case", default="")
+    ap.add_argument("--glue", default="",
+                    help="--case glue 用：段掩码，例如 console 或 console,xhr")
     ap.add_argument("--build-only", action="store_true")
     args = ap.parse_args()
     if args.build_only:
@@ -398,6 +400,54 @@ def main():
                    if k in ("s1", "s2", "s3", "s5") and v >= INK_MIN}
             check("M2-CTRL 反向对照：没有 XHR/fetch 时 s1/s2/s3/s5 都不许出现",
                   not bad, "出现= %r" % (bad,) if bad else "全部 0/极少")
+
+        if want == "glue":
+            # ---- 胶水分段二分（v0.14.2 第二轮）----
+            # 判据三件套：① 串口出现 [JS] glue segs=<掩码>（运行期开关真的到了 duktape global）
+            #             ② [BROWSER] load stage=window 仍出现（页面没被胶水拖死）
+            #             ③ [JS] glue ready … installed=X 且 X ⊆ 掩码（只装了点名的段）
+            # 反面对照：eval FAIL / 段内失败 / 掩码外的段 一律不许出现。
+            seg = (args.glue or "").strip().lower()
+            if not seg:
+                print("  FAIL --case glue 需要 --glue a,b")
+                return 2
+            gtag = "g" + re.sub(r"[^a-z0-9]+", "", seg)
+            print("\n[case] glue seg=%s  %s/?glue=%s" % (seg, base, seg))
+            gl = boot(base + "/?glue=" + seg, gtag)
+            if not gl["ok"]:
+                return 2
+            lg = gl["log"]
+            want_set = set(x for x in seg.split(",") if x)
+            check("G1 段掩码到得了 duktape global（[JS] glue segs=%s）" % seg,
+                  ("[JS] glue segs=" + seg) in lg,
+                  "命中 %d 条" % len(re.findall(r"\[JS\] glue segs=(\S+)", lg)))
+            n_win = len(re.findall(r"\[BROWSER\] load stage=window ms=\d+", lg))
+            check("G2 页面照常加载（load stage=window 出现，胶水没拖死窗口）",
+                  n_win >= 1, "window 段 %d 条" % n_win)
+            m_ready = re.search(r"msg=glue ready origin=(\S+) installed=([^\r\n]*)", lg)
+            inst = [x for x in (m_ready.group(2).split(",") if m_ready else []) if x != ""]
+            # 胶水往 installed 里 push 的是它自己的写法（'XHR'、'localStorage'、'IO'），
+            # 而掩码来自 URL（小写、用段名）。这里做**命名归一**（不是放宽判据）：
+            #   localStorage -> storage，其余只转小写。
+            inst_l = set(("storage" if x.lower() == "localstorage" else x.lower()) for x in inst)
+            # 注意：真实打点行是 `[JS] console lvl=info msg=glue ready origin=… installed=…`
+            # （胶水的 LOG 走 __vimtu_log → nat_log → jslog），所以必须按 msg= 前缀找。
+            check("G3 胶水 eval 跑到 IIFE 末尾（有没有 glue ready 行）",
+                  m_ready is not None,
+                  (m_ready.group(0)[:160] if m_ready else "没有 glue ready 行（eval 冻在段内？）"))
+            check("G4 反向对照：掩码外的段一个都没装",
+                  inst_l <= want_set,
+                  "installed=%r 掩码=%r" % (inst, sorted(want_set)))
+            named = [s for s in want_set
+                     if s in ("console", "raf", "storage", "history", "io", "xhr")]
+            missed = [s for s in named if s not in inst_l]
+            check("G6 掩码点名的段必须真的装上（fetch 依赖 xhr，不在此列）",
+                  not missed, "没装上=%r installed=%r" % (missed, inst))
+            n_fail = len(re.findall(r"\[JS\] glue eval FAIL", lg))
+            n_segf = len(re.findall(r"glue \S+ 失败", lg))
+            check("G5 不许有 eval FAIL / 段内失败",
+                  n_fail == 0 and n_segf == 0,
+                  "eval FAIL=%d 段内失败=%d" % (n_fail, n_segf))
 
         npass = sum(1 for _, ok, _ in RESULTS if ok)
         print("\njs_m2_test: %d/%d PASS" % (npass, len(RESULTS)))

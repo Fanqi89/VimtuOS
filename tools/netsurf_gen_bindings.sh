@@ -46,6 +46,18 @@ fi
 [ -f "$BND" ]   || { echo "ERROR 缺 $BND（先跑 py -3 tools/fetch_port_sources.py）" >&2; exit 2; }
 [ -d "$IDL" ]   || { echo "ERROR 缺 WebIDL 目录 $IDL" >&2; exit 2; }
 
+# ★ v0.14.2 第二轮：**.bnd 的补丁必须在生成之前打**。
+#   理由：nsgenbind 是"输入 .bnd → 输出 window.c"，而下一行就 `rm -rf` 了输出目录；
+#   core 构建里那次补丁调用（tools/netsurf_core_build_win.sh）发生在**生成之后**，
+#   对 .bnd 的改动只能影响"下一次生成"——于是"改了补丁但打点没出现"。
+#   所以这里补一次调用（幂等：已打过就 SKIP）。
+if [ -f "$ROOT/tools/netsurf_patch_js.py" ] && [ -f "$NS/content/handlers/javascript/duktape/Window.bnd" ]; then
+  $PY "$ROOT/tools/netsurf_patch_js.py" || {
+    echo "ERROR: Window.bnd / dukky 补丁打不上（定时器打点与 JS 报错打点会缺）" >&2
+    exit 2
+  }
+fi
+
 rm -rf "$JSGEN"; mkdir -p "$JSGEN"
 
 # ★ 关键：-I 给 WebIDL 目录，输出目录必须已存在；不加 -D（那是调试 dump，会写 15 MB 垃圾）。

@@ -656,6 +656,17 @@ static const char VIMTU_JS_GLUE[] =
     "  if (g.__vimtu_ready) { return; }\n"
     "  g.__vimtu_ready = 1;\n"
     "  var LOG = function (lvl, s) { try { __vimtu_log(lvl, s); } catch (e) {} };\n"
+    "  /* ★ 段掩码（宿主 eval 前挂到 global 的 __VIMTU_GLUE_SEGS，来自 URL ?glue=a,b）。\n"
+    "   *   没有该变量 = '*' = 全装（旧行为，C 侧没给掩码时仍然照旧）。\n"
+    "   *   给了就用逗号白名单判断 —— 二分时只装一段，判据仍是 installed=<段> + 页面能加载。 */\n"
+    "  var SEGS = '*';\n"
+    "  try {\n"
+    "    if (typeof __VIMTU_GLUE_SEGS === 'string' && __VIMTU_GLUE_SEGS.length) {\n"
+    "      SEGS = __VIMTU_GLUE_SEGS.toLowerCase();\n"
+    "    }\n"
+    "  } catch (e0) { }\n"
+    "  function on(name) { return SEGS === '*' || (',' + SEGS + ',').indexOf(',' + name + ',') >= 0; }\n"
+    "\n"
     "  function def(name, val) {\n"
     "    try {\n"
     "      Object.defineProperty(g, name, { value: val, writable: true, configurable: true, enumerable: true });\n"
@@ -674,8 +685,17 @@ static const char VIMTU_JS_GLUE[] =
     "  var installed = [];\n"
     "\n"
     "  /* ---- 1) console ---- */\n"
-    "  try {\n"
+    "  if (on('console')) try {\n"
+    "    LOG('log', 'c01 enter');\n"
+    "    var tcon = (typeof g.console);\n"
+    "    LOG('log', 'c02 typeof console=' + tcon);\n"
     "    var con = g.console || {};\n"
+    "    try {\n"
+    "      var dcon = Object.getOwnPropertyDescriptor(g, 'console');\n"
+    "      LOG('log', 'c03 desc=' + (dcon ? ('get:' + (typeof dcon.get) + ' set:' + (typeof dcon.set) +\n"
+    "          ' value:' + (typeof dcon.value) + ' writable:' + dcon.writable +\n"
+    "          ' configurable:' + dcon.configurable) : 'none'));\n"
+    "    } catch (e3) { LOG('log', 'c03 desc threw ' + e3); }\n"
     "    function mk(lvl) {\n"
     "      return function () {\n"
     "        var s = '';\n"
@@ -688,13 +708,22 @@ static const char VIMTU_JS_GLUE[] =
     "        try { __vimtu_log(lvl, s); } catch (e) {}\n"
     "      };\n"
     "    }\n"
-    "    con.log = mk('log'); con.info = mk('info'); con.warn = mk('warn');\n"
-    "    con.error = mk('error'); con.debug = mk('debug');\n"
-    "    if (def('console', con)) { installed.push('console'); }\n"
+    "    LOG('log', 'c04 mk ok');\n"
+    "    try { con.log = mk('log'); LOG('log', 'c05 con.log ok'); }\n"
+    "    catch (e5) { LOG('log', 'c05 con.log threw ' + e5); }\n"
+    "    try {\n"
+    "      con.info = mk('info'); con.warn = mk('warn');\n"
+    "      con.error = mk('error'); con.debug = mk('debug');\n"
+    "      LOG('log', 'c06 rest assign ok');\n"
+    "    } catch (e6) { LOG('log', 'c06 rest assign threw ' + e6); }\n"
+    "    LOG('log', 'c07 before def');\n"
+    "    var okc = def('console', con);\n"
+    "    LOG('log', 'c08 def console ok=' + String(okc));\n"
+    "    if (okc) { installed.push('console'); }\n"
     "  } catch (e) { LOG('error', 'glue console 失败: ' + e); }\n"
     "\n"
     "  /* ---- 2) requestAnimationFrame ---- */\n"
-    "  try {\n"
+    "  if (on('raf')) try {\n"
     "    if (!g.requestAnimationFrame) {\n"
     "      def('requestAnimationFrame', function (fn) { return setTimeout(function () { fn(__vimtu_now()); }, 16); });\n"
     "      def('cancelAnimationFrame', function (t) { clearTimeout(t); });\n"
@@ -703,7 +732,7 @@ static const char VIMTU_JS_GLUE[] =
     "  } catch (e) { LOG('error', 'glue raf 失败: ' + e); }\n"
     "\n"
     "  /* ---- 3) localStorage / sessionStorage ---- */\n"
-    "  try {\n"
+    "  if (on('storage')) try {\n"
     "    function mkStore(prefixed, backend) {\n"
     "      var mem = {}, mkeys = [];\n"
     "      function realKey(k) { return prefixed ? (origin() + '|' + k) : ('session|' + k); }\n"
@@ -755,7 +784,7 @@ static const char VIMTU_JS_GLUE[] =
     "  } catch (e) { LOG('error', 'glue storage 失败: ' + e); }\n"
     "\n"
     "  /* ---- 4) history.pushState / popstate ---- */\n"
-    "  try {\n"
+    "  if (on('history')) try {\n"
     "    var hstack = [{ state: null, url: String(g.location.href), title: '' }], hpos = 0;\n"
     "    function firePop() {\n"
     "      var ev = { type: 'popstate', state: hstack[hpos].state };\n"
@@ -790,7 +819,7 @@ static const char VIMTU_JS_GLUE[] =
     "  } catch (e) { LOG('error', 'glue history 失败: ' + e); }\n"
     "\n"
     "  /* ---- 5) IntersectionObserver（最小实现：立即认为可见 -> 打开懒加载） ---- */\n"
-    "  try {\n"
+    "  if (on('io')) try {\n"
     "    if (!g.IntersectionObserver) {\n"
     "      def('IntersectionObserver', function (cb) {\n"
     "        this.observe = function (el) {\n"
@@ -807,7 +836,7 @@ static const char VIMTU_JS_GLUE[] =
     "\n"
     "  /* ---- 6) XMLHttpRequest ---- */\n"
     "  var XHR = null, REG = {};\n"
-    "  try {\n"
+    "  if (on('xhr')) try {\n"
     "    g.__vimtu_xhr_done = function (id, status, headers, body, err) {\n"
     "      var x = REG[id];\n"
     "      if (!x) { return; }\n"
@@ -872,7 +901,7 @@ static const char VIMTU_JS_GLUE[] =
     "  } catch (e) { LOG('error', 'glue XHR 失败: ' + e); }\n"
     "\n"
     "  /* ---- 7) fetch()：XHR 之上的薄封装 ---- */\n"
-    "  try {\n"
+    "  if (on('fetch')) try {\n"
     "    if (XHR) {\n"
     "      def('fetch', function (url, opts) {\n"
     "        opts = opts || {};\n"
@@ -929,12 +958,69 @@ static const char VIMTU_JS_GLUE[] =
     "    }, false);\n"
     "  } catch (e) {}\n"
     "\n"
+    "  /* ---- 99) probe：机制微探针（只为定位\"段内到底哪一步冻住\"，不进正式清单） ----\n"
+    "   * 为什么会需要它：?glue=console 与 ?glue=raf 都冻住，而 ?glue=nosuch（一段不装）\n"
+    "   * 能跑到末尾并打出 glue ready —— 说明冻在段内，且两段唯一的公共动作是 def()\n"
+    "   * 里的 Object.defineProperty(global, …)。这里把候选动作逐个打点，最后一行就是凶手。\n"
+    "   */\n"
+    "  if (on('probe')) try {\n"
+    "    LOG('log', 'probe 01 enter');\n"
+    "    LOG('log', 'probe 02 typeof defineProperty=' + (typeof Object.defineProperty));\n"
+    "    var po = {};\n"
+    "    Object.defineProperty(po, 'a', { value: 1, writable: true, configurable: true, enumerable: true });\n"
+    "    LOG('log', 'probe 03 defineProperty(plain obj) ok a=' + String(po.a));\n"
+    "    LOG('log', 'probe 04 typeof raf=' + (typeof g.requestAnimationFrame) +\n"
+    "        ' typeof console=' + (typeof g.console));\n"
+    "    Object.defineProperty(g, '__vt_dp', { value: 1, writable: true, configurable: true, enumerable: true });\n"
+    "    LOG('log', 'probe 05 defineProperty(global) ok v=' + String(g.__vt_dp));\n"
+    "    g.__vt_plain = 5;\n"
+    "    LOG('log', 'probe 06 plain set(global) ok v=' + String(g.__vt_plain));\n"
+    "    LOG('log', 'probe 07 def() start');\n"
+    "    def('__vt_def', 7);\n"
+    "    LOG('log', 'probe 08 def() done v=' + String(g.__vt_def));\n"
+    "    installed.push('probe');\n"
+    "  } catch (e) { LOG('error', 'glue probe 失败: ' + e); }\n"
+    "\n"
     "  LOG('info', 'glue ready origin=' + origin() + ' installed=' + installed.join(','));\n"
     "}).call(this);\n";
 
 /* ------------------------------------------------------------------------- */
 /* 钩子入口                                                                   */
 /* ------------------------------------------------------------------------- */
+/* ---- 段掩码（运行期）：首页 URL 的 ?glue=<csv> --------------------------------
+ * 为什么要它：上一轮"打开胶水 → 挂死 → 关掉 → 改一处重编 14 min"的二分要 6 次构建。
+ * 段掩码搬到运行期以后，一次构建就能把 console/xhr/storage/raf/io/history 逐段试完；
+ * 判据一点没松：每轮仍然是"glue ready installed=<段> 且 load stage=window 仍出现"。
+ * 不带 glue= 参数 = 空串 = 一段都不装（浏览器保持可用）。
+ */
+static char g_glue_segs[96];
+
+static void vimtu_glue_segs_from_url(const char *url)
+{
+    const char *p;
+    size_t n = 0;
+
+    g_glue_segs[0] = '\0';
+    if (url == NULL) {
+        return;
+    }
+    p = strstr(url, "glue=");
+    if (p == NULL) {
+        return;
+    }
+    p += 5;                                   /* strlen("glue=") */
+    while (p[n] != '\0' && p[n] != '&' && p[n] != '#' &&
+           n + 1 < sizeof(g_glue_segs)) {
+        char c = p[n];
+        if (c >= 'A' && c <= 'Z') {
+            c = (char) (c - 'A' + 'a');       /* 掩码不分大小写 */
+        }
+        g_glue_segs[n] = c;
+        n++;
+    }
+    g_glue_segs[n] = '\0';
+}
+
 static void vimtu_js_install(void *duk_ctx)
 {
     duk_context *ctx = (duk_context *) duk_ctx;
@@ -961,33 +1047,46 @@ static void vimtu_js_install(void *duk_ctx)
     duk_push_c_function(ctx, nat_xhr_abort, 1);
     duk_put_global_string(ctx, "__vimtu_xhr_abort");
 
-    /* ★★ v0.14.2 M2 实机结论：原生函数（localStorage/XHR/console 的 C 侧）都已就位，
-     *   但**注入的 JS 胶水会让 browser_window_create() 挂死**（串口停在 `load stage=url`，
-     *   之后 `load stage=window` 永不出现，页面一次都取不到）。
-     *   现场：glue v1（10.5 KB）能过但 `history` 是原型访问器、赋值静默失败 → 整个 IIFE 抛
-     *   TypeError 全灭；改成 Object.defineProperty + 分段 try/catch（glue v2，14.3 KB）后
-     *   直接挂死，连 `glue eval FAIL` 都不打 —— 说明 eval 本身没返回。
-     *   为了**不把浏览器留在不可用状态**，这里默认关掉胶水（VIMTU_JS_GLUE_ENABLE=0），
-     *   原生函数仍然挂着（不影响 DOM/渲染）。下一轮用"逐段打开 + 每段 14 min 构建"的方式二分，
-     *   顺序建议：console → XHR → localStorage → rAF → IO → history。
-     *   ⚠️ 胶水关掉时 XHR/localStorage/console/history/IO **一个都没有**，M2 判据必然红。 */
+    /* ★★ v0.14.2 M2 实机现场（保留原文，别丢）：原生函数（localStorage/XHR/console 的 C 侧）
+     *   都已就位，但**注入的 JS 胶水会让 browser_window_create() 挂死**（串口停在
+     *   `load stage=url`，之后 `load stage=window` 永不出现，页面一次都取不到）。
+     *   glue v1（10.5 KB）能过但 history 是原型访问器、赋值静默失败 → 整个 IIFE 抛
+     *   TypeError 全灭；改成 Object.defineProperty + 分段 try/catch（glue v2）后直接挂死。
+     *
+     * ★ v0.14.2 第二轮：段掩码搬到**运行期**（首页 URL 的 `?glue=<csv>`），不再"改一处重编
+     *   14 min 一次"。语义：
+     *     ?glue=console          → 只装 console
+     *     ?glue=console,xhr      → 装两段（顺序无关，名字见胶水的 on()）
+     *     不带 glue= 参数        → 一段都不装（等价上一轮的"可用但没有 JS API"）
+     *   判据不变：`[JS] glue ready … installed=<段>` 且 `load stage=window` 仍出现。
+     *   一段一段真装，不虚；二分收敛之后把"不带参数"改成全装（见 handover §5）。
+     */
 #ifndef VIMTU_JS_GLUE_ENABLE
-#define VIMTU_JS_GLUE_ENABLE 0
+#define VIMTU_JS_GLUE_ENABLE 1
 #endif
 
-    if (VIMTU_JS_GLUE_ENABLE) {
+    if (VIMTU_JS_GLUE_ENABLE && g_glue_segs[0] != '\0') {
+        /* 段掩码以 global 变量交给胶水：胶水的 on(name) 按逗号白名单判断 */
+        duk_push_string(ctx, g_glue_segs);
+        duk_put_global_string(ctx, "__VIMTU_GLUE_SEGS");
+        jslog("glue segs=%s", g_glue_segs);
         if (duk_peval_lstring(ctx, VIMTU_JS_GLUE, sizeof(VIMTU_JS_GLUE) - 1) != 0) {
             /* 胶水 eval 失败 = XHR/存储/console 全都没有：必须吼出来，不能静默 */
             jslog("glue eval FAIL msg=%s", duk_safe_to_lstring(ctx, -1, NULL));
         }
         duk_pop(ctx);
+    } else if (VIMTU_JS_GLUE_ENABLE) {
+        jslog("glue DISABLED（URL 无 glue= 段掩码，原生函数已挂，JS API 未注入）");
     } else {
         jslog("glue DISABLED（VIMTU_JS_GLUE_ENABLE=0，原生函数已挂，JS API 未注入）");
     }
 }
 
-nserror vimtu_js_bridge_init(void)
+nserror vimtu_js_bridge_init(const char *home_url)
 {
+    /* 段掩码必须先解析：register 之后任何页面加载都会调钩子，那时才决定装哪些段。
+     * home_url = 前端解析出来的首页（/etc/browser.home 或 argv[1]），掩码写在它的 query 里。 */
+    vimtu_glue_segs_from_url(home_url);
     js_set_host_global_hook(vimtu_js_install);
     /* 顺手把两条日志通道都探一次：fd1（vimtu_log 的路）与 fd2（dup2(1,2) 之后的 stderr 路）。
      * 上一轮实测 fd2 那条打不出来，这条探针把"到底哪条通"变成可观测事实。 */

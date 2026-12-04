@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""tools/netsurf_patch_html.py —— 让「JS 改了 DOM」真的能上屏（重排请求 + 打点）。
+
+为什么必须有它
+--------------
+M1-2 的实测现场（v0.14.2 第二轮）：
+
+    [JS] timer add ms=300 handle=0
+    [JS] timer fire handle=0 repeating=0        ← 定时器回调**确实执行了**
+    （屏幕上那块色块仍然是 0 px，且串口没有任何 [JS] error）
+
+也就是说，"定时器不触发"是错的诊断。真正的断点在**重排**：
+
+* libdom 的属性变更路径（src/core/element.c）派发的是 **DOMAttrModified**；
+  `DOMSubtreeModified` 只在子节点增删时派发（src/events/dispatch.c）。
+* NetSurf 侧 `content/handlers/html/dom_event.c` 的
+  `html_dom_event_fetcher()` 只订阅了 `DOMNodeInserted` 与 `DOMSubtreeModified`，
+  而且 `dom_default_action_DOMSubtreeModified_cb()` 里除了 `<style>` / `<input>` /
+  `<textarea>` / `<title>`，其它元素类型在 `default:` 分支里**什么都不做**。
+* 全仓 `browser_window_schedule_reformat()` 的调用者只有缩放与前端窗口 resize，
+  `user/browser/` 里是 0 处。
+
+于是 `element.className = 'ok'` 这种"最普通的 DOM 编程"在这套浏览器上永远不上屏：
+DOM 变了，没人请求重排，屏幕一动不动。这跟"定时器坏了"在像素上完全一样。
+
+补丁内容（3 个 hunk，共 3 处替换）
+----------------------------------
+hunk 1  dom_event.c：补 include —— `<unistd.h>`（write 打点）、`<stdio.h>`（snprintf）、
+        `"netsurf/browser_window.h"`（browser_window_schedule_reformat 的原型）。
+hunk 2  dom_event.c：`html_dom_event_fetcher()` 增加订阅 `DOMAttrModified`，
+        复用同一个回调（属性变更与子树变更对重排是同一件事）。
+hunk 3  dom_event.c：`dom_default_action_DOMSubtreeModified_cb()` 的 `default:` 分支
+        里补 ① 一行 `[HTML] mut reformat tag=<n>` 串口打点（write(1)，
+        与 vimtu_log/jslog 同一条路）② `browser_window_schedule_reformat(htmlc->bw)`。
+        为什么放在 `default:` 而不是函数入口：`<style>` 走 html_css_update_style、
+        `<input>/<textarea>` 走 html_texty_element_update，它们自己会触发相应更新；
+        放 default 就是"其它所有元素类型"，不会重复调度。
+
+用法
+----
+    py -3 tools/netsurf_patch_html.py            # 打补丁（幂等；已打过报 SKIP）
+    py -3 tools/netsurf_patch_html.py --check    # 只检查，不写盘
+    py -3 tools/netsurf_patch_html.py --revert   # 回到上游原样
+    py -3 tools/netsurf_patch_html.py --file <path>
+
+退出码：0 = 已打过/刚打完；1 = 打不上（打印哪一段不匹配 + 期望文本）；2 = 文件缺失。
+"""
+import argparse
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+DEFAULT_FILE = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers",
+                           "html", "dom_event.c")
+HTML_FILE = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers",
+                         "html", "html.c")
+
+# ---------------------------------------------------------------------------
+# hunk 1 · include（锚点跨两行，保证 after 不包含 before）
+# ---------------------------------------------------------------------------
+H1_BEFORE = (
+    "#include \"html/dom_event.h\"\n"
+    "\n"
+    "\n"
+    "/**\n"
+    " * process a base element being inserted into the DOM\n"
+)
+
+H1_AFTER = (
+    "#include \"html/dom_event.h\"\n"
+    "/* vimtu-patch: 重排补丁要用的三样：write(1) 打点、snprintf、schedule_reformat 原型。 */\n"
+    "#include <unistd.h>\n"
+    "#include <stdio.h>\n"
+    "#include \"netsurf/browser_window.h\"\n"
+    "\n"
+    "\n"
+    "/**\n"
+    " * process a base element being inserted into the DOM\n"
+)
+
+# ---------------------------------------------------------------------------
+# hunk 2 · 订阅 DOMAttrModified（className / style / src 这类变更走的是它）
+# ---------------------------------------------------------------------------
+H2_BEFORE = (
+    "\t\t} else if (dom_string_isequal(type, corestring_dom_DOMSubtreeModified)) {\n"
+    "\t\t\treturn dom_default_action_DOMSubtreeModified_cb;\n"
+    "\t\t}\n"
+)
+
+H2_AFTER = (
+    "\t\t/* vimtu-patch: 属性变更（className/style/src…）在 libdom 里只派发\n"
+    "\t\t * DOMAttrModified；上游没订阅它，于是 JS 改属性永远不触发重排。\n"
+    "\t\t * 这里把它并进同一条分支（对重排来说\"节点变了\"是同一件事）。 */\n"
+    "\t\t} else if (dom_string_isequal(type, corestring_dom_DOMSubtreeModified) ||\n"
+    "\t\t\t   dom_string_isequal(type, corestring_dom_DOMAttrModified)) {\n"
+    "\t\t\treturn dom_default_action_DOMSubtreeModified_cb;\n"
+    "\t\t}\n"
+)
+
+# ---------------------------------------------------------------------------
+# hunk 3 · default 分支补重排请求 + 打点
+# ---------------------------------------------------------------------------
+H3_BEFORE = (
+    "\t\t\tdefault:\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t\t}\n"
+)
+
+H3_AFTER = (
+    "\t\t\tdefault:\n"
+    "\t\t\t\t/* vimtu-patch: 其余元素类型（div/p/span/a/table/…）原先在这里\n"
+    "\t\t\t\t * 什么都不做 —— 于是 JS 改完 DOM 屏幕不变。这里补一个重排请求，\n"
+    "\t\t\t\t * 并留一行串口证据（判据要能看见\"事件真的到了\"）。\n"
+    "\t\t\t\t * 打点放在 if 外面：\"bw 为空\"也必须看得见，否则又变成\n"
+    "\t\t\t\t * \"没输出 = 没调用\"与\"没输出 = 调用了但条件不满足\"分不清。 */\n"
+    "\t\t\t\t{\n"
+    "\t\t\t\t\tchar vtb[96];\n"
+    "\t\t\t\t\tint vtn;\n"
+    "\n"
+    "\t\t\t\t\tvtn = snprintf(vtb, sizeof(vtb),\n"
+    "\t\t\t\t\t\t       \"[HTML] mut tag=%d bw=%d\\n\",\n"
+    "\t\t\t\t\t\t       (int) tag_type,\n"
+    "\t\t\t\t\t\t       (htmlc->bw != NULL) ? 1 : 0);\n"
+    "\t\t\t\t\tif (vtn > 0) {\n"
+    "\t\t\t\t\t\t(void) write(1, vtb,\n"
+    "\t\t\t\t\t\t\t     (size_t) ((vtn < (int) sizeof(vtb)) ?\n"
+    "\t\t\t\t\t\t\t\t       vtn : (int) sizeof(vtb) - 1));\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t\tif (htmlc->bw != NULL) {\n"
+    "\t\t\t\t\t\t(void) browser_window_schedule_reformat(htmlc->bw);\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t}\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t\t}\n"
+)
+
+# ---------------------------------------------------------------------------
+# hunk 4 · 回调入口打点（区分"事件根本没来"与"来了但分支没动作"）
+# ---------------------------------------------------------------------------
+H4_BEFORE = (
+    "dom_default_action_DOMSubtreeModified_cb(struct dom_event *evt, void *pw)\n"
+    "{\n"
+    "\tdom_event_target *node;\n"
+    "\tdom_node_type type;\n"
+    "\tdom_exception exc;\n"
+    "\thtml_content *htmlc = pw;\n"
+    "\n"
+    "\texc = dom_event_get_target(evt, &node);\n"
+)
+
+H4_AFTER = (
+    "dom_default_action_DOMSubtreeModified_cb(struct dom_event *evt, void *pw)\n"
+    "{\n"
+    "\tdom_event_target *node;\n"
+    "\tdom_node_type type;\n"
+    "\tdom_exception exc;\n"
+    "\thtml_content *htmlc = pw;\n"
+    "\n"
+    "\t/* vimtu-patch: 事件到达打点。为什么要在入口打：\n"
+    "\t * \"没有 [HTML] mut 行\" 既可能是 libdom 没派发、也可能是派发了但\n"
+    "\t * 下面的 switch 不走 default —— 两种情况的修法完全不同。 */\n"
+    "\t{\n"
+    "\t\tstatic const char vtb[] = \"[HTML] mut evt\\n\";\n"
+    "\t\t(void) write(1, vtb, sizeof(vtb) - 1);\n"
+    "\t}\n"
+    "\n"
+    "\texc = dom_event_get_target(evt, &node);\n"
+)
+
+
+def build_patches(path, which="dom"):
+    """按目标文件分两组：dom = dom_event.c（1–4），html = html.c（5a/5b）。"""
+    if which == "html":
+        return [
+            {"id": "hunk 5i html.c 补 include（stdio/unistd）", "path": path,
+             "before": H5I_BEFORE, "after": H5I_AFTER},
+            {"id": "hunk 5a html.c html_open 打点", "path": path,
+             "before": H5A_BEFORE, "after": H5A_AFTER},
+            {"id": "hunk 5b html.c html_close 打点", "path": path,
+             "before": H5B_BEFORE, "after": H5B_AFTER},
+        ]
+    return [
+        {"id": "hunk 1 dom_event.c 补 include", "path": path,
+         "before": H1_BEFORE, "after": H1_AFTER},
+        {"id": "hunk 2 dom_event.c 订阅 DOMAttrModified", "path": path,
+         "before": H2_BEFORE, "after": H2_AFTER},
+        {"id": "hunk 3 dom_event.c default 分支补重排 + 打点", "path": path,
+         "before": H3_BEFORE, "after": H3_AFTER},
+        {"id": "hunk 4 dom_event.c 回调入口打点", "path": path,
+         "before": H4_BEFORE, "after": H4_AFTER},
+    ]
+
+
+# ---------------------------------------------------------------------------
+# hunk 5 · html.c：open/close 打点（谁把 bw 设上、谁又把它清成 NULL）
+# ---------------------------------------------------------------------------
+# 现场：59 条 [HTML] mut 全是 bw=0，连 setTimeout 之后（页面早已 firstpaint）也是 0。
+# 两种可能完全不同：(a) content_open() → html_open() 根本没被调用；
+# (b) 调用了但随后 content_close() → html_close() 把 bw 清空了。
+# 这一对打点就是用来分开 (a) 与 (b) 的。
+H5I_BEFORE = (
+    "#include <stdlib.h>\n"
+    "#include <nsutils/time.h>\n"
+)
+
+H5I_AFTER = (
+    "#include <stdlib.h>\n"
+    "/* vimtu-patch: open/close 打点要 write(1) 与 snprintf（html.c 本来一个都没有）。 */\n"
+    "#include <stdio.h>\n"
+    "#include <unistd.h>\n"
+    "#include <nsutils/time.h>\n"
+)
+
+H5A_BEFORE = (
+    "\thtml_content *html = (html_content *) c;\n"
+    "\n"
+    "\thtml->bw = bw;\n"
+)
+
+H5A_AFTER = (
+    "\thtml_content *html = (html_content *) c;\n"
+    "\n"
+    "\t/* vimtu-patch: content_open() 到底有没有走到 html_open()。 */\n"
+    "\t{\n"
+    "\t\tchar vtb[64];\n"
+    "\t\tint vtn = snprintf(vtb, sizeof(vtb), \"[HTML] open bw=%d\\n\",\n"
+    "\t\t\t\t   (bw != NULL) ? 1 : 0);\n"
+    "\t\tif (vtn > 0) {\n"
+    "\t\t\t(void) write(1, vtb, (size_t) vtn);\n"
+    "\t\t}\n"
+    "\t}\n"
+    "\n"
+    "\thtml->bw = bw;\n"
+)
+
+H5B_BEFORE = (
+    "\t/* clear the html content reference to the browser window */\n"
+    "\thtmlc->bw = NULL;\n"
+)
+
+H5B_AFTER = (
+    "\t/* clear the html content reference to the browser window */\n"
+    "\t/* vimtu-patch: html_close() 会把 bw 清空 —— 打一条，免得\"bw 丢了\"无从追。 */\n"
+    "\t{\n"
+    "\t\tstatic const char vtb[] = \"[HTML] close\\n\";\n"
+    "\t\t(void) write(1, vtb, sizeof(vtb) - 1);\n"
+    "\t}\n"
+    "\thtmlc->bw = NULL;\n"
+)
+
+
+def rel(path):
+    try:
+        return os.path.relpath(path, ROOT).replace("\\", "/")
+    except ValueError:
+        return path
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write_bytes(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def encode(text, crlf):
+    blob = text.encode("utf-8")
+    if crlf:
+        blob = blob.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    return blob
+
+
+def show(blob):
+    text = blob.decode("utf-8", "backslashreplace")
+    return "\n".join("      | " + ln for ln in text.splitlines())
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="给 NetSurf dom_event.c 打「JS 改 DOM 要重排」的幂等补丁")
+    ap.add_argument("--check", action="store_true", help="只检查，不写盘")
+    ap.add_argument("--revert", action="store_true", help="回到上游原样")
+    ap.add_argument("--file", default=None,
+                    help="目标文件（缺省按 --which 选 dom_event.c / html.c）")
+    ap.add_argument("--which", default="dom", choices=("dom", "html", "both"),
+                    help="dom = dom_event.c 的 4 个 hunk；html = html.c 的 open/close 打点；"
+                         "both = 先 dom 再 html（流水线用这个）")
+    args = ap.parse_args()
+
+    # both：先把 dom_event.c 干完，再递归处理 html.c（保持"一步只动一个文件"的实现不变）
+    if args.which == "both":
+        rc = 0
+        for w, default in (("dom", DEFAULT_FILE), ("html", HTML_FILE)):
+            sub = [sys.executable, os.path.abspath(__file__), "--which", w,
+                   "--file", args.file if (args.file and w == "dom") else default]
+            if args.check:
+                sub.append("--check")
+            if args.revert:
+                sub.append("--revert")
+            r = __import__("subprocess").call(sub)
+            rc = rc or r
+        return rc
+
+    if args.file is None:
+        args.file = DEFAULT_FILE if args.which == "dom" else HTML_FILE
+
+    if not os.path.isfile(args.file):
+        print("ERROR 找不到 %s（先跑 py -3 tools/fetch_port_sources.py）" % args.file)
+        return 2
+
+    patches = build_patches(args.file, args.which)
+    text = read_bytes(args.file)
+    crlf = b"\r\n" in text
+
+    state = []
+    problems = []
+    for p in patches:
+        before = encode(p["before"], crlf)
+        after = encode(p["after"], crlf)
+        n_before = text.count(before)
+        n_after = text.count(after)
+        if n_after == 1 and n_before == 0:
+            st = "patched"
+        elif n_before == 1 and n_after == 0:
+            st = "pristine"
+        else:
+            st = "broken"
+            problems.append((p, n_before, n_after))
+        state.append({"patch": p, "state": st})
+
+    if problems:
+        for p, n_before, n_after in problems:
+            print("FAIL  %s：%s 与预期不符（上游改版或文件被手工改过？）"
+                  % (p["id"], rel(p["path"])))
+            print("      出现次数：上游原文 %d 次，补丁后文本 %d 次" % (n_before, n_after))
+            print("      期望逐字节包含（TAB 即对齐用制表符）：")
+            print(show(encode(p["before"], crlf)))
+            print("      **本次未写入任何文件**")
+        return 1
+
+    if args.revert:
+        todo = [s["patch"] for s in state if s["state"] == "patched"]
+        verb = "REVERTED"
+        want_present, want_absent = "before", "after"
+        if not todo:
+            print("SKIP  已是上游原样（%s）" % rel(args.file))
+            return 0
+    else:
+        todo = [s["patch"] for s in state if s["state"] == "pristine"]
+        verb = "PATCHED"
+        want_present, want_absent = "after", "before"
+        if not todo:
+            print("SKIP  补丁已全部在位（%s）" % rel(args.file))
+            return 0
+
+    for p in todo:
+        before = encode(p["before"], crlf)
+        after = encode(p["after"], crlf)
+        if args.revert:
+            text = text.replace(after, before, 1)
+        else:
+            text = text.replace(before, after, 1)
+
+    if args.check:
+        for p in todo:
+            print("WOULD-%s  %s（%s）"
+                  % ("REVERT" if args.revert else "PATCH", p["id"], rel(p["path"])))
+        return 0
+
+    write_bytes(args.file, text)
+
+    back = read_bytes(args.file)
+    for p in todo:
+        present = encode(p[want_present], crlf)
+        absent = encode(p[want_absent], crlf)
+        if present not in back or absent in back:
+            print("FAIL  写盘后自检不通过（%s · %s）" % (rel(args.file), p["id"]))
+            return 1
+
+    for p in todo:
+        print("%s  %s（%s）" % (verb, p["id"], rel(p["path"])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

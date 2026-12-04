@@ -24,14 +24,16 @@
 同理 `dukky_check_timeout()` 撞到 10s 上限时也是内部静默返回，只能看到
 「页面卡住」，没有「超时」这条证据 —— 无法区分「超时」与「死锁/死循环在别处」。
 
-前端已把 fd 2 重定向到串口（`user/browser/vimtu_main.c` 的 `dup2(1, 2)`），
-所以在核心里 `fprintf(stderr, ...)` 会直接落到串口日志。
-`dukky.c` 已经 `#include "utils/log.h"`，而那个头里 `#include <stdio.h>`，
-因此本补丁**不需要**额外加 include。
+★ 打点只能走 `write(1, ...)`：实测 `fprintf(stderr, ...)` 从浏览器进程里**一个字都
+到不了串口**（同一次运行里 `write(1)` 打的 `[BROWSER]` 行有、紧邻的 `fprintf` 打的
+`[JS]` 行没有，见 HANDOVER_v0142_browser_m1m2 §3.3 第 1 条）。所以两个 hunk 各带一份
+`#ifndef` 守卫的 `vimtu_js_emit()`（`write(1)` 循环写满，与 `user/browser/`
+`vimtu_js_bridge.c` 的 `jslog()` 同一条路），并 `#include <unistd.h>`
+（core 用 `-isystem $MUSL/include` 编，取得到）。
 
-补丁内容（3 个 hunk，共 5 处替换）
+补丁内容（6 个 hunk，共 8 处替换）
 ----------------------------------
-hunk 1  dukky.c：新增 static `vimtu_js_log_error()`，把错误摘成一行打到 stderr：
+hunk 1  dukky.c：新增 static `vimtu_js_log_error()`，把错误摘成一行用 `write(1)` 打到串口：
         `[JS] error name=<n> line=<l> file=<f> msg=<m>`（取不到打 `?`，
         `msg` 换行压平、超 160 字节截断）。原 NSLOG 原样保留，不改返回值/控制流。
 hunk 2  dukky.c：dukky_check_timeout() 判定超时时打一行 `[JS] timeout ms=10000`，
@@ -64,6 +66,8 @@ NS_JS = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers",
                      "javascript")
 DEFAULT_DUKKY = os.path.join(NS_JS, "duktape", "dukky.c")
 DEFAULT_JS_H = os.path.join(NS_JS, "js.h")
+# Window.bnd：定时器（setTimeout）的排期/触发实现所在（nsgenbind 的输入，不是 .c）
+DEFAULT_WINDOW_BND = os.path.join(NS_JS, "duktape", "Window.bnd")
 
 # ---------------------------------------------------------------------------
 # hunk 1 · dukky_dump_error() 之后补一条永远可见的错误日志
@@ -85,11 +89,30 @@ H1_BEFORE = (
 H1_AFTER = (
     "/* vimtu-patch: 本构建没有 -DWITH_NSLOG，且 nslog 的 verbose_log 默认 0，\n"
     " * 所以 dukky_dump_error() 里那句 NSLOG 在真实设备上等于不存在 —— JS 报错\n"
-    " * 完全不可观测，\"引擎活着但页面不动\" 就无从定位。前端已把 fd 2 重定向到\n"
-    " * 串口（user/browser/vimtu_main.c 的 dup2(1, 2)），所以这里直接写 stderr\n"
-    " * 就等价于写进串口日志。格式写死成一行，方便 grep '[JS] error'。\n"
+    " * 完全不可观测，「引擎活着但页面不动」就无从定位。\n"
+    " * ★ 打点只能走 write(1)：实测 fprintf(stderr, ...) 从浏览器进程里一个字都\n"
+    " *   到不了串口（同一次运行里 write(1) 的 [BROWSER] 行有、紧邻的 fprintf 的\n"
+    " *   [JS] 行无，HANDOVER_v0142_browser_m1m2 §3.3 第 1 条），所以这里调\n"
+    " *   vimtu_js_emit()。fd 1 由前端接到串口控制台。\n"
+    " * 格式写死成一行，方便 grep '[JS] error'。\n"
     " * 要求调用时栈顶是错误值，返回时栈不变（调用方还要接着 duk_pop）。\n"
     " */\n"
+    "/* 与 hunk 2 里同一份（#ifndef 守卫：谁先出现谁定义，另一处自动跳过） */\n"
+    "#ifndef VIMTU_JS_EMIT_DEFINED\n"
+    "#define VIMTU_JS_EMIT_DEFINED\n"
+    "#include <unistd.h>\n"
+    "static void vimtu_js_emit(const char *buf, size_t len)\n"
+    "{\n"
+    "\tsize_t off = 0;\n"
+    "\twhile (off < len) {\n"
+    "\t\tssize_t wr = write(1, buf + off, len - off);\n"
+    "\t\tif (wr <= 0) {\n"
+    "\t\t\tbreak;\n"
+    "\t\t}\n"
+    "\t\toff += (size_t) wr;\n"
+    "\t}\n"
+    "}\n"
+    "#endif /* VIMTU_JS_EMIT_DEFINED */\n"
     "#define VIMTU_JS_MSG_MAX 160\n"
     "static void vimtu_js_log_error(duk_context *ctx)\n"
     "{\n"
@@ -149,8 +172,17 @@ H1_AFTER = (
     "\t}\n"
     "\tmsgline[out] = '\\0';\n"
     "\n"
-    "\tfprintf(stderr, \"[JS] error name=%s line=%s file=%s msg=%s\\n\",\n"
-    "\t\tname, line, file, msgline);\n"
+    "\t{\n"
+    "\t\tchar vimtu_out[VIMTU_JS_MSG_MAX + 128];\n"
+    "\t\tint vimtu_n;\n"
+    "\t\tvimtu_n = snprintf(vimtu_out, sizeof(vimtu_out),\n"
+    "\t\t\t\t   \"[JS] error name=%s line=%s file=%s msg=%s\\n\",\n"
+    "\t\t\t\t   name, line, file, msgline);\n"
+    "\t\tif (vimtu_n > 0) {\n"
+    "\t\t\tvimtu_js_emit(vimtu_out, (size_t) ((vimtu_n < (int) sizeof(vimtu_out)) ?\n"
+    "\t\t\t\t\tvimtu_n : (int) sizeof(vimtu_out) - 1));\n"
+    "\t\t}\n"
+    "\t}\n"
     "\n"
     "\tif (pushed) {\n"
     "\t\tduk_pop_n(ctx, 4);\n"
@@ -193,6 +225,31 @@ H2_BEFORE = (
 )
 
 H2_AFTER = (
+    "/* vimtu-patch: 诊断打点**只能**用 write(1, ...)。实测在这套环境里\n"
+    " * fprintf(stderr, ...) 从浏览器进程里一个字都到不了串口 —— 同一次运行里\n"
+    " * write(1) 打出的 [BROWSER] 行有、紧邻的 fprintf 打出的 [JS] 行没有\n"
+    " * （HANDOVER_v0142_browser_m1m2 §3.3 第 1 条）。判据从此只信 write(1)；\n"
+    " * 这条路与 user/browser/vimtu_js_bridge.c 的 jslog()、前端的 vimtu_log()\n"
+    " * 完全相同（fd 1 由前端接到串口控制台）。\n"
+    " * 完整写完而不是只 write 一次：串口写可能短写，短写就截日志。\n"
+    " * 用 #ifndef 守卫是为了 hunk 1/hunk 2 各自独立成立（谁先出现谁定义）。\n"
+    " */\n"
+    "#ifndef VIMTU_JS_EMIT_DEFINED\n"
+    "#define VIMTU_JS_EMIT_DEFINED\n"
+    "#include <unistd.h>\n"
+    "static void vimtu_js_emit(const char *buf, size_t len)\n"
+    "{\n"
+    "\tsize_t off = 0;\n"
+    "\twhile (off < len) {\n"
+    "\t\tssize_t wr = write(1, buf + off, len - off);\n"
+    "\t\tif (wr <= 0) {\n"
+    "\t\t\tbreak;\n"
+    "\t\t}\n"
+    "\t\toff += (size_t) wr;\n"
+    "\t}\n"
+    "}\n"
+    "#endif /* VIMTU_JS_EMIT_DEFINED */\n"
+    "\n"
     "duk_bool_t dukky_check_timeout(void *udata)\n"
     "{\n"
     "#define JS_EXEC_TIMEOUT_MS 10000 /* 10 seconds */\n"
@@ -220,7 +277,14 @@ H2_AFTER = (
     "\n"
     "\tif (timed_out && vimtu_timeout_reported != heap->exec_start_time) {\n"
     "\t\tvimtu_timeout_reported = heap->exec_start_time;\n"
-    "\t\tfprintf(stderr, \"[JS] timeout ms=%d\\n\", JS_EXEC_TIMEOUT_MS);\n"
+    "\t\tchar tbuf[64];\n"
+    "\t\tint tn;\n"
+    "\t\ttn = snprintf(tbuf, sizeof(tbuf), \"[JS] timeout ms=%d\\n\",\n"
+    "\t\t\t      JS_EXEC_TIMEOUT_MS);\n"
+    "\t\tif (tn > 0) {\n"
+    "\t\t\tvimtu_js_emit(tbuf, (size_t) ((tn < (int) sizeof(tbuf)) ?\n"
+    "\t\t\t\t\ttn : (int) sizeof(tbuf) - 1));\n"
+    "\t\t}\n"
     "\t}\n"
     "\n"
     "\treturn timed_out;\n"
@@ -310,7 +374,104 @@ H3C_AFTER = (
 )
 
 
-def build_patches(dukky_path, js_h_path):
+# ---------------------------------------------------------------------------
+# hunk 4 · Window.bnd：定时器（setTimeout）排期 / 触发打点
+# ---------------------------------------------------------------------------
+# 为什么必须打这两条：M1-2 实测 setTimeout(300) 的回调**从没执行**（色块 0 px），
+# 而 `nsgenbind -Wunimplemented` 显示 Window::setTimeout 有 **0 条**未实现 ——
+# 绑定存在，所以红的原因只可能是"没排期"或"排了没人泵"。上游这句排期走
+# guit->misc->schedule()（本项目实现在 user/browser/vimtu_table.c），打点能把
+# "没 add" / "add 了没 fire" / "fire 了但页面没重排" 三种情况一刀切开。
+#
+# ★ 构建顺序陷阱：Window.bnd 是在 tools/netsurf_gen_bindings.sh 里被 nsgenbind
+#   生成成 build64/netsurf/gen/duktape/window.c 的，而那个脚本会先 `rm -rf` 目标目录。
+#   所以本补丁必须在**生成之前**打（netsurf_gen_bindings.sh 开头已经调用了本脚本）。
+# ---------------------------------------------------------------------------
+H4A_BEFORE = (
+    "#include \"netsurf/inttypes.h\"\n"
+    "\n"
+    "#define WINDOW_CALLBACKS MAGIC(WindowCallbacks)\n"
+)
+
+H4A_AFTER = (
+    "#include \"netsurf/inttypes.h\"\n"
+    "\n"
+    "/* vimtu-patch: 定时器打点。打点通道统一走 write(1)：与前端 vimtu_log()、\n"
+    " * vimtu_js_bridge.c 的 jslog()、dukky.c 的 vimtu_js_emit() 同一条路，\n"
+    " * 免掉\"到底 fprintf(stderr) 到不到串口\"这个反复过的变量。\n"
+    " * window.c 是**独立编译单元**（由 nsgenbind 从 Window.bnd 生成），\n"
+    " * 所以这里自带一份 helper 与自己的守卫宏。\n"
+    " */\n"
+    "#include <unistd.h>\n"
+    "#include <stdio.h>\n"
+    "#ifndef VIMTU_BND_EMIT_DEFINED\n"
+    "#define VIMTU_BND_EMIT_DEFINED\n"
+    "static void vimtu_bnd_emit(const char *buf, size_t len)\n"
+    "{\n"
+    "\tsize_t off = 0;\n"
+    "\twhile (off < len) {\n"
+    "\t\tssize_t wr = write(1, buf + off, len - off);\n"
+    "\t\tif (wr <= 0) {\n"
+    "\t\t\tbreak;\n"
+    "\t\t}\n"
+    "\t\toff += (size_t) wr;\n"
+    "\t}\n"
+    "}\n"
+    "#endif /* VIMTU_BND_EMIT_DEFINED */\n"
+    "\n"
+    "#define WINDOW_CALLBACKS MAGIC(WindowCallbacks)\n"
+)
+
+H4B_BEFORE = (
+    "\tNSLOG(dukky, DEEPDEBUG,\n"
+    "\t      \"Entered window scheduler callback: %\"PRIsizet, priv->handle);\n"
+    "\n"
+    "\tpriv->running = true;\n"
+)
+
+H4B_AFTER = (
+    "\tNSLOG(dukky, DEEPDEBUG,\n"
+    "\t      \"Entered window scheduler callback: %\"PRIsizet, priv->handle);\n"
+    "\n"
+    "\t/* vimtu-patch: 回调真的被泵到了（handle 是唯一能配对的字段：一次性回调的\n"
+    "\t * repeat_timeout 被写成 0，所以不拿它当 ms 打）。 */\n"
+    "\t{\n"
+    "\t\tchar vtb[96];\n"
+    "\t\tint vtn = snprintf(vtb, sizeof(vtb),\n"
+    "\t\t\t\t    \"[JS] timer fire handle=%\" PRIsizet \" repeating=%d\\n\",\n"
+    "\t\t\t\t    priv->handle, (int) (priv->repeat_timeout > 0));\n"
+    "\t\tif (vtn > 0) {\n"
+    "\t\t\tvimtu_bnd_emit(vtb, (size_t) ((vtn < (int) sizeof(vtb)) ? vtn : (int) sizeof(vtb) - 1));\n"
+    "\t\t}\n"
+    "\t}\n"
+    "\n"
+    "\tpriv->running = true;\n"
+)
+
+H4C_BEFORE = (
+    "\tguit->misc->schedule(timeout, window_schedule_callback, sched);\n"
+    "\tNSLOG(dukky, DEEPDEBUG, \"Scheduled callback %\"PRIsizet\" for %d ms from now\", new_handle, timeout);\n"
+)
+
+H4C_AFTER = (
+    "\tguit->misc->schedule(timeout, window_schedule_callback, sched);\n"
+    "\t/* vimtu-patch: 排期打点（timeout 是用户给的 ms；setTimeout 里 <10 会被抬到 10）。\n"
+    "\t * 插在 schedule() 之后：既证明排期调用返回了，也不会把 anchor 两行拼成一段\n"
+    "\t * （否则 after 会包含 before，补丁状态机就分不清\"已打过/未打过\"）。 */\n"
+    "\t{\n"
+    "\t\tchar vtb[96];\n"
+    "\t\tint vtn = snprintf(vtb, sizeof(vtb),\n"
+    "\t\t\t\t    \"[JS] timer add ms=%d handle=%\" PRIsizet \"\\n\",\n"
+    "\t\t\t\t    timeout, new_handle);\n"
+    "\t\tif (vtn > 0) {\n"
+    "\t\t\tvimtu_bnd_emit(vtb, (size_t) ((vtn < (int) sizeof(vtb)) ? vtn : (int) sizeof(vtb) - 1));\n"
+    "\t\t}\n"
+    "\t}\n"
+    "\tNSLOG(dukky, DEEPDEBUG, \"Scheduled callback %\"PRIsizet\" for %d ms from now\", new_handle, timeout);\n"
+)
+
+
+def build_patches(dukky_path, js_h_path, window_bnd_path=None):
     """三组 hunk 展开成 5 处独立替换。"""
     return [
         {
@@ -342,6 +503,24 @@ def build_patches(dukky_path, js_h_path):
             "path": dukky_path,
             "before": H3C_BEFORE,
             "after": H3C_AFTER,
+        },
+        {
+            "id": "hunk 4a Window.bnd 打点 helper（write(1)）",
+            "path": window_bnd_path,
+            "before": H4A_BEFORE,
+            "after": H4A_AFTER,
+        },
+        {
+            "id": "hunk 4b Window.bnd timer fire 打点",
+            "path": window_bnd_path,
+            "before": H4B_BEFORE,
+            "after": H4B_AFTER,
+        },
+        {
+            "id": "hunk 4c Window.bnd timer add 打点",
+            "path": window_bnd_path,
+            "before": H4C_BEFORE,
+            "after": H4C_AFTER,
         },
     ]
 
@@ -388,9 +567,11 @@ def main():
                     help="dukky.c 路径（默认 third_party/netsurf/.../dukky.c）")
     ap.add_argument("--js-h", dest="js_h", default=DEFAULT_JS_H,
                     help="js.h 路径（默认 third_party/netsurf/.../javascript/js.h）")
+    ap.add_argument("--window-bnd", dest="window_bnd", default=DEFAULT_WINDOW_BND,
+                    help="Window.bnd 路径（定时器打点；默认 .../javascript/duktape/Window.bnd）")
     args = ap.parse_args()
 
-    patches = build_patches(args.dukky, args.js_h)
+    patches = build_patches(args.dukky, args.js_h, args.window_bnd)
 
     # 1) 先确认两个文件都在
     missing = []
@@ -495,7 +676,7 @@ def main():
     for p in todo:
         print("%s  %s（%s）" % (verb, p["id"], rel(p["path"])))
     if not args.revert:
-        print("      说明：JS 报错/超时现在直接写 stderr → 前端 dup2 到了串口，"
+        print("      说明：JS 报错/超时现在走 write(1) → 前端把 fd 1 接到串口，"
               "串口日志里 grep '[JS] '")
     return 0
 

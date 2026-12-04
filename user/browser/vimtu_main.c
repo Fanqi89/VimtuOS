@@ -1398,8 +1398,9 @@ static int vimtu_main(int argc, char **argv, char **envp)
      *   挂到 Window 上（这些上游绑定里没有，详见 user/browser/vimtu_js_bridge.c 头注释）。
      *   失败不致命：没有桥 = 回到"只有 DOM 没有网络 API"，但要留一行痕迹。 */
     {
-        extern nserror vimtu_js_bridge_init(void);
-        nserror jberr = vimtu_js_bridge_init();
+        extern nserror vimtu_js_bridge_init(const char *home_url);
+        /* 传首页 URL：桥从它的 query 里取 glue= 段掩码（二分诊断用；不带参数就不装胶水） */
+        nserror jberr = vimtu_js_bridge_init(start_url);
         vimtu_log("[BROWSER] js bridge init rc=%d\n", (int) jberr);
     }
     /* ★ v0.12.15：取页并发压到 4 / 单主机 2。

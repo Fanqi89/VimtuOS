@@ -36,6 +36,15 @@ if [ -f "$ROOT/tools/netsurf_patch_flex.py" ] && [ -f "$NS/content/handlers/html
   $PYPATCH "$ROOT/tools/netsurf_patch_flex.py" || { echo "ERROR: layout_flex.c 补丁打不上（排版会退回单列）" >&2; exit 2; }
 fi
 
+# ★ v0.14.2 第二轮：dom_event.c 的「JS 改 DOM 要重排」补丁。
+#   为什么需要：libdom 的属性变更只派发 DOMAttrModified，而上游 fetcher 只订阅
+#   DOMNodeInserted/DOMSubtreeModified，且 default 分支什么都不做 —— 于是
+#   `element.className = ...` 这类最普通的 DOM 编程永远不上屏（M1-2 的 0 px 就是这个）。
+if [ -f "$ROOT/tools/netsurf_patch_html.py" ] && [ -f "$NS/content/handlers/html/dom_event.c" ]; then
+  if command -v py >/dev/null 2>&1; then PYHTML="py -3"; else PYHTML="${PYTHON:-python}"; fi
+  $PYHTML "$ROOT/tools/netsurf_patch_html.py" --which both || { echo "ERROR: dom_event.c/html.c 重排补丁打不上（JS 改 DOM 将不上屏）" >&2; exit 2; }
+fi
+
 # ★ v0.14.2（M2/M3）：JS 观测性补丁 —— dukky 的报错/超时默认被日志门禁吞掉（本构建没有
 #   WITH_NSLOG，nslog 的 verbose_log 默认 0），"引擎活着但页面不动"会完全无法定位。
 #   补丁把它们直接写 stderr（前端已 dup2(1,2) → 落串口），并加宿主全局注入钩子（M2 的 XHR/存储要用）。

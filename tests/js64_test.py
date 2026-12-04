@@ -358,6 +358,25 @@ def main():
             after = t["log"][t["log"].find("fin body=%d" % len(PAGES["/throw"])):]
             check("J5b throw 之后串口仍有后续打点（进程没死）",
                   len(after) > 200, "fin 之后 %d B" % len(after))
+            # J5c：dukky 的报错打点必须**真的到串口**。
+            #   为什么单独立一条：M1/M2 的全部诊断都建立在这条通道上。此前
+            #   tools/netsurf_patch_js.py 用 fprintf(stderr, ...) 写这条日志，
+            #   实测**一个字都到不了串口**（同一次运行里 write(1) 的 [BROWSER] 行有、
+            #   紧邻的 fprintf 行无），于是"引擎活着但页面不动"完全不可观测。
+            #   判据只认 write(1) 打出来的行：name=Error + line=<数字> + msg 含 boom。
+            # 注意 file= 可能是 `?inline script?`（含空格），不能用 \S+ 收
+            m_err = re.search(r"\[JS\] error name=(\S+) line=(\d+) file=(.*?) msg=(.*)",
+                              t["log"])
+            check("J5c throw 页打出 '[JS] error' 打点（write(1) 通道通）",
+                  m_err is not None and m_err.group(1) == "Error"
+                  and m_err.group(2).isdigit() and "boom" in m_err.group(4),
+                  (m_err.group(0)[:120] if m_err
+                   else "无 '[JS] error' 行（打点没到串口：又用了 fprintf(stderr)？）"))
+            if "doms" in res:
+                # J5d 反向对照：不抛异常的页面**不该**有 [JS] error 行（判据会红）
+                n_err_ok = len(re.findall(r"\[JS\] error ", res["doms"]["log"]))
+                check("J5d 反向对照：doms 页（无异常）0 条 '[JS] error'",
+                      n_err_ok == 0, "%d 条" % n_err_ok)
 
         npass = sum(1 for _, ok, _ in RESULTS if ok)
         print("\njs64_test: %d/%d PASS" % (npass, len(RESULTS)))

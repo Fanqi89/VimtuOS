@@ -177,6 +177,19 @@ def main():
         else:
             print("WARN 缺 tools/netsurf_patch_flex.py —— layout_flex.c 修复未重放")
 
+    # ★ v0.14.2 第二轮：dom_event.c 的「JS 改 DOM 要重排」补丁（同一条纪律：
+    #   third_party 重拉就丢，所以拉完必须重放）。
+    if not fails:
+        hp = os.path.join(ROOT, "tools", "netsurf_patch_html.py")
+        if os.path.isfile(hp):
+            rc = subprocess.call([sys.executable, hp, "--which", "both"])
+            print("[fetch] netsurf_patch_html.py rc=%d" % rc)
+            if rc != 0:
+                fails.append("html-patch")
+                print("FAIL html-patch：JS 改 DOM 不会重排（屏幕不动、像素判据全红）")
+        else:
+            print("WARN 缺 tools/netsurf_patch_html.py —— 重排补丁未重放")
+
     return 0 if not fails else 1
 
 
