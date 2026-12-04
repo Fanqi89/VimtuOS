@@ -626,7 +626,14 @@ int st_img_icon(const char* name, const char* icon) {
     /* ① 空串：v1 旧库的 icon 一律是空串（记录里根本没有这一格），要能分辨出来 */
     if (!icon || !icon[0])
         return sti_fallback(pkg, "", (st_db_ver() == 1) ? "old-index" : "no-path", 0);
-    /* ② 不以 '/' 开头 = 系统图标名（如 terminal / settings）：★ v0.14.2 起真的去内置图标包里解码。
+    /* ② URL（含 "://"）：图标只认卷内路径，**不联网取图**（铁律：只有点安装才下载包体）。
+     *   ★ v0.14.3 修一个从 v0.14.1 起就存在的死分支：这一条原来排在"系统图标名"之后，
+     *     而 `http://example.com/i.png` 不以 '/' 开头 → 永远被 ③ 吃掉，打成 reason=name-missing，
+     *     于是 reason=url **一次都不可能触发**。现在把它提到 ③ 之前。
+     *     （连带好处：URL 永远不会被当成名字去翻图标包，不会白读 /etc/iconpack.bin。） */
+    if (sti_has(icon, "://"))
+        return sti_fallback(pkg, icon, "url", 0);
+    /* ③ 不以 '/' 开头 = 系统图标名（如 terminal / settings）：★ v0.14.2 起真的去内置图标包里解码。
      *   包缺失、名字不在表里、条目非法都如实回退（reason=name-missing / bad-entry），绝不假装有图标。 */
     if (icon[0] != '/')
         return sti_sysname(pkg, icon);

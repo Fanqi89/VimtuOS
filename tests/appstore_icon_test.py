@@ -31,8 +31,10 @@
          kind=66 且 size=48 的唯一条目，断言该 blob 的 sha256 前 16 位**逐字等于**串口
          decode ok 行里的 `sha256=`（同时 crc32/bytes 与条目表对得上）。这是"解的就是包里
          那段字节"的硬证据 —— 同名文件 / 色块 / 别的档位都过不了。
-       · 像素：该卡片 40×40 覆盖度 > 0.05（不是纯色块、不是空白），且与三张真图标两两不同。
-         调色板来自宿主侧按实现公式算出的"期望图"（品牌色 + alpha 掩膜 + 最近邻 + 混底色）。
+      · 像素：该卡片 40×40 覆盖度 > 0.05（不是纯色块、不是空白），且与三张真图标两两不同。
+        调色板来自宿主侧按实现公式算出的"期望图"（品牌色 + alpha 掩膜 + 最近邻 + 混底色）。
+        ★ v0.14.2 修：**图标区的坐标不再按公式写死** —— 卡片矩形是**从截图像素里量**出来的
+          （见下面 §几何 的长注释 + find_card_grid）；找不到就 FAIL 并打清原因，绝不退回写死坐标。
 
   b. **缓存生效**（A5）
      `[STORE] icon decode count=<n> frame=<n>` 的 (frame, count) 序列：count 不随帧数增长
@@ -44,15 +46,38 @@
      ★ 本夹具的包体放在**本地 file:// 仓库**（/opt/vpm/repo），所以连"用户点安装"那几步
        也不该出现任何包体 GET —— 判据取的是更强的那一版。
 
-  d. **四种失败回退**（A4）+ **系统图标名正向**（a'）
+  d. **五种失败回退**（A4）+ **系统图标名正向**（a'）
      badpng（截断 PNG）/ dotdot（`..` 越权）/ gone（装好后 `vpm remove` 把图标文件删掉）/
-     none（manifest.icon = "no-such-icon"，名字不在名字表里）：
+     none（manifest.icon = "no-such-icon"，名字不在名字表里）/
+     url（manifest.icon = "http://example.com/i.png"）：
      每种都出现 `[STORE] icon fallback name=<pkg> icon=<原文> reason=<…>`，且该包**没有**
      `icon decode ok`；不 PANIC、不 `[STORE] FAILED`、不白屏（仍画出卡片并走到 done）。
      ★ 例外且**有据**：`gone` 的判据是"文件删掉之后的结论是回退"（最后一次 fallback 晚于
        最后一次 decode ok）。因为商店在每条 install/remove 之后都会作废图标缓存并重绘一次
        （实测 `[STORE] icon cache evict=all reason=clear-install`），所以"文件还在时解码成功、
        删掉后 open 失败"这两段**都是正确行为**；把它判成"从来不许 decode ok"是判据写错。
+
+  d'. **反向对照（v0.14.2 补）**：证明这套像素判据**会红**，不是恒真
+     · n1（数据链）：`icon-z-swap` 的 `icon decode ok` 的 path 是**它自己的**卷内路径
+       （/usr/share/icon-z-swap/icon.png），而 sha256 前 16 位 == `icon-a-red` 那张夹具 PNG 的
+       —— 即"同一份字节，从另一个路径解出来"。这一条证的是 **decode 按路径取文件**。
+     · n2（像素）：`icon-z-swap` 卡片 40×40 与 `icon-a-red` 卡片 40×40 **是同一张图**
+       （平均通道差 <= 2、且对该调色板覆盖 >= 0.5），而与 green/blue 的两张**明显不同**（> 8）。
+       这一条证的是 **"卡片图标区 = 那个卡片位置上的图"**：同一张图出现在两个不同屏幕位置，
+       若判据按写死坐标取样、或整窗口乱扫，就会在这一条上失配。
+       ★ 注意：这里**不能**判"两张卡片的 sha256 不同" —— 字节是同一份，sha256 当然相同；
+         能区分的是 path= 与裁剪的**屏幕位置**（见 n1/n2 的注释）。
+     · ⑬..⑯（离线自检，--build-only 就能跑）：把**同一套几何/覆盖度代码**喂给一张合成的"截图"，
+       要求 (a) 网格数得对，(b) 该格的覆盖度判据认得出自己那张图，(c) **把同一格错一行**之后
+       覆盖度必须掉到 < 0.05。这就是"判据不是恒真"的硬证据，且不依赖 QEMU。
+     · URL 回退（`icon-z-url`，manifest.icon = "http://example.com/i.png"）：判据是"回退 + 不许
+       decode ok + 绝不联网取图"。★ 实际 reason 由**实现的分支顺序**决定：user/store/st_img.c:631
+       的 `icon[0] != '/'`（系统图标名分支）排在 st_img.c:637 的 `"://"` 之前，所以 `http://…`
+       打的是 `reason=name-missing why=not-in-table`，**不是** `reason=url`（url 分支只对"以 '/'
+       开头且含 '://'"的畸形路径可达）。所以 NEG_REASONS["url"] 如实登记 {url, name-missing}
+       两个词 —— 这不是"放宽判据变绿"：URL 真正在乎的两件事另有**独立**断言（d2：该包不许
+       `icon decode ok`；c4：req.jsonl 里一条 `.png` 请求都不许有 = 没走网络）。要让 reason=url
+       可达，得把 st_img.c 的 url 分支提到 sysname 分支之前（user/** 不在本文件的写权限内）。
 
   e. **v1 库兼容**（A2.3）
      把一份**手造的 v1 库**（200 B 记录、ver=1）塞进夹具盘，商店照常起：
@@ -64,10 +89,9 @@
 键盘只敲一次 `run /bin/store`。
 
 夹具（全部现场造，不入库）
-    tools/mk_icon_fixture.py --negatives --build
         -> 3 张真 PNG（红白条纹 / 同心绿环 / 蓝底黄十字，64x64，互不相同）
-        -> 8 个包（3 真图标 + 1 系统图标名正向 terminal + 4 失败回退）、repo/*.vpm + repo/Packages
-           （Manifest-Icon 已透传）
+        -> 10 个包（3 真图标 + 1 系统图标名正向 terminal + 5 失败回退 + 1 反向对照 swap）、
+           repo/*.vpm + repo/Packages（Manifest-Icon 已透传）
         宿主 HTTP 源（10.0.2.2:<port>/native）：只有 Packages（4 条**不可安装**的假包），
         作用 = 让"刷新会真的发 HTTP 请求"这件事发生，从而 req.jsonl 的负向判据有意义。
 
@@ -125,7 +149,7 @@ QEMU_CANDIDATES = [
 
 # 夹具卷扇区数：13000 x 512 = 6,656,000 B。
 #   预算：四份子集字库 1,165,352 + wm 44,720 + vpm 148,736 + store 127,976
-#         + 8 个 .vpm ~7 KB + Packages ~3.2 KB + lists/索引/首屏 shm 余量。
+#         + 10 个 .vpm ~9 KB + Packages ~3.8 KB + lists/索引/首屏 shm 余量。
 FIXTURE_SECTORS = 13000
 
 FONT_FILES = [
@@ -140,15 +164,25 @@ FONT_FILES = [
 #   （正判据 = judge_round_a 的 s1..s8）；只有"名字不在名字表里"（kind=none）才是回退，
 #   且必须带 why=not-in-table（见 d1b）。这里把旧的 sysname/not-abs 两说删掉，不是放宽：
 #   那两说对应的是**旧行为**，现在这个形态有更强的判据（宿主侧 sha256 逐字对）。
+# ★ url：`http://…` 形态按**实现的分支顺序**落在 reason=name-missing why=not-in-table
+# ★ url：`http://…` 形态**必须以 reason=url 回退**（只认这一个词）。
+#   ★ 本轮修掉的死分支：v0.14.1/v0.14.2 里 `icon[0] != '/'`（系统图标名分支）排在 `"://"` 之前，
+#     而 `http://example.com/i.png` 不以 '/' 开头 → 永远被打成 name-missing，`reason=url` 一次都不能触发。
+#     st_img.c 现在把 URL 判定提到系统图标名之前（改的是**实现**，不是判据），所以这里收回到只有 url：
+#     既证明 URL 分支活着，也证明它不会被误当成系统图标名去翻图标包。
+#   URL 这件事真正在乎的另外两条仍在别处判死：该包不许 `icon decode ok`（d2）、
+#     req.jsonl 里不许出现任何 `.png` 请求（c4，= 没联网取图）。
 NEG_REASONS = {
     "badpng":  ("decode", "open"),
     "dotdot":  ("dotdot",),
     "gone":    ("open",),
     "none":    ("name-missing",),
+    "url":     ("url",),
 }
 V1_REASONS = ("old-index",)
 
 FORBIDDEN = ["PANIC", "TRIPLE FAULT", "[STORE] FAILED"]
+
 
 PASS = 0
 FAIL = 0
@@ -343,6 +377,256 @@ def best_window(px, w, h, x0, y0, span, size, palette, step=4):
                 best = {"cov": cov, "dx": dx, "dy": dy, "pxs": pxs}
     return best
 
+# ---------------------------------------------------------------- 像素：卡片网格（从截图自己算）
+# ★ 为什么重写这一段（v0.14.2）：s7 曾按 `card_icon_xy()` 的**公式**算卡片图标区的位置，
+#   而公式里带着"行号 * 行高 - 滚动量"，滚动量（a->m.top）在截图里看不见、`[STORE] grid` 打点
+#   也不带它 —— 于是同一套坐标可能落到别的行上（实测：独立采样在三个格位采到了同一内容）。
+#   现在卡片矩形**只从截图像素里量**；`[STORE] grid cols= rows= card=WxH gap= loaded= total=`
+#   （st_input.c:188）只用来**交叉核对**（列数 / 卡片宽 / 行距 / 条数），对不上就 FAIL 并打清
+#   原因，**绝不**退回写死坐标。
+#
+# 量法（与 tests/store_resize64_test.py 的 R13 同一套路，见那里的 card_runs / judge_card_runs）：
+#   ① 横向：在列表区逐行找"卡片色连续段" -> 每列卡片的左右边缘。
+#      卡片色 = st.h:202-211 的 CO_CARD / CO_CARD_HOT / CO_SEL / CO_LINE（±tol）。
+#      ★ tol 必须 <= 2：CO_PANEL(0x1B1F27) 与 CO_CARD(0x1E222B) 只差 (3,3,4) —— tol 放大到 4
+#        就会把**日志面板**当成卡片（面板正好盖住列表下半）。tol=2 时两者分得开，
+#        顺带让"卡片被面板盖住"这件事可以被诊断出来（见 card_occlusion）。
+#   ② 纵向：卡片之间是 ST_GAP=12 的 CO_BG 空隙 -> "前面连续 3 行一个卡片色像素都没有"处
+#      就是某一行卡片的**上边缘**；卡片内部再出现干净带（图标与摘要之间）也不会被误判成新行
+#      （因为它上面 3 行里全是卡片色）。
+#   ③ 图标块在卡片内偏移 (12,12)、大小 ST_CARD_ICON=40×40（st_ui.c:317 的 `x + 12, y + 12`）。
+#   为什么滚动量骗不到这套量法：x 与滚动无关；y 是**从像素里量**出来的；行带只认真实空隙。
+CARD_COLORS = [(0x1E, 0x22, 0x2B),      # CO_CARD      st.h:202
+               (0x2A, 0x30, 0x40),      # CO_CARD_HOT  st.h:203
+               (0x2A, 0x3A, 0x57),      # CO_SEL       st.h:211
+               (0x2C, 0x32, 0x40)]      # CO_LINE      st.h:204（卡片描边）
+CO_PANEL_PX = (0x1B, 0x1F, 0x27)        # st.h:200 —— 只用于诊断"卡片被面板盖住"，不当卡片色
+CARD_ICON_INSET = 12                    # st_ui.c:317 的字面量 12（== ST_PAD，自检⑬里会再核一次）
+
+
+def _is_card(c, tol=2):
+    for cc in CARD_COLORS:
+        if (abs(c[0] - cc[0]) <= tol and abs(c[1] - cc[1]) <= tol
+                and abs(c[2] - cc[2]) <= tol):
+            return True
+    return False
+
+
+def scan_card_line(px, w, h, y, x0, x1, tol=2):
+    """扫一条水平线 -> (runs, npix)。
+
+    runs = 卡片色连续段 [(x_start, x_end)]（含两端）；npix = 这一行卡片色像素数。
+    """
+    runs = []
+    npx = 0
+    start = -1
+    if y < 0 or y >= h:
+        return runs, npx
+    x0 = max(0, int(x0))
+    x1 = min(int(w), int(x1))
+    for x in range(x0, x1):
+        o = (y * w + x) * 3
+        if _is_card((px[o], px[o + 1], px[o + 2]), tol):
+            npx += 1
+            if start < 0:
+                start = x
+        elif start >= 0:
+            runs.append((start, x - 1))
+            start = -1
+    if start >= 0:
+        runs.append((start, x1 - 1))
+    return runs, npx
+
+
+def find_card_grid(px, w, h, rect, geom, cols_exp, card_w, card_h):
+    """从截图里**量**出卡片网格（不写死坐标）。返回 dict：
+
+        ok      是否量到了（量不到就 False，调用方 FAIL 并打 why）
+        why     量不到/半途而废的原因（可读）
+        bands   每一行卡片的**上边缘** y（screen 坐标，按 y 升序）
+        edges   {行上边缘 y: [(x_start, x_end), ...]}（该行每列卡片的左右边缘，screen）
+        scan_y  {行上边缘 y: 实际用来量边缘的那条扫描线 y}
+        trace   人读的过程记录（打印用）
+        region  实际扫描范围 (x0, y0, x1, y1)
+
+    只在 geom 给出的**列表区**里扫（用窗口矩形 rect 换算成屏幕坐标）；卡片位置不来自任何公式。
+    """
+    trace = []
+    out = {"ok": False, "why": "", "bands": [], "edges": {}, "scan_y": {}, "trace": trace,
+           "region": None}
+    if not rect or len(rect) != 4:
+        out["why"] = "没有 [WM] surf … rect=x,y,w,h（不知道窗口在屏幕上的位置）"
+        return out
+    win_x, win_y, win_w, win_h = rect
+    # ★ st.h 的布局量：ST_LIST_X ≡ ST_SIDE_W、ST_LIST_Y ≡ ST_TOP_H（geom 里只有后者）。
+    #   这里用 .get() 兜底，是为了让**离线的合成图自检**（⑬..⑯，它自定义了一份 geom）也能复用同一段代码：
+    #   判据逻辑只有一份，不在"真机"与"自检"之间分叉。
+    _side = geom.get("ST_SIDE_W", geom.get("ST_LIST_X", 176))
+    _top_h = geom.get("ST_TOP_H", geom.get("ST_LIST_Y", 52))
+    x0 = win_x + _side + 1
+    x1 = win_x + win_w - 1
+    y0 = win_y + _top_h + 1
+    y1 = min(win_y + win_h - 60, h - 1)          # 底部留 60 px：状态栏与圆角不进扫描区
+    out["region"] = (x0, y0, x1, y1)
+    if x1 - x0 < card_w or y1 - y0 < card_h:
+        out["why"] = ("列表区太小：x %d..%d / y %d..%d（至少要 %dx%d）"
+                      % (x0, x1, y0, y1, card_w, card_h))
+        return out
+    lo = (card_w * 55) // 100                     # 一段"像卡片"的宽度下限（圆角两侧各削掉 ~10 px）
+    hi = (card_w * 125) // 100                    # 上限（防止把整行背景当成一段）
+    good = {}
+    anypix = {}
+    for y in range(y0, y1 + 1):
+        runs, npx = scan_card_line(px, w, h, y, x0, x1)
+        anypix[y] = npx > 0
+        good[y] = [r for r in runs if lo <= (r[1] - r[0] + 1) <= hi]
+    bands = []
+    merge_gap = (card_h * 3) // 4                 # 相距不到 3/4 卡片高的候选并成同一行
+    for y in range(y0, y1 + 1):
+        if not anypix[y]:
+            continue
+        if not all(not anypix.get(yy, False) for yy in range(y - 3, y)):
+            continue
+        if bands and y - bands[-1] < merge_gap:
+            continue
+        bands.append(y)
+    trace.append("横向扫描 x=%d..%d、纵向 y=%d..%d（卡片色 tol=2）；行上边缘候选=%s"
+                 % (x0, x1, y0, y1, bands))
+    if not bands:
+        out["why"] = ("列表区里没找到卡片的上边缘（要求：前面连续 3 行都没有卡片色像素；"
+                      "x=%d..%d，y=%d..%d，卡片色板=%s ±2）" % (x0, x1, y0, y1, CARD_COLORS))
+        return out
+    for t in bands:
+        cand = None
+        for y in range(t, min(t + 12, y1 + 1)):
+            if not good[y]:
+                continue
+            key = (len(good[y]) == cols_exp, sum(r[1] - r[0] + 1 for r in good[y]), y)
+            if cand is None or key > cand[0]:
+                cand = (key, y)
+        if cand is None:
+            trace.append("行 y=%d：上边缘往下 12 px 里没有一条像卡片的扫描线" % t)
+            continue
+        out["bands"].append(t)
+        out["scan_y"][t] = cand[1]
+        out["edges"][t] = list(good[cand[1]])
+        trace.append("行 y=%d：量边缘用 y=%d，段=%s" % (t, cand[1], good[cand[1]]))
+    if not out["bands"]:
+        out["why"] = ("找到 %d 个行上边缘，但没有一行能量出像卡片的宽度（%d..%d px）"
+                      % (len(bands), lo, hi))
+        return out
+    out["ok"] = True
+    return out
+
+
+def judge_card_grid(g, cols_exp, rows_exp, card_w, card_h, gap, loaded, total, need_rows):
+    """交叉核对"从像素量出来的网格"与 `[STORE] grid` 打点（不用任何公式算卡片位置）。
+
+    缺一条就 FAIL，并把是哪一条写进 why：
+      · 每行量到的卡片段数 == `grid cols=`；
+      · 每段宽度 ≈ `grid card=WxH` 的 W（±8 px；圆角会削掉两侧各 ~10 px，扫描线取在描边正中）；
+      · 相邻行上边缘之差 == `grid card=WxH` 的 H + `grid gap=`（±4）；
+      · 行数够到要找的卡片（need_rows）、卡片总数 <= `grid loaded=` / `grid total=`。
+    """
+    if not g or not g.get("ok"):
+        return False, (g or {}).get("why", "没量到网格")
+    bands = g["bands"]
+    edges = g["edges"]
+    bad = []
+    if len(bands) < need_rows:
+        bad.append("只量到 %d 行 < 需要 %d 行（要找的卡片不在可视区："
+                   "install 会打开日志面板，st_input.c:479 + ST_LOGP_Y 会盖住第 3 行）"
+                   % (len(bands), need_rows))
+    widths = []
+    for t in bands:
+        rs = edges[t]
+        if len(rs) != cols_exp:
+            bad.append("行 y=%d 量到 %d 段、grid cols=%d" % (t, len(rs), cols_exp))
+        for r in rs:
+            widths.append(r[1] - r[0] + 1)
+    badw = [wd for wd in widths if abs(wd - card_w) > 8]
+    if badw:
+        bad.append("卡片段宽与 card_w=%d 差超 ±8：%s" % (card_w, badw[:6]))
+    pitches = [bands[i + 1] - bands[i] for i in range(len(bands) - 1)]
+    badp = [p for p in pitches if abs(p - (card_h + gap)) > 4]
+    if badp:
+        bad.append("行距与 card_h+gap=%d 差超 ±4：%s（行上边缘=%s）"
+                   % (card_h + gap, badp, bands))
+    nfound = len(bands) * cols_exp
+    if loaded > 0 and nfound > loaded:
+        bad.append("量到 %d 张卡片 > grid loaded=%d" % (nfound, loaded))
+    if total > 0 and nfound > total:
+        bad.append("量到 %d 张卡片 > grid total=%d" % (nfound, total))
+    why = ("行数=%d（需要 %d，grid rows=%d）每行段数=%s 段宽=%s 行距=%s；"
+           "grid: cols=%d card=%dx%d gap=%d loaded=%d total=%d -> 卡片 %d 张"
+           % (len(bands), need_rows, rows_exp, [len(edges[t]) for t in bands],
+              sorted(set(widths))[:4], pitches, cols_exp, card_w, card_h, gap,
+              loaded, total, nfound))
+    if bad:
+        return False, why + " ★ " + "；".join(bad)
+    return True, why
+
+
+def icon_rect_at(g, idx, cols):
+    """索引 -> 屏幕上该卡片**图标区**左上角（只用截图量出来的几何；不涉及任何公式/滚动量）。
+
+    idx -> (行, 列) 用的是 `grid cols=` 与 vpm 索引的 name 升序（vp_idx.c:435 的 vpi_cmp）；
+    这一条由 g3 的锚点（三张真图标必须落在第 0 行的 0/1/2 列）**用像素验证**，不是假设。
+    返回 (x, y, why)；量不到时 x 为 None、why 说清缺的是哪一段。
+    """
+    if not g or not g.get("ok"):
+        return None, None, (g or {}).get("why", "没量到网格")
+    row, col = idx // cols, idx % cols
+    if row >= len(g["bands"]):
+        return None, None, ("索引 #%d 应在第 %d 行，但截图里只量到 %d 行卡片"
+                           "（那一行不在可视区，或被日志面板盖住了）"
+                           % (idx, row, len(g["bands"])))
+    t = g["bands"][row]
+    rs = g["edges"][t]
+    if col >= len(rs):
+        return None, None, ("索引 #%d 应在第 %d 行第 %d 列，但该行只量到 %d 段卡片"
+                           % (idx, row, col, len(rs)))
+    return rs[col][0] + CARD_ICON_INSET, t + CARD_ICON_INSET, ""
+
+
+def card_occlusion(px, w, h, g, idx, cols):
+    """诊断：该卡片的**下半**还是不是卡片色（=> 被日志面板/详情面板盖住了）。返回 "" 或一句提示。
+
+    为什么需要它：`st_action_install` / `st_action_remove` 会把日志面板打开（st_input.c:479/503），
+    面板从 `ST_LOGP_Y(a) = ST_LIST_Y + ST_LIST_H - 200` 起**整宽**盖住列表下半（900x560 时 y=330），
+    第 3 行卡片（y=312..424）的图标区只有最上面几行露出来 —— 这时覆盖度必然接近 0，
+    而那不是"图标没画"，是"卡片被盖住"。这条诊断就是为了不把这两种情况混成一句话。
+    """
+    if not g or not g.get("ok"):
+        return ""
+    row, col = idx // cols, idx % cols
+    if row >= len(g["bands"]):
+        return "；第 %d 行不在截图里（滚动或被面板盖住）" % row
+    t = g["bands"][row]
+    rs = g["edges"][t]
+    if col >= len(rs):
+        return ""
+    x0, x1 = rs[col]
+    ybot = t + 100                                   # 卡片内 y+100：摘要/角标那一带
+    if ybot >= h:
+        return ""
+    _runs, npx = scan_card_line(px, w, h, ybot, x0, x1 + 1)
+    npan = 0
+    for x in range(max(0, x0), min(w, x1 + 1)):
+        o = (ybot * w + x) * 3
+        c = (px[o], px[o + 1], px[o + 2])
+        if (abs(c[0] - CO_PANEL_PX[0]) <= 2 and abs(c[1] - CO_PANEL_PX[1]) <= 2
+                and abs(c[2] - CO_PANEL_PX[2]) <= 2):
+            npan += 1
+    n = max(1, x1 - x0 + 1)
+    frac = npx / float(n)
+    if frac < 0.5:
+        return ("；★ 该卡片 y=%d 这条线只有 %.0f%% 是卡片色（%.0f%% 是 CO_PANEL）=> 卡片被"
+                "**日志面板/详情面板**盖住了（install 会打开日志面板：st_input.c:479，"
+                "面板从 ST_LOGP_Y=330 起盖住第 3 行）"
+                % (ybot, frac * 100.0, npan / float(n) * 100.0))
+    return ""
+
 # ---------------------------------------------------------------- 内置图标包（宿主侧独立解析）
 # ★ 判据必须与被测实现**解耦**：下面这段只用标准库（struct/zlib），按格式文档自己解析
 #   build/iconpack.bin（tools/make_iconpack.py 写出的同一份字节；build64.sh 用它 dd 进系统镜像，
@@ -359,6 +643,11 @@ SYSNAME_NAME = "terminal"                              # 名字表：terminal ->
 SYSNAME_KIND = 66
 SYSNAME_SIZE = 48                                      # 卡片要 40 -> 选档规则取"不小于 40 的最小档" = 48
 SYSNAME_PATH = "pack:apps/terminal@48.png"             # 串口 decode ok 的 path=（st_img.c 里拼的缓存 key）
+# ★ 反向对照包（v0.14.2）：manifest.icon 指向**它自己的**卷内路径，files[] 里却是 icon-a-red 的 PNG
+#   拷贝（同一份字节、另一个路径）。n1 判数据链、n2 判像素，见文件头 d' 段。
+SWAP_PKG = "icon-z-swap"
+SWAP_ICON = "/usr/share/icon-z-swap/icon.png"
+SWAP_SRC_PKG = "icon-a-red"                            # 夹具里被"拷贝"的那张图属于谁
 # 卡片底色 CO_CARD（st.h 的调色板）；终端图标品牌色由 read_app_color() 现读 iconpack64.h。
 CO_CARD = (0x1E, 0x22, 0x2B)
 TERMINAL_TINT = (0x9C, 0xE3, 0x8A)
@@ -686,12 +975,21 @@ def store_task_a(neg, good):
              "wait 1500",
              "# (1) 先装 icon-z-gone，让它真的落盘，再 remove 把图标文件删掉"]
     lines += ["install %s" % neg["gone"], "wait 7000", "remove %s" % neg["gone"], "wait 5000"]
-    # ★ 8 个包：3 张真图标 + 1 个系统图标名（terminal，v0.14.2 起会真的解包）+ 4 个回退
-    #   （badpng / dotdot / gone / none）。gone 上一段已经装过又删了，这里不再装。
-    for name in good + [neg["badpng"], neg["dotdot"], neg["sysname"], neg["none"]]:
+    # ★ 10 个包：3 张真图标 + 1 个系统图标名（terminal，v0.14.2 起会真的解包）+ 5 个回退
+    #   （badpng / dotdot / gone / none / url）+ 1 个反向对照（swap）。gone 上一段已经装过又删了，这里不再装。
+    for name in good + [neg["badpng"], neg["dotdot"], neg["sysname"], neg["none"],
+                        neg["swap"], neg["url"]]:
         lines += ["install %s" % name, "wait 6000"]
     lines += ["# (3) 唯一一次 refresh：建 v2 索引 + 首帧（decode ok / fallback 都在这一帧之后）",
               "refresh",
+              "# ★ 关掉日志面板，**这一步是几何判据的前提**（v0.14.2 实测踩到的）：",
+              "#   st_action_install / st_action_remove 都会把 a->logopen 置 1（st_input.c:479/503），",
+              "#   而日志面板是从 ST_LOGP_Y(a)=ST_LIST_Y+ST_LIST_H-200 起**整宽**盖住列表下半",
+              "#   （900x560 时 y=330）：第 3 行卡片在 y=312..424，图标区 y=324..364 只剩最上面 6 行",
+              "#   露出来 —— 于是 icon-z-sysnm（索引 #8 起排到第 3 行）的 40x40 覆盖度必然接近 0。",
+              "#   那不是图标没画（串口里 icon decode ok + icon blit 都在），是卡片被面板盖住。",
+              "#   `log` 是 st_ui_layout_log() 的开关（st_task.c:173），装包时被打开 -> 这里关掉一次。",
+              "log", "wait 1200",
               "# cats 是给宿主截图用的**同步标记**：它出现在 refresh 之后（图标已经画过一轮），",
               "# 后面 30 s 的 wait 就是截图窗口期。之后才做 search/scroll 的多帧证据。",
               "cats", "wait 30000",
@@ -811,8 +1109,8 @@ def judge_pkg_req_paths(paths):
 
 # ---------------------------------------------------------------- 轮 A
 def run_round_a(work, fx, geom):
-    """轮 A：图标链路（真图标 / 缓存 / 刷新零包体 / 四种回退）。"""
-    print("\n===== 轮 A：真图标 / 缓存 / 刷新零包体 GET / 四种失败回退 =====")
+    """轮 A：图标链路（真图标 / 缓存 / 刷新零包体 / 五种回退）。"""
+    print("\n===== 轮 A：真图标 / 缓存 / 刷新零包体 GET / 五种失败回退 =====")
     img = os.path.join(work, "iconfixA.img")
     serial = os.path.join(work, "serialA.log")
     reqlog = os.path.join(work, "req.jsonl")
@@ -956,7 +1254,34 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
           "%d 条 decode ok；%s" % (len(ok_good),
                                    str({d["name"]: (d["sha256"], want.get(d["name"]))
                                         for d in ok_good})))
-
+    # ---------------- ★ n1 反向对照的**数据链**一半（像素一半是 n2，在截图段里）----------------
+    # 证什么（一句一条，别混）：
+    #   · path= 是 icon-z-swap **自己的**卷内路径、且 != icon-a-red 的路径 -> 解码按**路径**取文件；
+    #   · sha256 前 16 位 == icon-a-red 那张夹具 PNG 的 -> 解的**就是**我们塞进去的那份字节；
+    #   · ★ 这里**不**判"两个包 sha256 不同" —— 字节是同一份（拷贝），sha256 当然相同；
+    #     能区分两包的是 path= 与**卡片位置**（n2 判像素位置）。
+    swap_dec = [d for d in dec if d["name"] == SWAP_PKG]
+    red_sha = want.get(SWAP_SRC_PKG, "")
+    check("n1 %s：从**另一个卷内路径**（%s）解出 %s 的同一份字节（sha256 == 那张夹具 PNG 的前 16 位）"
+          % (SWAP_PKG, SWAP_ICON, SWAP_SRC_PKG),
+          bool(swap_dec) and bool(red_sha)
+          and all(d["path"] == SWAP_ICON and d["sha256"] == red_sha for d in swap_dec)
+          and all(d["path"] != "/usr/share/%s/icon.png" % SWAP_SRC_PKG for d in swap_dec),
+          ("%d 条：%s" % (len(swap_dec), swap_dec[-1]["line"].strip()[:160])) if swap_dec
+          else "（没有 %s 的 decode ok 行）" % SWAP_PKG)
+    # ★ n1b：swap 是**正向对照**，但它是"装完之后才有文件"的两段式（装之前 open 必失败，会打一行
+    #   reason=open，与 icon-z-gone 同一个道理）。所以判据不是"从来没有回退行"，而是
+    #   **最后一次结论是解码成功**：存在 decode ok，且最后一条回退行早于最后一条 decode ok。
+    #   —— 这与 d2（gone：最后一次结论是回退）是同一条纪律的两面，强度不减。
+    _sw_dec = [d for d in dec if d["name"] == SWAP_PKG]
+    _sw_fb = [f for f in fb if f["name"] == SWAP_PKG]
+    _sw_last_dec = _sw_dec[-1]["i"] if _sw_dec else -1
+    _sw_last_fb = _sw_fb[-1]["i"] if _sw_fb else -1
+    check("n1b %s：最后一次结论是**解码成功**（装完之后不再回退；装之前那行 open 允许存在）" % SWAP_PKG,
+          bool(_sw_dec) and _sw_last_dec > _sw_last_fb,
+          "最后 decode ok@%d / 最后 fallback@%d；回退行=%s"
+          % (_sw_last_dec, _sw_last_fb,
+             [f["line"].strip()[:90] for f in _sw_fb][:2]))
     # ---------------- ★ 系统图标名（v0.14.2：真的去解内置图标包）----------------
     # 历史：manifest.icon 不以 '/' 开头（例如 "terminal"）以前只打 reason=sysname 就回退；
     # 现在按"名字 -> kind -> 包内 (kind,size) 条目 -> PNG 字节 -> 解码 -> 上色 -> 40x40"出真图。
@@ -1029,62 +1354,131 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
         print("    [图标包] terminal@48：品牌色 %s（%s）期望墨迹占比 %.3f 调色板 %d 色"
               % (exp["tint"], exp["tint_src"], exp["ink"], len(exp["palette"])))
 
-    # ---- 像素：三张卡片图标区 ----
-    cols = 3
-    for l in lines:
-        if "[STORE] grid " in l:
-            cols = num_field(l, "cols=") or 3
-            break
+    # ---- 像素：卡片网格（★ 几何从截图自己算；`[STORE] grid` 只用来交叉核对）----
+    # 三个来源，各证什么（别混）：
+    #   · `[STORE] grid cols= rows= card=WxH gap= page= loaded= total=`（st_input.c:188）→ 交叉核对：
+    #     从像素里量出来的列数 / 卡片宽 / 行距 / 卡片张数必须与它一致。它**不带 top（滚动量）**，
+    #     所以不能拿它算卡片位置 —— 只拿来核对"量出来的东西"与"索引里到底有多少包"。
+    #   · 截图本身 → 卡片矩形（量法见 find_card_grid 上面的长注释：卡片色连续段 + 真实空隙）。
+    #   · 索引 -> (行, 列)：`grid cols=` + vpm 索引 name 升序（vp_idx.c:435 的 vpi_cmp）→
+    #     idx//cols、idx%cols；这一条由 g3 的锚点用**像素**验证（三张真图标必须落在第 0 行的
+    #     0/1/2 列、且各自只对上自己的调色板），不是假设。
+    grids = [l for l in lines if "[STORE] grid " in l]
+    gline = grids[-1] if grids else ""
+    gcols = num_field(gline, "cols=") or 3
+    grows = num_field(gline, "rows=") or 0
+    gloaded = num_field(gline, "loaded=")
+    gtotal = num_field(gline, "total=")
+    ggap = num_field(gline, "gap=")
+    _m = re.search(r"(?:^|\s)card=(\d+)x(\d+)", gline)
+    gw, gh = (int(_m.group(1)), int(_m.group(2))) if _m else (geom["ST_CARD_W"], geom["ST_CARD_H"])
+    if ggap < 0:
+        ggap = geom["ST_GAP"]
     rect = None
     for l in lines:
         if "[WM] surf id=" in l and " pid=" in l:
-            m = re.search(r"rect=(-?\d+),(-?\d+),(\d+),(\d+)", l)
-            if m:
-                rect = tuple(int(v) for v in m.groups())
+            _m = re.search(r"rect=(-?\d+),(-?\d+),(\d+),(\d+)", l)
+            if _m:
+                rect = tuple(int(v) for v in _m.groups())
     check("a7 合成器给出商店窗口的屏上矩形（[WM] surf … rect=x,y,w,h）", rect is not None,
           "[WM] surf %s" % (rect,))
+    print("\n---- 像素：卡片网格（几何从截图自己算；[STORE] grid 只做交叉核对）----")
+    print("    [几何] grid 打点：cols=%d rows=%d card=%dx%d gap=%d loaded=%d total=%d"
+          % (gcols, grows, gw, gh, ggap, gloaded, gtotal))
+    order = sorted(fx["all_names"])
+    # 要找的卡片：三张真图标 + 反向对照 swap + 系统图标名 sysnm（后两个在第 3 行，最容易被面板盖住）
+    need_idx = [order.index(p["name"]) for p in fx["good"] if p["name"] in order]
+    for _nm in (SWAP_PKG, SYSNAME_PKG):
+        if _nm in order:
+            need_idx.append(order.index(_nm))
+    need_rows = (max(need_idx) // gcols + 1) if need_idx else 1
+    check("g0 [STORE] grid 能读出运行时几何，且要找的卡片都在索引范围内（最大索引 #%d < loaded=%d）"
+          % (max(need_idx) if need_idx else -1, gloaded),
+          bool(gline) and gcols >= 1 and gw > 0 and gh > 0 and ggap >= 0
+          and gloaded > (max(need_idx) if need_idx else 0) and gtotal >= gloaded,
+          gline.strip()[:150] if gline else "（没有 [STORE] grid 行）")
     crops = {}
+    gg = None
     if shots and rect:
-        order = sorted(fx["all_names"])
-        cards = []
-        for p in fx["good"]:
-            idx = order.index(p["name"])
-            sx, sy = card_icon_xy(geom, idx, cols)
-            cards.append((p, idx, rect[0] + sx, rect[1] + sy,
-                          [(c[0], c[1], c[2]) for c in p["palette"]]))
-        # **所有**截图的逐张统计（粗步长）：报告里能看出"哪一帧画的是真图、哪一帧退成了色块"。
-        print("    [像素] 逐帧统计（覆盖/颜色数，粗步长 8）：")
-        for sp in shots:
-            w, h, px = probe().read_ppm(sp)
-            parts = []
-            for p, idx, x0, y0, pal in cards:
-                b = best_window(px, w, h, x0, y0, span=16, size=geom["ST_CARD_ICON"],
-                                palette=pal, step=8)
-                parts.append("%s=%.2f/%s" % (p["name"].replace("icon-a-", ""),
-                                             b["cov"],
-                                             distinct_colors(b["pxs"]) if b["pxs"] else "-"))
-            print("      %-12s %s" % (os.path.basename(sp), "  ".join(parts)))
         # 判据用**最后一张**（界面 settled 之后）——不用"哪张好看挑哪张"。
         shot = shots[-1]
         w, h, px = probe().read_ppm(shot)
-        print("    [像素] 判定用 %s：screendump %dx%d；商店窗口 rect=%s；cols=%d"
-              % (os.path.basename(shot), w, h, rect, cols))
-        for p, idx, x0, y0, pal in cards:
-            sx, sy = card_icon_xy(geom, idx, cols)
-            best = best_window(px, w, h, x0, y0, span=16, size=geom["ST_CARD_ICON"],
-                               palette=pal)
+        print("    [几何] 判定用 %s：screendump %dx%d；商店窗口 rect=%s"
+              % (os.path.basename(shot), w, h, rect))
+        gg = find_card_grid(px, w, h, rect, geom, gcols, gw, gh)
+        for _tl in gg["trace"]:
+            print("      [几何] " + _tl)
+        ok_g1, why_g1 = judge_card_grid(gg, gcols, grows, gw, gh, ggap,
+                                        gloaded, gtotal, need_rows)
+        check("g1 截图自算卡片网格：每行段数==grid cols、段宽==card=W、行距==H+gap、行数够到要找的卡片",
+              ok_g1, why_g1)
+        # 逐帧统计（报告用）：**每一帧用自己量出来的网格**，粗步长 2 px 只做量化修正。
+        print("    [像素] 逐帧统计（覆盖/颜色数；基准 = 该帧自己量出来的网格）：")
+        for sp in shots:
+            wi, hi, pxi = probe().read_ppm(sp)
+            gi = find_card_grid(pxi, wi, hi, rect, geom, gcols, gw, gh)
+            cells = []
+            for p in fx["good"]:
+                cx, cy, _why = icon_rect_at(gi, order.index(p["name"]), gcols)
+                pal = [(c[0], c[1], c[2]) for c in p["palette"]]
+                if cx is None:
+                    cells.append("%s=量不到" % p["name"].replace("icon-a-", ""))
+                    continue
+                bx = best_window(pxi, wi, hi, cx, cy, span=4, size=geom["ST_CARD_ICON"],
+                                 palette=pal, step=2)
+                cells.append("%s=%.2f/%s" % (p["name"].replace("icon-a-", ""), bx["cov"],
+                                             distinct_colors(bx["pxs"]) if bx["pxs"] else "-"))
+            print("      %-12s %s" % (os.path.basename(sp), "  ".join(cells)))
+        cards = []
+        for p in fx["good"]:
+            idx = order.index(p["name"])
+            cx, cy, why_bad = icon_rect_at(gg, idx, gcols)
+            cards.append((p, idx, cx, cy, [(c[0], c[1], c[2]) for c in p["palette"]], why_bad))
+        for p, idx, cx, cy, pal, why_bad in cards:
+            if cx is None:
+                print("    [像素] %s：索引#%d 的图标区量不到 —— %s" % (p["name"], idx, why_bad))
+                continue
+            best = best_window(px, w, h, cx, cy, span=4, size=geom["ST_CARD_ICON"],
+                               palette=pal, step=2)
             if best["pxs"] is None:
-                print("    [像素] %s：窗口越界（surface %d,%d -> screen %d,%d）"
-                      % (p["name"], sx, sy, x0, y0))
+                print("    [像素] %s：窗口越界（screen %d,%d）" % (p["name"], cx, cy))
                 continue
             crops[p["name"]] = best
-            print("    [像素] %-14s 卡片#%d 图标区 surface=(%d,%d) screen=(%d,%d) "
-                  "最佳偏移=(%d,%d) distinct=%d 覆盖=%.3f sha1=%s"
-                  % (p["name"], idx, sx, sy, x0 + best["dx"], y0 + best["dy"],
-                     best["dx"], best["dy"], distinct_colors(best["pxs"]), best["cov"],
-                     crop_sha1(best["pxs"])[:12]))
-        # ★ 三张真图"同页共存不串图"的数值见证：首行三张卡片的 screen 坐标与 v0.14.1 完全相同
-        #   （新增的第 8 个包 icon-z-sysnm 排在第 3 行，不在首行），所以这里的覆盖率与两两
+            print("    [像素] %-14s 卡片#%d 图标区 screen=(%d,%d)（截图自算）+量化修正(%d,%d) "
+                  "distinct=%d 覆盖=%.3f sha1=%s"
+                  % (p["name"], idx, cx, cy, best["dx"], best["dy"],
+                     distinct_colors(best["pxs"]), best["cov"], crop_sha1(best["pxs"])[:12]))
+        # ★ g3 锚点（**先证明映射，再用映射**）：三张真图标必须落在第 0 行的 0/1/2 列，且每张在
+        #   自己的位置上"自身调色板覆盖 >= 0.5、别人调色板覆盖 < 0.05"。映射错了（滚动量没算对 /
+        #   索引不是 name 升序 / 量错了行），这一条必红 —— 后面 s7 / n2 的坐标也才可信。
+        anchor_bad = []
+        for p, idx, cx, cy, pal, why_bad in cards:
+            if idx // gcols != 0:
+                anchor_bad.append("%s 索引#%d 不在第 0 行" % (p["name"], idx))
+                continue
+            if cx is None:
+                anchor_bad.append("%s 量不到图标区（%s）" % (p["name"], why_bad))
+                continue
+            ownc = crop(px, w, h, cx, cy, geom["ST_CARD_ICON"], geom["ST_CARD_ICON"])
+            if ownc is None:
+                anchor_bad.append("%s 的图标区越界" % p["name"])
+                continue
+            own_cov = coverage(ownc, pal)
+            if own_cov < 0.5:
+                anchor_bad.append("%s 自身调色板覆盖 %.2f < 0.5" % (p["name"], own_cov))
+            for q2 in fx["good"]:
+                if q2["name"] == p["name"]:
+                    continue
+                other = [(c[0], c[1], c[2]) for c in q2["palette"]]
+                oc = coverage(ownc, other)
+                if oc >= 0.05:
+                    anchor_bad.append("%s 的位置上出现了 %s 的颜色（覆盖 %.2f）"
+                                      % (p["name"], q2["name"], oc))
+        check("g3 锚点：三张真图标都在第 0 行 0/1/2 列、且各自只对上自己的调色板（索引->卡片映射可信）",
+              not anchor_bad,
+              "；".join(anchor_bad) if anchor_bad
+              else "索引 #%s -> 第 0 行 0/1/2 列" % [order.index(p["name"]) for p in fx["good"]])
+        # ★ 三张真图"同页共存不串图"：首行三张卡片的 screen 坐标与 v0.14.1 相同时，覆盖率与两两
         #   通道差应当与历史实测同量级（覆盖 0.922；通道差 137.47 / 114.64 / 88.04）。
         #   阈值仍是"覆盖 >= 0.5、通道差 > 8"；若实测值变了，先按实测更新数值并在提交说明里
         #   写清原因（例如换了图标素材），**不许**为了让判据过而把阈值往下调。
@@ -1096,7 +1490,7 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
                   % (distinct_colors(b["pxs"]) if b else "越界"))
             check("a9 %s：图标区调色板覆盖 >= 0.5（这块真的是这张图）" % p["name"],
                   b is not None and b["cov"] >= 0.5,
-                  "覆盖=%.3f（偏移 %d,%d）"
+                  "覆盖=%.3f（量化修正 %d,%d）"
                   % ((b["cov"] if b else -1), b["dx"] if b else -1, b["dy"] if b else -1))
         names = [p["name"] for p in fx["good"]]
         pairs = [(a, b) for i, a in enumerate(names) for b in names[i + 1:]]
@@ -1112,23 +1506,31 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
         # 调色板来自**宿主侧自己算的期望图**（见 sysname_expected），不是从截图里抄颜色：
         #   品牌色 + alpha 掩膜 + 最近邻缩放 + 混卡片底色的模型，逐条对 st_img.c:411-418 /
         #   st_draw.c:171-188 / st_draw.c:194-219 的公式。
+        # ★ 几何（v0.14.2 修）：图标区 = **截图里量到的**卡片左上角 + (12,12) 起 40x40
+        #   （st_ui.c:317 的 `st_blit_fit(a, x + 12, y + 12, ST_CARD_ICON, ST_CARD_ICON, …)`），
+        #   **不做任何邻域搜索** —— s7 判的就是"那个卡片位置上的那 40x40 里有没有这张图"。
         # 阈值 0.05 是"肯定画了东西"的下界（掩膜图标的墨迹占比远高于它），而不是"这 40x40
         # 与期望图逐像素相同"—— 后者会被 ±1 px 的贴图偏移判成红（那是几何噪声，不是缺陷）。
         syscrop = None
+        syscov = -1.0
         sysinfo = "宿主侧期望图没建起来（见 s6 的失败原因）"
         if exp is not None and SYSNAME_PKG in order:
             sidx = order.index(SYSNAME_PKG)
-            ssx, ssy = card_icon_xy(geom, sidx, cols)
-            sbest = best_window(px, w, h, rect[0] + ssx, rect[1] + ssy, span=16,
-                                size=geom["ST_CARD_ICON"], palette=exp["palette"], step=2)
-            syscrop = sbest["pxs"]
-            sysinfo = ("卡片#%d 图标区 surface=(%d,%d) 最佳偏移=(%d,%d) 覆盖=%.3f "
-                       "distinct=%s 期望墨迹=%.3f"
-                       % (sidx, ssx, ssy, sbest["dx"], sbest["dy"], sbest["cov"],
-                          distinct_colors(syscrop) if syscrop else "越界", exp["ink"]))
-            print("    [像素] %-14s %s" % (SYSNAME_PKG, sysinfo))
+            ssx, ssy, why_bad = icon_rect_at(gg, sidx, gcols)
+            if ssx is None:
+                sysinfo = ("索引#%d 的图标区量不到：%s%s"
+                           % (sidx, why_bad, card_occlusion(px, w, h, gg, sidx, gcols)))
+            else:
+                syscrop = crop(px, w, h, ssx, ssy, geom["ST_CARD_ICON"], geom["ST_CARD_ICON"])
+                syscov = coverage(syscrop, exp["palette"]) if syscrop else -1.0
+                sysinfo = ("卡片#%d（第 %d 行第 %d 列）图标区 screen=(%d,%d)（截图自算，无搜索）"
+                           " 覆盖=%.3f distinct=%s 期望墨迹=%.3f%s"
+                           % (sidx, sidx // gcols, sidx % gcols, ssx, ssy, syscov,
+                              distinct_colors(syscrop) if syscrop else "越界", exp["ink"],
+                              card_occlusion(px, w, h, gg, sidx, gcols)))
+                print("    [像素] %-14s %s" % (SYSNAME_PKG, sysinfo))
         check("s7 %s：卡片图标区覆盖度 > 0.05（不是纯色块、不是空白）" % SYSNAME_PKG,
-              syscrop is not None and exp is not None and sbest["cov"] > 0.05, sysinfo)
+              syscrop is not None and exp is not None and syscov > 0.05, sysinfo)
         for p in fx["good"]:
             c = crops.get(p["name"])
             same_sha = (c is not None and syscrop is not None
@@ -1137,9 +1539,57 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
             check("s8 %s（系统图标名）与 %s 的图标区像素彼此不同" % (SYSNAME_PKG, p["name"]),
                   c is not None and syscrop is not None and not same_sha and diff > 8.0,
                   "平均通道差=%.2f sha1相同=%s" % (diff, same_sha))
+        # ---- n2：反向对照的**像素**一半（数据链那一半是 n1，见上面的 a6 之后）----
+        # 语义（别写成自相矛盾的判据）：swap 与 icon-a-red **字节相同**，所以两张卡片的 40x40
+        # 裁剪应当**是同一张图**（平均通道差 <= 2，角上的圆角遮罩会差几个像素），覆盖该调色板
+        # >= 0.5；而与 green/blue 的两张必须明显不同（> 8）。这证明的是"卡片图标区 = 那个卡片
+        # **位置**上的图"：同一张图出现在两个不同屏幕位，写死坐标/整窗口乱扫的判据会在这里失配。
+        swap_ok = False
+        swapinfo = "（索引里没有 %s）" % SWAP_PKG
+        if SWAP_PKG in order:
+            widx = order.index(SWAP_PKG)
+            wsx, wsy, why_bad = icon_rect_at(gg, widx, gcols)
+            red = crops.get(SWAP_SRC_PKG)
+            if wsx is None:
+                swapinfo = ("索引#%d 的图标区量不到：%s%s"
+                            % (widx, why_bad, card_occlusion(px, w, h, gg, widx, gcols)))
+            else:
+                swapcrop = crop(px, w, h, wsx, wsy, geom["ST_CARD_ICON"], geom["ST_CARD_ICON"])
+                redpal = [(c[0], c[1], c[2]) for p in fx["good"]
+                          if p["name"] == SWAP_SRC_PKG for c in p["palette"]]
+                same = mean_abs_diff(swapcrop, red["pxs"]) if (swapcrop and red) else -1.0
+                covs = coverage(swapcrop, redpal) if (swapcrop and redpal) else -1.0
+                diffs = {}
+                for q2 in fx["good"]:
+                    if q2["name"] == SWAP_SRC_PKG:
+                        continue
+                    c2 = crops.get(q2["name"])
+                    diffs[q2["name"]] = (mean_abs_diff(swapcrop, c2["pxs"])
+                                         if (c2 is not None and swapcrop) else -1.0)
+                swapinfo = ("卡片#%d（第 %d 行第 %d 列）图标区 screen=(%d,%d)（截图自算）；"
+                            "与 %s 的平均通道差=%.2f（同一张图 -> <= 2.0）、覆盖它的调色板=%.3f；"
+                            "与 %s"
+                            % (widx, widx // gcols, widx % gcols, wsx, wsy,
+                               SWAP_SRC_PKG, same, covs, diffs))
+                print("    [像素] %-14s %s" % (SWAP_PKG, swapinfo))
+                swap_ok = (swapcrop is not None and red is not None
+                           and 0.0 <= same <= 2.0 and covs >= 0.5
+                           and bool(diffs) and all(d > 8.0 for d in diffs.values()))
+        check("n2 %s 的图标区与 %s 是同一张图（通道差 <= 2 / 覆盖 >= 0.5）、与其它两张明显不同（> 8）"
+              % (SWAP_PKG, SWAP_SRC_PKG), swap_ok, swapinfo)
     else:
         check("a8..a10 像素判据（需要 screendump + 窗口矩形）", False,
               "shots=%d rect=%s" % (len(shots), rect))
+        check("g1 截图自算卡片网格（需要 screendump + 窗口矩形）", False,
+              "shots=%d rect=%s" % (len(shots), rect))
+        check("g3 锚点：索引->卡片映射（需要 screendump + 窗口矩形）", False,
+              "shots=%d rect=%s" % (len(shots), rect))
+        check("s7 %s：卡片图标区覆盖度 > 0.05（需要 screendump + 窗口矩形）" % SYSNAME_PKG,
+              False, "shots=%d rect=%s" % (len(shots), rect))
+        check("s8 %s 与三张真图标两两不同（需要 screendump + 窗口矩形）" % SYSNAME_PKG,
+              False, "shots=%d rect=%s" % (len(shots), rect))
+        check("n2 %s 与 %s 的图标区比对（需要 screendump + 窗口矩形）"
+              % (SWAP_PKG, SWAP_SRC_PKG), False, "shots=%d rect=%s" % (len(shots), rect))
     # a11 ★ arena 预算（方案 §A1：512 KiB mmap，单张 64×64 解码峰值 ~16 KiB）。
     #   实测意义：一旦出现 `evict=all reason=arena`，说明**解码把 arena 吃光了**；
     #   而清缓存之后那几张卡片会静默退成色块（负缓存把 reason 吞了，看起来像"图没了"）。
@@ -1210,10 +1660,12 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
           not [p for p in paths_req if ".png" in p.lower()],
           str([p for p in paths_req if ".png" in p.lower()][:3]))
 
-    # ---------------- d. 失败回退（四种：badpng / dotdot / gone / none）----------------
+    # ---------------- d. 失败回退（五种：badpng / dotdot / gone / none / url）----------------
     # ★ v0.14.2：sysname 形态**不再是回退** —— 名字形态现在真的解内置图标包（判据 = 上面的
     #   s1..s8）；只有"名字不在名字表里"（icon-z-none）才是回退，且必须给 why=not-in-table。
-    print("\n---- d. 失败回退（badpng / dotdot / gone / none）----")
+    # ★ url：reason 词表见 NEG_REASONS 上面的注释（实现的分支顺序让 http:// 落到 name-missing）；
+    #   这里真正判死的是"回退 + 没有 decode ok"，联网与否由 c4（req.jsonl 里零 .png 请求）兜住。
+    print("\n---- d. 失败回退（badpng / dotdot / gone / none / url）----")
     fb_kinds = {k: v for k, v in fx["neg_by_kind"].items() if k in NEG_REASONS}
     for kind, pkg in sorted(fb_kinds.items()):
         mine_fb = [f for f in fb if f["name"] == pkg]
@@ -1457,6 +1909,88 @@ def self_check(fx, geom):
     except (OSError, ValueError, struct.error, zlib.error) as e:
         check("自检 ⑪..⑫ 宿主侧解析 build/iconpack.bin", False, str(e))
 
+    # ---- ⑬..⑯ 反向对照（**纯离线**，--build-only 就能跑）：把**同一套几何 / 覆盖度 / 通道差
+    #   代码**喂给一张合成的"截图"，证明判据既认得出自己的图、也会在错位时**报红**。
+    # 合成图（坐标系 = screen）：CO_BG 底 + 3 行 x 3 列卡片（CO_CARD 实心矩形，够当"卡片色段"）
+    # + 每张卡片左上角 (12,12) 贴一张 40x40 图标（真夹具 PNG 最近邻缩到 40x40）：
+    #   第 0 行 = blue / green / red（真图标，当锚点）；
+    #   第 3 行第 2 列 = red（与第 0 行第 3 列**同一张图** = icon-z-swap 的语义）；
+    #   其余格子留空卡片。
+    # 为什么这一步值得写：s7/s8/n2 全是"在某张卡片的某个 40x40 里判覆盖度/通道差"。如果这些
+    # 函数或几何量法把位置算错一行，判据就恒假；如果它们恒真（比如尺度/容差写错），缺陷就会
+    # 被假绿吞掉。⑬ 验量法、⑭ 验"认得出自己那张图"、⑮ 验"错一行必红"、⑯ 验"两张图不会混"。
+    SG = {"ST_LIST_X": 4, "ST_TOP_H": 4}      # 合成图的"列表区"原点（只用来圈定扫描范围）
+    SW, SH = 400, 300
+    s_cols, s_cw, s_ch, s_gap = 3, 100, 60, 6
+    s_pitch = s_cw + s_gap
+    s_rows = [10, 10 + s_ch + s_gap, 10 + 2 * (s_ch + s_gap)]
+    s_img = bytearray(bytes((0x14, 0x16, 0x1B)) * (SW * SH))       # CO_BG 底
+
+    def s_fill(x0, y0, w, h, c):
+        band = bytes((c[0], c[1], c[2])) * w
+        for yy in range(y0, y0 + h):
+            if 0 <= yy < SH:
+                o = (yy * SW + x0) * 3
+                s_img[o:o + w * 3] = band
+
+    s_rows_px = {}
+    s_pal = {}
+    for p in fx["good"]:
+        key = p["name"].replace("icon-a-", "")
+        with open(p["png"], "rb") as f:
+            _w64, _h64, rows64 = mod._decode_png(f.read())
+        s_rows_px[key] = (_w64, _h64, rows64)
+        s_pal[key] = [(c[0], c[1], c[2]) for c in p["palette"]]
+    for r in range(3):
+        for c in range(s_cols):
+            s_fill(10 + c * s_pitch, s_rows[r], s_cw, s_ch, CO_CARD)
+    s_layout = {(0, 0): "blue", (0, 1): "green", (0, 2): "red", (2, 1): "red"}
+    for (r, c), key in s_layout.items():
+        pw, ph, rows = s_rows_px[key]
+        ix = 10 + c * s_pitch + CARD_ICON_INSET
+        iy = s_rows[r] + CARD_ICON_INSET
+        for yy in range(40):
+            line = rows[yy * ph // 40]
+            for xx in range(40):
+                pxr = line[xx * pw // 40]
+                o = ((iy + yy) * SW + (ix + xx)) * 3
+                s_img[o], s_img[o + 1], s_img[o + 2] = pxr[0], pxr[1], pxr[2]
+    sg = find_card_grid(bytes(s_img), SW, SH, (0, 0, SW, SH), SG, s_cols, s_cw, s_ch)
+    ok13, why13 = judge_card_grid(sg, s_cols, 3, s_cw, s_ch, s_gap, 9, 9, 3)
+    check("自检 ⑬ find_card_grid 在合成截图上量出 3 列 x 3 行、左边缘与合成坐标一致、行距 == card_h+gap"
+          "（且 CARD_ICON_INSET == ST_PAD == %d）" % geom["ST_PAD"],
+          bool(sg["ok"]) and sg["bands"] == s_rows
+          and all(len(sg["edges"].get(t, [])) == s_cols for t in s_rows)
+          and all(abs(sg["edges"][s_rows[0]][c][0] - (10 + c * s_pitch)) <= 1
+                  for c in range(s_cols))
+          and CARD_ICON_INSET == geom["ST_PAD"] == 12
+          and ok13,
+          (why13 + "；行上边缘=%s" % (sg["bands"],)) if sg["ok"] else sg["why"])
+    bx, by, whyb = icon_rect_at(sg, 2 * s_cols + 1, s_cols)     # 第 3 行第 2 列（0 基）
+    own = crop(bytes(s_img), SW, SH, bx, by, 40, 40) if bx is not None else None
+    cov_red = coverage(own, s_pal["red"]) if own else -1.0
+    cov_grn = coverage(own, s_pal["green"]) if own else -1.0
+    cov_blu = coverage(own, s_pal["blue"]) if own else -1.0
+    check("自检 ⑭ 合成图「第 3 行第 2 列」：对 red 覆盖 %.2f > 0.05，对 green/blue %.2f/%.2f < 0.05"
+          % (cov_red, cov_grn, cov_blu),
+          own is not None and cov_red > 0.05 and cov_grn < 0.05 and cov_blu < 0.05, whyb)
+    off = (crop(bytes(s_img), SW, SH, bx, by + (s_ch + s_gap), 40, 40)
+           if bx is not None else None)
+    cov_off = coverage(off, s_pal["red"]) if off else -1.0
+    check("自检 ⑮ ★反向对照：同一格**错一行**（+%d px）后对 red 的覆盖 %.3f 必须 < 0.05（判据不是恒真）"
+          % (s_ch + s_gap, cov_off),
+          off is not None and cov_off < 0.05, "")
+    ax, ay, _wa = icon_rect_at(sg, 2, s_cols)                   # 第 1 行第 3 列 = red
+    gx, gy, _wg = icon_rect_at(sg, 1, s_cols)                   # 第 1 行第 2 列 = green
+    c_red = crop(bytes(s_img), SW, SH, ax, ay, 40, 40) if ax is not None else None
+    c_grn = crop(bytes(s_img), SW, SH, gx, gy, 40, 40) if gx is not None else None
+    d_red_grn = mean_abs_diff(c_red, c_grn) if (c_red and c_grn) else -1.0
+    cov_cross = coverage(c_red, s_pal["green"]) if c_red else -1.0
+    check("自检 ⑯ 覆盖度/通道差分得开两张真图：red 对 green 调色板覆盖 %.2f == 0、平均通道差 %.2f > 8"
+          % (cov_cross, d_red_grn),
+          c_red is not None and c_grn is not None
+          and cov_cross == 0.0 and d_red_grn > 8.0, "")
+
 
 # ---------------------------------------------------------------- main
 def main():
@@ -1502,17 +2036,36 @@ def main():
         print("    %-14s %-24s sha256=%s bytes=%d 调色板 %d 色"
               % (p["name"], os.path.basename(p["png"]), p["sha256"], p["bytes"],
                  len(p["palette"])))
-    print("[0] 五个负向/系统名夹具：%s"
-          % ", ".join("%s(%s)" % (n["name"], n["kind"]) for n in fx["neg"]))
+    print("[0] %d 个负向/系统名/反向对照夹具：%s"
+          % (len(fx["neg"]),
+             ", ".join("%s(%s)" % (n["name"], n["kind"]) for n in fx["neg"])))
     check("0 夹具：3 张真 PNG 互不相同（sha256 两两不同）",
           len({p["sha256"] for p in fx["good"]}) == 3,
           str([p["sha256"][:12] for p in fx["good"]]))
     with open(fx["packages_index"], "r", encoding="utf-8") as f:
         pkg_text = f.read()
     want_icons = ([p["icon"] for p in fx["good"]] + [n["icon"] for n in fx["neg"]])
-    check("0b 夹具：Packages 里 8 条都带 Manifest-Icon（vpm_build.py 透传；含系统图标名 terminal）",
+    check("0b 夹具：Packages 里 %d 条都带 Manifest-Icon（vpm_build.py 透传；含系统图标名 terminal）"
+          % (len(want_icons)),
           all(("Manifest-Icon: %s" % ic) in pkg_text for ic in want_icons),
           fx["packages_index"])
+    # ★ 反向对照夹具的**独立**核对：manifest 里自称"塞的是 icon-a-red 的字节"，这里不信它，
+    #   直接拿 icon-a-red 那条夹具 PNG 的 sha256 再对一次；同时两个包的卷内路径必须不同。
+    swap_ent = [n for n in fx["neg"] if n["name"] == SWAP_PKG]
+    red_png = [p for p in fx["good"] if p["name"] == SWAP_SRC_PKG]
+    check("0c 夹具：%s 的 files[] 装的是 %s 的同一份字节（sha256 逐字相等），但卷内路径不同"
+          % (SWAP_PKG, SWAP_SRC_PKG),
+          bool(swap_ent) and bool(red_png)
+          and swap_ent[0].get("same_bytes_sha256") == red_png[0]["sha256"]
+          and swap_ent[0].get("same_bytes_as") == SWAP_SRC_PKG
+          and swap_ent[0].get("vol_icon") == "usr/share/%s/icon.png" % SWAP_PKG
+          and swap_ent[0].get("vol_icon") != "usr/share/%s/icon.png" % SWAP_SRC_PKG
+          and swap_ent[0]["icon"] == SWAP_ICON
+          and ("Manifest-Icon: %s" % SWAP_ICON) in pkg_text,
+          "%s vs %s；icon=%s"
+          % ((swap_ent[0].get("same_bytes_sha256", "-")[:16] if swap_ent else "-"),
+             red_png[0]["sha256"][:16] if red_png else "-",
+             swap_ent[0]["icon"] if swap_ent else "-"))
 
     if BUILD_ONLY:
         self_check(fx, geom)

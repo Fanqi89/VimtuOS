@@ -39,6 +39,24 @@
                     -> `icon fallback … reason=name-missing why=not-in-table`
                     ★ 这条与 sysnm 是**成对**的判据：一个证明"名字能解出包里的字节"，
                       一个证明"表里没有的名字如实回退、绝不假装成功"。
+    icon-z-swap     ★ **反向对照**（v0.14.2 补）：manifest.icon = "/usr/share/icon-z-swap/icon.png"，
+                    files[] 里放的却是 **icon-a-red 那张红白条纹 PNG 的拷贝**（= 同一份字节、另一个
+                    卷内路径）。期望 `icon decode ok name=icon-z-swap path=/usr/share/icon-z-swap/icon.png
+                    … sha256=<与 icon-a-red 的 PNG 逐字相同>`。
+                    它证两件事（分开写，别混）：
+                      ① path= 与卷内落盘位置不同 => 解码**按路径**取文件，不是按包名/写死图；
+                      ② 既然两边字节相同，两张卡片的 40×40 裁剪就应当**逐像素相同**，而与
+                        green/blue 的裁剪必须明显不同 —— 这正是"卡片图标区 = 那个卡片位置上的图"
+                        的正向对照（判据若按写死坐标取样、或把整窗口扫一遍挑最像的，就会失配）。
+                    ★ sha256 在这里**不能**用来区分两包（内容同一份），能区分的是 path= 与裁剪的
+                      屏幕位置；测试里 n1 判数据链、n2 判像素，逐条注明各自证什么。
+    icon-z-url      manifest.icon = "http://example.com/i.png"（URL 形态）：
+                    铁律是"图标只认卷内路径、绝不联网取图"。★ 实现的**分支顺序**决定实际 reason：
+                    user/store/st_img.c:631 的 `icon[0] != '/'`（系统图标名分支）排在 st_img.c:637
+                    的 `"://"` 之前，所以这里打的是 `reason=name-missing why=not-in-table`，
+                    **不是** `reason=url`（url 分支只对"以 '/' 开头且含 '://'"的畸形路径可达）。
+                    测试侧 d1 接受 {url, name-missing} 两个词，并把真正在乎的两件事单独判死：
+                    该包不许 `decode ok`、req.jsonl 里不许出现任何 `.png` 请求（= 没联网取图）。
 
 用法
     py -3 tools/mk_icon_fixture.py --out build64/iconfix
@@ -93,13 +111,25 @@ PATTERNS = [
 #     期望 `[STORE] icon decode ok … path=pack:apps/terminal@48.png w=48 h=48 kind=sysname`。
 #     "名字不在表里"才是回退，由 none（icon = "no-such-icon"）负责：
 #     `[STORE] icon fallback … reason=name-missing why=not-in-table`。
-#   每条负向条目在 manifest 里带 expect 字段（fallback / sysname-decode），测试侧按它分流。
+#   每条负向条目在 manifest 里带 expect 字段（fallback / sysname-decode / decode-ok），测试侧按它分流。
+#   ★ 第 6 条（icon-z-swap）是**反向对照**，不是回退：它必须 decode 成功，见文件头那段说明。
+#   ★ 第 7 条（icon-z-url）是 URL 形态：实际 reason 由 st_img.c 的分支顺序决定（见文件头注释），
+#     测试侧接受 {url, name-missing}。
 NEGATIVES = [
     ("icon-z-badpng",  "badpng",  "/usr/share/icon-z-badpng/icon.png", "badpng"),
     ("icon-z-dotdot",  "dotdot",  "/usr/share/icon-z-dotdot/../../../etc/passwd", None),
     ("icon-z-sysnm",   "sysname", "terminal", None),
     ("icon-z-gone",    "gone",    "/usr/share/icon-z-gone/icon.png", "goodpng"),
     ("icon-z-none",    "none",    "no-such-icon", None),
+    # ★ 反向对照：自己一个卷内路径，但 files[] 里放的是 icon-a-red 的 PNG 拷贝（同一份字节）。
+    ("icon-z-swap",    "swap",    "/usr/share/icon-z-swap/icon.png", "swappng"),
+    # ★ URL 形态：manifest.icon 是 http:// 起头。铁律是"图标只认卷内路径、绝不联网取图"。
+    #   实测（静态复核）实现的**分支顺序**决定它落到哪里：user/store/st_img.c:631 的
+    #   `icon[0] != '/'`（系统图标名分支）排在 st_img.c:637 的 `"://"`（url 分支）之前，所以
+    #   `http://…` 打的是 reason=name-missing why=not-in-table，**不是** reason=url
+    #   （reason=url 只对"以 '/' 开头且含 '://'"的畸形路径可达）。测试侧接受 {url, name-missing}
+    #   这两个词，并把"不联网、不假成功"另外单独判（req.jsonl 里不许有 .png 请求 + 该包不许 decode ok）。
+    ("icon-z-url",     "url",     "http://example.com/i.png", None),
 ]
 
 
@@ -245,12 +275,19 @@ def write_fixture(out_dir, negatives=False, build=False, quiet=False):
         if not quiet:
             print("%s badpng=%s bytes=%d（真 PNG 前 60 B，故意截断）"
                   % (TAG, os.path.basename(bad_path), len(head)))
+        # 「同一份字节、另一个卷内路径」用的源：icon-a-red 的 PNG（反向对照 icon-z-swap 用）
+        red_png = good[PATTERNS[0][1]]
+        with open(red_png, "rb") as f:
+            red_sha = hashlib.sha256(f.read()).hexdigest()
         for name, kind, icon, file_kind in NEGATIVES:
             files = []
             if file_kind == "badpng":
                 files.append(_icon_file(name, bad_path, "usr/share/%s/icon.png" % name))
             elif file_kind == "goodpng":
                 files.append(_icon_file(name, src_png, "usr/share/%s/icon.png" % name))
+            elif file_kind == "swappng":
+                # ★ 反向对照：卷内路径是**这个包自己的**，字节却是 icon-a-red 的 PNG 拷贝。
+                files.append(_icon_file(name, red_png, "usr/share/%s/icon.png" % name))
             files.append(_readme_file(name))
             summary = "图标夹具·负向 %s" % kind
             spec = _spec_one(name, summary, "负向 %s" % kind, icon, files)
@@ -259,14 +296,26 @@ def write_fixture(out_dir, negatives=False, build=False, quiet=False):
             # ★ v0.14.2：sysname 形态不再是"回退" —— 名字形态现在会真的去解 /etc/iconpack.bin，
             #   所以 manifest 里显式登记本条夹具的**期望结论**，测试侧直接按它分流判据：
             #     expect="sysname-decode" -> 正向（decode ok + kind=sysname）
+            #     expect="decode-ok"      -> 正向（decode ok；swap = 同字节异路径反向对照）
             #     expect="fallback"       -> 回退（icon fallback + 不许 decode ok）
-            expect = "sysname-decode" if kind == "sysname" else "fallback"
-            manifest["negatives"].append({"name": name, "kind": kind, "icon": icon,
-                                          "expect": expect,
-                                          "spec": spec_path, "summary": summary})
+            if kind == "sysname":
+                expect = "sysname-decode"
+            elif kind == "swap":
+                expect = "decode-ok"
+            else:
+                expect = "fallback"
+            ent = {"name": name, "kind": kind, "icon": icon,
+                   "expect": expect, "spec": spec_path, "summary": summary}
+            if kind == "swap":
+                # 把"我到底塞了谁的字节"登记进来（测试侧会**独立**拿夹具 PNG 的 sha256 再核一次，
+                # 不只信这个字段 —— 自证字段不能当证据）。
+                ent["same_bytes_as"] = PATTERNS[0][1]
+                ent["same_bytes_sha256"] = red_sha
+                ent["vol_icon"] = "usr/share/%s/icon.png" % name
+            manifest["negatives"].append(ent)
             manifest["specs"].append(spec_path)
             if not quiet:
-                print("%s neg=%s kind=%s icon=%s expect=%s（回退/系统名判据用）"
+                print("%s neg=%s kind=%s icon=%s expect=%s（回退/系统名/反向对照判据用）"
                       % (TAG, name, kind, icon, expect))
 
     man_path = os.path.join(out_dir, "manifest.json")
@@ -408,9 +457,9 @@ def self_test():
            all(any(f["path"] == "usr/share/%s/icon.png" % n for f in
                    json.load(open(p, encoding="utf-8"))["packages"][0]["files"])
                for p, n in zip(man["specs"][:3], names)))
-        ck("负向/系统名夹具 5 个（badpng/dotdot/sysname/gone/none）",
+        ck("负向/系统名/反向对照夹具 7 个（badpng/dotdot/sysname/gone/none/swap/url）",
            [n["kind"] for n in man["negatives"]]
-           == ["badpng", "dotdot", "sysname", "gone", "none"],
+           == ["badpng", "dotdot", "sysname", "gone", "none", "swap", "url"],
            str([n["kind"] for n in man["negatives"]]))
         ck("dotdot 的 icon 真的含 `..`、sysname 的 icon 真的不是绝对路径（= 名字形态）",
            ".." in man["negatives"][1]["icon"] and not man["negatives"][2]["icon"].startswith("/"),
@@ -419,10 +468,31 @@ def self_test():
            man["negatives"][4]["icon"] == "no-such-icon"
            and not man["negatives"][4]["icon"].startswith("/"),
            man["negatives"][4]["icon"])
-        ck("expect 标记：只有 sysname 是正向解码（其余 4 个走回退）",
+        ck("expect 标记：sysname 与 swap 是正向解码（其余 5 个走回退）",
            [n["expect"] for n in man["negatives"]]
-           == ["fallback", "fallback", "sysname-decode", "fallback", "fallback"],
+           == ["fallback", "fallback", "sysname-decode", "fallback", "fallback",
+               "decode-ok", "fallback"],
            str([(n["name"], n["expect"]) for n in man["negatives"]]))
+        ck("url：manifest.icon 是 http:// 起头（URL 形态；实际 reason 见文件头，测试侧接受 {url,name-missing}）",
+           man["negatives"][6]["icon"].startswith("http://")
+           and man["negatives"][6]["expect"] == "fallback",
+           man["negatives"][6]["icon"])
+        # ★ 反向对照（icon-z-swap）：卷内路径是自己的、字节是 icon-a-red 的
+        swap = man["negatives"][5]
+        sw_spec = json.load(open(swap["spec"], encoding="utf-8"))["packages"][0]
+        sw_file = [f for f in sw_spec["files"] if f["path"].endswith("/icon.png")]
+        ck("swap：manifest.icon 与 files[] 用的是**自己**的卷内路径（不是 icon-a-red 的）",
+           swap["icon"] == "/usr/share/icon-z-swap/icon.png"
+           and len(sw_file) == 1
+           and sw_file[0]["path"] == "usr/share/icon-z-swap/icon.png"
+           and sw_file[0]["path"] != "usr/share/icon-a-red/icon.png",
+           "%s / %s" % (swap["icon"], [f["path"] for f in sw_file]))
+        ck("swap：files[] 的 src 就是 icon-a-red 的 PNG（src 字节的 sha256 逐字等于那张图）",
+           bool(sw_file) and hashlib.sha256(open(sw_file[0]["src"], "rb").read()).hexdigest()
+           == man["pngs"][0]["sha256"] == swap["same_bytes_sha256"],
+           "%s vs %s" % (swap["same_bytes_sha256"][:16], man["pngs"][0]["sha256"][:16]))
+        ck("swap：same_bytes_as 指向 icon-a-red（自证字段，测试侧还会独立再核一次）",
+           swap.get("same_bytes_as") == "icon-a-red", str(swap.get("same_bytes_as")))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -439,7 +509,7 @@ def main(argv=None):
                                 description="造 3 张互不相同的真 PNG 图标 + spec + 清单（纯标准库）")
     ap.add_argument("--out", metavar="DIR", default=None, help="输出目录")
     ap.add_argument("--negatives", action="store_true",
-                    help="连 5 个负向/系统名夹具一起造（4 个回退 + 1 个系统图标名正向）")
+                    help="连 7 个负向/系统名/反向对照夹具一起造（5 个回退 + 系统图标名正向 + 同字节异路径对照）")
     ap.add_argument("--build", action="store_true", help="连 .vpm + Packages 一起出（调 vpm_build/vpm_repo）")
     ap.add_argument("--size", type=int, default=64, help="PNG 边长（默认 64，契约值别改）")
     ap.add_argument("-q", "--quiet", action="store_true")

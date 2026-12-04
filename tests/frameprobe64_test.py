@@ -80,6 +80,14 @@ DISK = os.path.join(ROOT, "build64", "sysdisk.img")
 FAIL_MARK = "[TASK64] frameprobe FAIL"
 HALT_MARK = "frameprobe FAIL -> halt"
 PANIC_MARK = "[PANIC64] stop="
+# ★ v0.14.3 任务 3：KPTI 白名单命中标记（判据"救过一次"的唯一证据）。
+#   注意这段文本里没有多余空格：task64.cpp 打的是
+#   `[TASK64] frameprobe allow=1 reason=kpti-shared-area rip=0x… area=0x…`
+ALLOW_MARK = "[TASK64] frameprobe allow=1"
+#   ★ 为什么要单独一个标记（任务 3 的教训）：脚本原先只认 FAIL/HALT，所以就算内核真的走了白名单
+#     打了那一行，统计器也**看不见** —— 那会把"已确证"与"未复现"混成同一个结论。
+#     现在它是"一等公民"：出现即记账 + 保留整份串口 + 写进 summary 的 allows[]。
+ICCOUNT = 0          # -icount shift（0 = 不加，见 start_vm 里的说明）
 
 # KPTI 共享入口区（kernel/kpti.h: KPTI64_BASE = 6 GiB；kernel/kpti_blob64.asm 是 4 页 = 0x4000）
 KPTI_BASE = 0x0000000180000000
@@ -179,6 +187,23 @@ def start_vm(qemu, img, serial, port):
             "-serial", "file:%s" % q(serial),
             "-monitor", "telnet:127.0.0.1:%d,server,nowait" % port,
             "-no-reboot"]
+    # ★ v0.14.3 任务 3：可选的 `-icount shift=N,align=on,sleep=off`。
+    #   为什么要它：KPTI 白名单那条路径要求"内核帧 rip 落在共享区里"，而共享区里只有
+    #   syscall 出口窗口（kpti_blob64.asm 的 sti…cli 之间）IF=1，被 PIT 打断才可能采样到。
+    #   真实时间下每 tick 覆盖 ~40 万条指令，打中 ~30–60 ns 的窗口 ≈ 1e-5/次；
+    #   icount 把"每条指令 = 2^shift ns"之后，每 tick 覆盖的指令数按 2^shift 减少，命中率同比上升。
+    #   sleep=off 才不会让虚拟时钟被宿主 realtime 拖回去；align=on 保证每 TB 边界可比。
+    # ★ v0.14.3 任务 3：可选的 `-icount shift=N,align=on`。
+    #   为什么要它：KPTI 白名单那条路径要求"内核帧 rip 落在共享区里"，而共享区里只有
+    #   syscall 出口窗口（kpti_blob64.asm 的 sti…cli 之间）IF=1，被 PIT 打断才可能采样到。
+    #   真实时间下每 tick 覆盖 ~40 万条指令，打中 ~30–60 ns 的窗口 ≈ 1e-5/次；
+    #   icount 把"每条指令 = 2^shift ns"之后，每 tick 覆盖的指令数按 2^shift 减少，命中率同比上升。
+    #   ★ 踩坑：`align=on` 与 `sleep=off` 在 QEMU 里是**互斥**的
+    #     （`-icount shift=5,align=on,sleep=off` → "align=on and sleep=off are incompatible"，QEMU 直接退出），
+    #     第一版就是被这个组合害得"1 秒就退出、desktop=0"。用 align=on（确定性投递边界）。
+    #   默认 0 = 不加（与历史统计口径逐字一致，不改变既有结论）。
+    if ICCOUNT > 0:
+        args += ["-icount", "shift=%d,align=on" % ICCOUNT]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(240):
         if proc.poll() is not None:
@@ -215,7 +240,7 @@ def run_once(idx, qemu, args, logdir, workdir):
     rec = {"run": idx, "serial": serial, "disk": img,
            "fail": False, "ready": False, "login": False, "panic": False,
            "halted": False, "kpti_on": None, "note": "", "fail_detail": None,
-           "secs": 0.0}
+           "allow": False, "allow_lines": [], "secs": 0.0}
     proc = None
     t0 = time.time()
     try:
@@ -251,6 +276,10 @@ def run_once(idx, qemu, args, logdir, workdir):
         rec["kpti_on"] = ("kpti=1" in lg) or ("[KPTI64] init ok" in lg)
         rec["panic"] = PANIC_MARK in lg
         rec["halted"] = HALT_MARK in lg
+        # ★ v0.14.3 任务 3：允许路径命中（判据"救过一次"的唯一证据）——与 FAIL 平权记账
+        rec["allow"] = ALLOW_MARK in lg
+        if rec["allow"]:
+            rec["allow_lines"] = [l.strip() for l in lg.splitlines() if ALLOW_MARK in l]
         det = parse_fail(lg)
         if det:
             rec["fail"] = True
@@ -267,6 +296,9 @@ def run_once(idx, qemu, args, logdir, workdir):
         rec["note"] = "never reached desktop (no frameprobe FAIL in serial)"
     else:
         rec["note"] = "frameprobe FAIL text without halt marker"
+    # ★ 允许路径命中优先记账（它不是失败，但也绝不是"clean"——这正是本轮的教训）
+    if rec["allow"]:
+        rec["note"] = rec["note"] + " + ALLOW"
     return rec
 
 
@@ -280,6 +312,12 @@ def report(rec):
              rec["note"], rec["secs"]), flush=True)
     if rec["kpti_on"] is not None:
         print("    kpti=%d" % (1 if rec["kpti_on"] else 0), flush=True)
+    # ★ v0.14.3 任务 3：允许路径命中就把它整行打出来（这是"判据救过一次"的唯一证据）
+    if rec.get("allow"):
+        print("    ALLOW=1（KPTI 白名单命中，判据救过一次）:", flush=True)
+        for line in rec.get("allow_lines", []):
+            print("      " + line, flush=True)
+        print("    serial: %s" % rec["serial"], flush=True)
     if not d:
         return
     for line in d["lines"]:
@@ -311,7 +349,9 @@ def write_json(path, summary, runs):
     doc["runs_detail"] = []
     for r in runs:
         row = {k: r[k] for k in ("run", "fail", "ready", "login", "panic", "halted",
-                                 "kpti_on", "note", "secs")}
+                                 "kpti_on", "note", "secs", "allow")}
+        if r.get("allow"):
+            row["allow_lines"] = r.get("allow_lines", [])
         row["serial"] = r["serial"] if os.path.exists(r["serial"]) else None   # --keep 时也记账
         if r["fail_detail"]:
             row["fail_fields"] = r["fail_detail"]["fields"]
@@ -332,7 +372,13 @@ def main():
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--login-timeout", type=int, default=300)
     ap.add_argument("--scratch", default=None)
+    # ★ v0.14.3 任务 3：`--icount N` 给 QEMU 加 `-icount shift=N,align=on,sleep=off`。
+    #   理由见 start_vm 的注释：把"每 tick 覆盖的指令数"按 2^N 缩小，放大命中 KPTI 共享区
+    #   出口窗口的概率。默认 0 = 不加（与历史统计口径完全一致）。
+    ap.add_argument("--icount", type=int, default=0)
     args = ap.parse_args()
+    global ICCOUNT
+    ICCOUNT = max(0, args.icount)          # ★ v0.14.3：start_vm 读它决定要不要加 -icount
     if args.runs < 1:
         sys.stderr.write("--runs 必须 >= 1\n")
         return 2
@@ -366,6 +412,7 @@ def main():
                "disk": DISK, "qemu": qemu,
                "started": time.strftime("%Y-%m-%d %H:%M:%S"),
                "runs_planned": args.runs,
+               "icount_shift": ICCOUNT,
                "baseline_qemu_procs": base_procs}
     for i in range(1, args.runs + 1):
         left = qemu_procs()
@@ -398,6 +445,9 @@ def main():
                         "rate": (float(fails) / len(runs)) if runs else 0.0,
                         "desktop_fail": sum(1 for r in runs if not r["ready"]),
                         "hits": [r["run"] for r in runs if r["fail"]],
+                        # ★ v0.14.3 任务 3：允许路径命中的 run 号与整行（空 = 未复现）
+                        "allows": [r["run"] for r in runs if r.get("allow")],
+                        "allow_lines": [l for r in runs for l in r.get("allow_lines", [])],
                         "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
         write_json(jsonpath, summary, runs)
 
@@ -405,8 +455,17 @@ def main():
     ready = sum(1 for r in runs if r["ready"])
     rate = (float(fails) / len(runs)) if runs else 0.0
     kpti = [r for r in runs if r["fail"] and r["fail_detail"] and r["fail_detail"]["rip_in_kpti"]]
-    print("\n[FRAMEPROBE] runs=%d fails=%d rate=%.3f desktop=%d desktop_fail=%d"
-          % (len(runs), fails, rate, ready, len(runs) - ready))
+    nallow = sum(1 for r in runs if r.get("allow"))
+    print("\n[FRAMEPROBE] runs=%d fails=%d rate=%.3f desktop=%d desktop_fail=%d icount=%d allow_hits=%d"
+          % (len(runs), fails, rate, ready, len(runs) - ready, ICCOUNT, nallow))
+    if nallow:
+        print("[FRAMEPROBE] ★ KPTI 白名单命中 %d 次（判据救过一次已确证）：" % nallow)
+        for r in runs:
+            if r.get("allow"):
+                for line in r.get("allow_lines", []):
+                    print("    run#%02d  %s" % (r["run"], line))
+    else:
+        print("[FRAMEPROBE] KPTI 白名单 allow=1 **未命中**（本轮未复现允许路径，风险保留）")
     if fails:
         print("[FRAMEPROBE] 命中的 run：%s"
               % ", ".join("#%02d(code=%s where=%s rip=%s)"
