@@ -173,6 +173,9 @@ Select-String -Path build64.sh -Pattern '^VIMTUOS_VERSION='            # 期望�
 * **交叉边界（不得互相抵扣）**："浏览器 16.3 s 慢"的真因是 **PIO 逐扇区 DRQ 握手读盘**；
   与"浏览器有『正在启动中』但不弹窗"是**两件不同的事**（前者 I/O 带宽，后者窗口/焦点/事件链路）。
 * 浏览器现代化主线（JS 引擎 / Duktape / XHR / CORS / 存储 / nsgenbind）**仍未下发、仍未开工**。
+  > **2026-12-04 更新（本行以上是当时的事实，不改写历史）**：主线已下发并开工，
+  > P-1 闸门（nsgenbind）+ M0（引擎活着）已收口，见 [HANDOVER_v0142_browser_m0.md](HANDOVER_v0142_browser_m0.md)，
+  > 提交 `cfec9b8d`；M1/M2/M3 仍未开工。
 * 本批次遗留（按优先级）：① 读盘 DMA（P0）；② `store_min64_test` 实机拖拽 + 那两条像素异常定性（P1）；
   ③ `frameprobe allow=1` 复现（P1）；④ 旧账：`.deb` 仅 gzip、索引签名、dpkg pre/postinst、D8、
   软件库联动、`vpi_diff` 不含 icon、`st_db` v1 读页非零拷贝。
