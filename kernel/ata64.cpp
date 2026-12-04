@@ -435,6 +435,185 @@ bool ata64_identify(int drive, DiskInfo* out) {
 static const uint32_t ATA64_PIO_MAX_SECTORS = 128;
 static const int      ATA64_PIO_RETRY       = 3;
 
+// ==================== ★ v0.14.2：PIO 时间分解（判据用，勿删）====================
+// 为什么必须这个打点：上一轮只测到"157 次 16 KiB 读 ≈ 103 ms/次 ≈ 160 KB/s"，
+//   但**不知道**这 103 ms 花在 (1) 等设备 DRQ 的延迟、(2) rep insw 的端口搬运、
+//   还是 (3) 每条命令的固定开销。三者对应三种完全不同的改法
+//   （加大批次 / 多扇区命令 / 上 DMA），猜错就是白改一轮。
+//   这里按扇区把时间切成 drq 与 data 两段累计，每 2048 扇区（1 MiB）打一行。
+//   ★ 只读计数与 rdtsc，不改任何判定逻辑；关掉它不会让读写行为有一丝变化。
+static uint64_t g_ata_pio_cyc_drq, g_ata_pio_cyc_data;
+static uint64_t g_ata_pio_sectors, g_ata_pio_cmds, g_ata_pio_polls;
+static uint64_t g_ata_pio_next_mark = 2048;
+static inline uint64_t ata_rdtsc64(void) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+static uint8_t  ata64_multi_reason64 = 1;     // 自校验失败原因（1 too-small / 2 setmulti / 3 read-multi / 4 read-pio / 5 mismatch）
+static bool ata_pio_read_once(int drive, uint32_t lba, uint32_t count, void* buf);   // 前向声明（自校验要用）
+static void ata_pio_stat64(void) {
+    if (g_ata_pio_sectors < g_ata_pio_next_mark) return;
+    g_ata_pio_next_mark += 2048;
+    dbg64_line_begin64();
+    dbg64_str("[ATA64] pio stat cmds=");
+    dbg64_dec(g_ata_pio_cmds);
+    dbg64_str(" sectors=");
+    dbg64_dec(g_ata_pio_sectors);
+    dbg64_str(" drq_cyc=");
+    dbg64_dec(g_ata_pio_cyc_drq);
+    dbg64_str(" data_cyc=");
+    dbg64_dec(g_ata_pio_cyc_data);
+    dbg64_str(" polls=");
+    dbg64_dec(g_ata_pio_polls);
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+// ==================== ★ v0.14.2：READ MULTIPLE（0xC4 + SET MULTIPLE 0xC6）====================
+// 为什么改这里（有实测依据，不是猜）：
+//   [ATA64] pio stat 的分解显示，PIO 读的时间 **92.6% 花在等 DRQ**（drq_cyc 45.49e9 vs
+//   data_cyc 3.62e9），也就是"每 512 B 一次的设备握手"，端口搬运只占 7.4%。
+//   把批大小从 32 扇区加到 128 扇区（vfs64）反而更慢（copy_ms 16125 -> 17814/18433），
+//   证明**命令条数不是瓶颈、每扇区握手才是**。ATA 的标准解法是 READ MULTIPLE：
+//   SET MULTIPLE MODE 告诉盘"每次 DRQ 交 N 个扇区"，READ MULTIPLE 之后 DRQ 次数变成
+//   扇区数 / N。N=32 时浏览器装载（5,648 扇区）的握手从 5,648 次降到 177 次。
+// 安全设计（这条路径读的是**引导盘**，所以必须能自己失败、自己退回去）：
+//   ① 每块盘第一次读时做一次**自校验**：同一段 LBA 先用 READ MULTIPLE 读到 A、再用经典
+//      READ SECTORS 读到 B，memcmp 全等才启用；不等/命令错/没 DRQ -> 该盘永久退回经典 PIO
+//      （状态 2），并行打点 `[ATA64] multi off …`，行为与改动前逐字节相同。
+//   ② 只影响**读**；写路径（ata_pio_write_once）一个字节都没动 —— SET MULTIPLE 只作用于
+//      READ MULTIPLE 命令，不影响 READ/WRITE SECTORS 的语义。
+//   ③ 打点 `[ATA64] multi on drive= block= verify=ok cyc=…` / `multi off drive= reason=`。
+#define ATA64_MULTI_SECTORS 32u
+static uint8_t g_ata_multi_state[4];                       // 0=未试 1=已启用 2=不可用
+static uint8_t g_ata_multi_a64[ATA64_MULTI_SECTORS * 512u]; // 自校验：READ MULTIPLE 目标
+static uint8_t g_ata_multi_b64[ATA64_MULTI_SECTORS * 512u]; // 自校验：经典 PIO 目标
+
+// DRQ 等待 + 数据搬运（两种模式共用）：blk=1 = 经典 PIO（每扇区一次握手），
+// blk=N = READ MULTIPLE（每 N 扇区一次握手）。第一个块仍走 IRQ 路径（命令完成中断）。
+static bool ata_pio_blocks64(int drive, uint32_t count, uint32_t blk, void* buf) {
+    const uint16_t io = base_port(drive);
+    uint16_t* p = (uint16_t*)buf;
+    int first = 1;
+    for (uint32_t done = 0; done < count; ) {
+        uint32_t n = count - done;
+        if (n > blk) n = blk;
+        const uint64_t t0 = ata_rdtsc64();
+        const bool drq_ok = first ? ata_wait_drq_irq(drive) : ata_wait_drq(drive);
+        const uint64_t t1 = ata_rdtsc64();
+        g_ata_pio_cyc_drq += (t1 - t0);
+        g_ata_pio_polls   += ata64_dbg_polls;
+        first = 0;
+        if (!drq_ok) {
+            ata64_dbg_err = inb((uint16_t)(io + 1));
+            return false;
+        }
+        /* 一条 rep insw 搬完 n 个扇区（经典 PIO 时 n 恒为 1） */
+        ata_pio_read64(io, p, n * 256u);
+        g_ata_pio_cyc_data += ata_rdtsc64() - t1;
+        p += n * 256u;
+        done += n;
+    }
+    return true;
+}
+
+// SET MULTIPLE MODE：告诉盘每次 DRQ 交 block 个扇区（对 READ MULTIPLE 生效）
+static bool ata_pio_setmulti(int drive, uint32_t block) {
+    const uint16_t io = base_port(drive);
+    outb((uint16_t)(io + 6), (uint8_t)drive_select(drive));
+    ata_delay(drive);
+    if (!ata_wait_ready(drive)) return false;
+    outb((uint16_t)(io + 1), 0);
+    outb((uint16_t)(io + 2), (uint8_t)block);              // 扇区数寄存器 = 块大小
+    outb((uint16_t)(io + 3), 0);
+    outb((uint16_t)(io + 4), 0);
+    outb((uint16_t)(io + 5), 0);
+    outb((uint16_t)(io + 7), 0xC6);                        // SET MULTIPLE MODE
+    // ★ 本轮踩坑：第一版在这里调 ata_wait_done_irq()（等"完成中断 + BSY=0 + DRQ=0"），
+    //   结果 QEMU 上这条无数据命令被**判成失败**（串口只有 `multi off reason=setmulti`）。
+    //   无数据命令本来就该只等 BSY=0；DRQ/中断语义不适用。改成轮询 + 读错误寄存器。
+    if (!ata_wait_ready(drive)) return false;
+    const uint8_t err = inb((uint16_t)(io + 1));
+    ata64_dbg_err = err;
+    ata64_dbg_st[7] = inb((uint16_t)(io + 7));
+    if (err & 0x04) return false;                          // ABRT（设备不支持/参数错）
+    if (ata64_dbg_st[7] & 0x01) return false;              // ERR
+    return true;
+}
+
+// 一条 READ MULTIPLE 命令的完整执行（发命令 + 搬数据 + 收尾），供自校验使用
+static bool ata_pio_multi_read64(int drive, uint32_t lba, uint32_t count, void* buf) {
+    const uint16_t io = base_port(drive);
+    outb((uint16_t)(io + 6), (uint8_t)(drive_select(drive) | ((lba >> 24) & 0x0F)));
+    ata_delay(drive);
+    if (!ata_wait_ready(drive)) return false;
+    outb((uint16_t)(io + 1), 0);
+    outb((uint16_t)(io + 2), (uint8_t)count);
+    outb((uint16_t)(io + 3), (uint8_t)(lba & 0xFF));
+    outb((uint16_t)(io + 4), (uint8_t)((lba >> 8) & 0xFF));
+    outb((uint16_t)(io + 5), (uint8_t)((lba >> 16) & 0xFF));
+    ata64_irq_arm(drive);
+    outb((uint16_t)(io + 7), 0xC4);                        // READ MULTIPLE
+    for (int i = 0; i < 8; i++) {                          // 与 READ 同款：采 8 次状态
+        ata64_dbg_st[i] = inb((uint16_t)(io + 7));
+        for (volatile int k = 0; k < 2000; k++) { }
+    }
+    {   // 命令错（ABRT=0x04）与 ERR 位都要拦：QEMU 上不支持的命令只置 ABRT
+        const uint8_t merr = inb((uint16_t)(io + 1));
+        ata64_dbg_err = merr;
+        if ((merr & 0x04) || (ata64_dbg_st[7] & 0x01)) return false;
+    }
+    if (!ata_pio_blocks64(drive, count, ATA64_MULTI_SECTORS, buf)) return false;
+    return ata_wait_done_irq(drive);
+}
+
+// 单个驱动器的自校验：同一段 LBA 两种命令读，逐字节相等才启用。返回 1 = 可用。
+static int ata_multi_probe64(int drive, uint32_t lba, uint32_t count) {
+    uint32_t n = count;
+    if (n < 2) { ata64_multi_reason64 = 1; return 0; }     // 1 = too-small
+    if (n > ATA64_MULTI_SECTORS) n = ATA64_MULTI_SECTORS;
+    const uint64_t t0 = ata_rdtsc64();
+    if (!ata_pio_setmulti(drive, ATA64_MULTI_SECTORS)) { ata64_multi_reason64 = 2; return 0; }
+    if (!ata_pio_multi_read64(drive, lba, n, g_ata_multi_a64)) { ata64_multi_reason64 = 3; return 0; }
+    if (!ata_pio_read_once(drive, lba, n, g_ata_multi_b64))     { ata64_multi_reason64 = 4; return 0; }
+    const uint32_t bytes = n * 512u;
+    for (uint32_t i = 0; i < bytes; i++) {
+        if (g_ata_multi_a64[i] != g_ata_multi_b64[i]) { ata64_multi_reason64 = 5; return 0; }
+    }
+    const uint64_t t1 = ata_rdtsc64();
+    dbg64_line_begin64();
+    dbg64_str("[ATA64] multi on drive=");
+    dbg64_dec((uint64_t)(uint32_t)drive);
+    dbg64_str(" block=");
+    dbg64_dec(ATA64_MULTI_SECTORS);
+    dbg64_str(" verify=ok n=");
+    dbg64_dec(n);
+    dbg64_str(" cyc=");
+    dbg64_dec(t1 - t0);
+    dbg64_nl();
+    dbg64_line_end64();
+    return 1;
+}
+
+static void ata_multi_off_log64(int drive) {
+    dbg64_line_begin64();
+    dbg64_str("[ATA64] multi off drive=");
+    dbg64_dec((uint64_t)(uint32_t)drive);
+    dbg64_str(" reason=");
+    dbg64_str(ata64_multi_reason64 == 1 ? "too-small"
+             : ata64_multi_reason64 == 2 ? "setmulti"
+             : ata64_multi_reason64 == 3 ? "read-multi"
+             : ata64_multi_reason64 == 4 ? "read-pio"
+             : "mismatch");
+    dbg64_str(" err=");
+    dbg64_dec((uint64_t)(uint32_t)ata64_dbg_err);
+    dbg64_str(" st7=");
+    dbg64_dec((uint64_t)(uint32_t)(uint8_t)ata64_dbg_st[7]);
+    dbg64_str(" -> classic-pio");
+    dbg64_nl();
+    dbg64_line_end64();
+}
 // ---------------- READ（单条 PATA PIO 命令；count 1..128）----------------
 // ★ 不变量：本函数只允许 1..128 —— 由 ata64_read 的分块循环保证（见上面的总说明）。
 static bool ata_pio_read_once(int drive, uint32_t lba, uint32_t count, void* buf) {
@@ -452,7 +631,10 @@ static bool ata_pio_read_once(int drive, uint32_t lba, uint32_t count, void* buf
     outb((uint16_t)(io + 4), (uint8_t)((lba >> 8) & 0xFF));
     outb((uint16_t)(io + 5), (uint8_t)((lba >> 16) & 0xFF));
     ata64_irq_arm(drive);                              // 清完成标志（避免 stale IRQ 误判）
-    outb((uint16_t)(io + 7), 0x20);                    // READ SECTORS
+    // ★ v0.14.2：这块盘自校验通过 READ MULTIPLE 时用 0xC4（每 32 扇区一次 DRQ），
+    //   否则 0x20 经典 READ SECTORS（每扇区一次 DRQ）—— 两者都走下面同一个块循环。
+    const bool use_multi = (drive >= 0 && drive < 4 && g_ata_multi_state[drive] == 1);
+    outb((uint16_t)(io + 7), use_multi ? 0xC4 : 0x20);  // READ MULTIPLE / READ SECTORS
 
     // 诊断：命令发出后立刻采 8 次状态，看设备到底进了哪个状态
     // （0x80=BSY, 0x40=RDY, 0x20=DF, 0x08=DRQ, 0x01=ERR）
@@ -462,20 +644,11 @@ static bool ata_pio_read_once(int drive, uint32_t lba, uint32_t count, void* buf
     }
     ata64_dbg_err = inb((uint16_t)(io + 1));           // 错误寄存器
 
-    uint16_t* p = (uint16_t*)buf;
-    for (uint32_t s = 0; s < count; s++) {
-        // ★ v0.7.9：第一个扇区等命令完成（IRQ），后续扇区只等 DRQ（微秒级自旋）
-        // ★ v0.12.12：**实测结论 = 保留 IRQ 路径**。改成纯轮询（ata_wait_drq）2,000,000 次上限）
-        //   反而更慢（load_ms 17936 -> 20948，copy_cyc 33.2e9 -> 40.3e9）：这条 PIO 路径**每个扇区都需要 IRQ 握手**，纯轮询拿不到 DRQ 只会空转。
-        const bool drq_ok = (s == 0) ? ata_wait_drq_irq(drive) : ata_wait_drq(drive);
-        if (!drq_ok) {
-            ata64_dbg_err = inb((uint16_t)(io + 1));
-            return false;
-        }
-        /* ★ v0.12.14：一条 rep insw 搬完一个扇区（原来 256 次 inw） */
-        ata_pio_read64(io, p, 256);
-        p += 256;
-    }
+    // ★ v0.14.2：等待 + 搬运都挪进 ata_pio_blocks64（blk=1 时与改动前逐字节等价）
+    if (!ata_pio_blocks64(drive, count, use_multi ? ATA64_MULTI_SECTORS : 1u, buf)) return false;
+    g_ata_pio_cmds++;
+    g_ata_pio_sectors += count;
+    ata_pio_stat64();
 
     // 读命令收尾：等完成中断（BSY=0 且 DRQ=0）再返回 —— 不把"完成 IRQ"留给下一条命令。
     // 否则两条命令的中断会被"完成标志只有一个"折叠成一次，白等一个超时窗口（实测踩过）。
@@ -522,6 +695,16 @@ bool ata64_read(int drive, uint32_t lba, uint32_t count, void* buf) {
     if (drive >= ATA64_AHCI_BASE) return ahci64_read64(drive - ATA64_AHCI_BASE, lba, count, buf);
     if (drive < 0 || drive > 3) { ata_read_note64("SKIP-drive-gap", drive, lba, count); return false; }
     if (count == 0) return true;
+    // ★ v0.14.2：每块盘**第一次"够大"的读**时做一次 READ MULTIPLE 自校验（同一段 LBA 两种命令对拍）。
+    //   失败就永久退回经典 PIO 并打点 —— 引导盘上这条路径必须能自己失败、自己退回。
+    //   ★ 踩坑（本轮实测）：第一版把"读太小（count<4）"也当成失败并锁死 state=2，
+    //     于是**引导期第一次读是 cnt=1 的超级块**，多扇区命令一次都没启用过
+    //     （串口只有 `[ATA64] multi off drive=0 reason=too-small`）。太小就**不判**、保持未试。
+    if (g_ata_multi_state[drive] == 0 && count >= 4) {
+        g_ata_multi_state[drive] = 2;                  // 安全默认：先当作不可用
+        if (ata_multi_probe64(drive, lba, count)) g_ata_multi_state[drive] = 1;
+        else ata_multi_off_log64(drive);
+    }
     uint8_t* p = (uint8_t*)buf;
     for (uint32_t done = 0; done < count; ) {
         uint32_t n = count - done;

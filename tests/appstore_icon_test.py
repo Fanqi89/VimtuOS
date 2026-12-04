@@ -18,6 +18,21 @@
             所以这一条同时证明"是这张图，而不是另一张/一处杂色"）；
          ③ 三张 40x40 区域两两不同（sha1 不同 + 平均通道差 > 8）。
          统计逐张打印：窗口偏移、distinct 色数、覆盖率、sha1。
+         ★ 历史实测（v0.14.1，同一夹具）：三张的覆盖率 0.922 / 两两通道差 137.47 / 114.64 /
+           88.04；阈值仍是"覆盖 >= 0.5、通道差 > 8"（不写死实测值，避免把噪声当契约）。
+
+  a'. **系统图标名真的解码内置图标包**（v0.14.2；判据编号 s1..s8）
+     `manifest.icon` 不以 '/' 开头（夹具里 = "terminal"）时，实现会按名字查表、读
+     `/etc/iconpack.bin`、取 kind=66/size=48 的 PNG 解码上色。判据分两半且互不依赖：
+       · 串口侧：`[STORE] iconpack open path=/etc/iconpack.bin bytes=38401 entries=96 ok=1`
+         恰好 1 次；该包 `icon decode ok … path=pack:apps/terminal@48.png w=48 h=48 … kind=sysname`；
+         且**没有**该包的 fallback 行（旧期望 sysname/not-abs 作废）。
+       · 宿主侧（**与被测实现解耦**）：用纯 struct/zlib 自己解析 build/iconpack.bin，取
+         kind=66 且 size=48 的唯一条目，断言该 blob 的 sha256 前 16 位**逐字等于**串口
+         decode ok 行里的 `sha256=`（同时 crc32/bytes 与条目表对得上）。这是"解的就是包里
+         那段字节"的硬证据 —— 同名文件 / 色块 / 别的档位都过不了。
+       · 像素：该卡片 40×40 覆盖度 > 0.05（不是纯色块、不是空白），且与三张真图标两两不同。
+         调色板来自宿主侧按实现公式算出的"期望图"（品牌色 + alpha 掩膜 + 最近邻 + 混底色）。
 
   b. **缓存生效**（A5）
      `[STORE] icon decode count=<n> frame=<n>` 的 (frame, count) 序列：count 不随帧数增长
@@ -29,9 +44,9 @@
      ★ 本夹具的包体放在**本地 file:// 仓库**（/opt/vpm/repo），所以连"用户点安装"那几步
        也不该出现任何包体 GET —— 判据取的是更强的那一版。
 
-  d. **四种失败回退**（A4）
-     badpng（截断 PNG）/ dotdot（`..` 越权）/ sysname（非绝对路径的图标名）/
-     gone（装好后 `vpm remove` 把图标文件删掉）：
+  d. **四种失败回退**（A4）+ **系统图标名正向**（a'）
+     badpng（截断 PNG）/ dotdot（`..` 越权）/ gone（装好后 `vpm remove` 把图标文件删掉）/
+     none（manifest.icon = "no-such-icon"，名字不在名字表里）：
      每种都出现 `[STORE] icon fallback name=<pkg> icon=<原文> reason=<…>`，且该包**没有**
      `icon decode ok`；不 PANIC、不 `[STORE] FAILED`、不白屏（仍画出卡片并走到 done）。
      ★ 例外且**有据**：`gone` 的判据是"文件删掉之后的结论是回退"（最后一次 fallback 晚于
@@ -51,7 +66,8 @@
 夹具（全部现场造，不入库）
     tools/mk_icon_fixture.py --negatives --build
         -> 3 张真 PNG（红白条纹 / 同心绿环 / 蓝底黄十字，64x64，互不相同）
-        -> 7 个包（3 真图标 + 4 失败回退）、repo/*.vpm + repo/Packages（Manifest-Icon 已透传）
+        -> 8 个包（3 真图标 + 1 系统图标名正向 terminal + 4 失败回退）、repo/*.vpm + repo/Packages
+           （Manifest-Icon 已透传）
         宿主 HTTP 源（10.0.2.2:<port>/native）：只有 Packages（4 条**不可安装**的假包），
         作用 = 让"刷新会真的发 HTTP 请求"这件事发生，从而 req.jsonl 的负向判据有意义。
 
@@ -67,10 +83,12 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -107,7 +125,7 @@ QEMU_CANDIDATES = [
 
 # 夹具卷扇区数：13000 x 512 = 6,656,000 B。
 #   预算：四份子集字库 1,165,352 + wm 44,720 + vpm 148,736 + store 127,976
-#         + 7 个 .vpm ~6 KB + Packages ~3.2 KB + lists/索引/首屏 shm 余量。
+#         + 8 个 .vpm ~7 KB + Packages ~3.2 KB + lists/索引/首屏 shm 余量。
 FIXTURE_SECTORS = 13000
 
 FONT_FILES = [
@@ -117,15 +135,16 @@ FONT_FILES = [
     ("font_fallback.ttf",    "/Fonts-open/unifont-14.0.01.ttf",        "0644"),
 ]
 
-# 每种失败允许的 reason 集合（方案 §A4 的取值词表）。
-# 宽紧有据：dotdot / open / old-index 三个词在方案里唯一；而"非绝对路径"这一形态在方案里
-# 同时有 sysname（当系统图标名处理）与 not-abs（拒绝）两种说法 —— 这一条两种都认，
-# 那是**方案内部**的两种写法，不是本脚本放宽判据。
+# 每种**回退**允许的 reason 集合（方案 §A4 的取值词表）。
+# ★ v0.14.2：非绝对路径的图标名（sysname 形态）不再回退 —— 名字形态现在真的去解内置图标包
+#   （正判据 = judge_round_a 的 s1..s8）；只有"名字不在名字表里"（kind=none）才是回退，
+#   且必须带 why=not-in-table（见 d1b）。这里把旧的 sysname/not-abs 两说删掉，不是放宽：
+#   那两说对应的是**旧行为**，现在这个形态有更强的判据（宿主侧 sha256 逐字对）。
 NEG_REASONS = {
     "badpng":  ("decode", "open"),
     "dotdot":  ("dotdot",),
-    "sysname": ("sysname", "not-abs"),
     "gone":    ("open",),
+    "none":    ("name-missing",),
 }
 V1_REASONS = ("old-index",)
 
@@ -324,6 +343,183 @@ def best_window(px, w, h, x0, y0, span, size, palette, step=4):
                 best = {"cov": cov, "dx": dx, "dy": dy, "pxs": pxs}
     return best
 
+# ---------------------------------------------------------------- 内置图标包（宿主侧独立解析）
+# ★ 判据必须与被测实现**解耦**：下面这段只用标准库（struct/zlib），按格式文档自己解析
+#   build/iconpack.bin（tools/make_iconpack.py 写出的同一份字节；build64.sh 用它 dd 进系统镜像，
+#   卷内同一份 = /etc/iconpack.bin），**不 import** user/ 下任何代码、也不复用商店的解码逻辑。
+#   格式（小端）：0 magic[8]="VIMTUI01" | 8 ver(u32=1) | 12 entries(u32) | 16 total_bytes(u32) |
+#   20 reserved | 24 起 entries×32 B：kind@0 size@4 off@8 len@12 crc32@16 flags@20 w@24 h@28
+#   （off 相对包起点；blob 是 PNG 字节）。
+PACK_HOST = os.path.join(FONTSRC, "iconpack.bin")     # build/iconpack.bin
+PACK_VFS = "/etc/iconpack.bin"
+PACK_BYTES = 38401                                     # 实测整包字节数
+PACK_ENTRIES = 96                                      # 实测条目数
+SYSNAME_PKG = "icon-z-sysnm"                           # 夹具里 manifest.icon = "terminal" 的那个包
+SYSNAME_NAME = "terminal"                              # 名字表：terminal -> kind 66（user/lib/iconpack64.h:87）
+SYSNAME_KIND = 66
+SYSNAME_SIZE = 48                                      # 卡片要 40 -> 选档规则取"不小于 40 的最小档" = 48
+SYSNAME_PATH = "pack:apps/terminal@48.png"             # 串口 decode ok 的 path=（st_img.c 里拼的缓存 key）
+# 卡片底色 CO_CARD（st.h 的调色板）；终端图标品牌色由 read_app_color() 现读 iconpack64.h。
+CO_CARD = (0x1E, 0x22, 0x2B)
+TERMINAL_TINT = (0x9C, 0xE3, 0x8A)
+SYSNAME_EXPECT = {}
+
+def read_app_color(kind=SYSNAME_KIND):
+    """从 user/lib/iconpack64.h 现读应用图标品牌色（只读，不改实现）；读不到用契约值。"""
+    path = os.path.join(REPO, "user", "lib", "iconpack64.h")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return TERMINAL_TINT, "契约值（读不到 iconpack64.h）"
+    m = re.search(r"case\s+ICONPK_A_TERMINAL\s*:\s*return\s+0x([0-9A-Fa-f]{6})u?\s*;", text)
+    if not m:
+        return TERMINAL_TINT, "契约值（iconpack64.h 里没找到 ICONPK_A_TERMINAL）"
+    v = int(m.group(1), 16)
+    return ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF), "iconpack64.h"
+
+def parse_iconpack(path):
+    """纯标准库解析图标包 -> dict（path/bytes/ver/entries/total/data/recs）。"""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 24 or data[:8] != b"VIMTUI01":
+        raise ValueError("magic 不是 VIMTUI01（%r，len=%d）" % (data[:8], len(data)))
+    ver, entries, total, _res = struct.unpack_from("<IIII", data, 8)
+    recs = []
+    for i in range(entries):
+        kind, size, off, ln, crc, flags, w, h = struct.unpack_from("<8I", data, 24 + 32 * i)
+        recs.append({"kind": kind, "size": size, "off": off, "len": ln, "crc": crc,
+                     "flags": flags, "w": w, "h": h})
+    return {"path": path, "bytes": len(data), "ver": ver, "entries": entries,
+            "total": total, "data": data, "recs": recs}
+
+def decode_png_rgba(blob):
+    """最小 PNG 解码（8 bit、非交错、color type 2/6、filter 0..4）-> (w, h, [[(r,g,b,a)]])。
+
+    为什么要自己写：内置图标包里的 PNG 是 tools/svg2png.py 用 PIL 写的 RGBA（color type 6，
+    逐行自适应 filter 0..4），而 tools/mk_icon_fixture.py 的 _decode_png 只认 color type 2 +
+    filter 0 —— 直接拿来用会把包里的图解错（或直接抛异常）。这里仍然只用标准库。
+    """
+    if blob[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("不是 PNG（%r）" % blob[:8])
+    i = 8
+    w = h = bd = ct = inter = None
+    idat = b""
+    while i + 8 <= len(blob):
+        n = struct.unpack_from(">I", blob, i)[0]
+        typ = blob[i + 4:i + 8]
+        data = blob[i + 8:i + 8 + n]
+        if typ == b"IHDR":
+            w, h, bd, ct, _comp, _filt, inter = struct.unpack(">IIBBBBB", data)
+            if bd != 8 or inter != 0 or ct not in (2, 6):
+                raise ValueError("只认 8 bit / 非交错 / color type 2|6（bd=%s ct=%s inter=%s）"
+                                 % (bd, ct, inter))
+        elif typ == b"IDAT":
+            idat += data
+        elif typ == b"IEND":
+            break
+        i += 12 + n
+    if not w or not h or ct is None:
+        raise ValueError("缺 IHDR/IDAT")
+    raw = zlib.decompress(idat)
+    bpp = 4 if ct == 6 else 3
+    stride = w * bpp
+    rows = []
+    prev = bytearray(stride)
+    pos = 0
+    for _y in range(h):
+        ft = raw[pos]
+        pos += 1
+        line = bytearray(raw[pos:pos + stride])
+        pos += stride
+        if len(line) != stride:
+            raise ValueError("IDAT 短了（行 %d）" % _y)
+        if ft == 1:                                    # Sub
+            for k in range(bpp, stride):
+                line[k] = (line[k] + line[k - bpp]) & 0xFF
+        elif ft == 2:                                  # Up
+            for k in range(stride):
+                line[k] = (line[k] + prev[k]) & 0xFF
+        elif ft == 3:                                  # Average
+            for k in range(stride):
+                a = line[k - bpp] if k >= bpp else 0
+                line[k] = (line[k] + ((a + prev[k]) >> 1)) & 0xFF
+        elif ft == 4:                                  # Paeth
+            for k in range(stride):
+                a = line[k - bpp] if k >= bpp else 0
+                b = prev[k]
+                c = prev[k - bpp] if k >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[k] = (line[k] + pr) & 0xFF
+        elif ft != 0:
+            raise ValueError("未知 filter type %d（行 %d）" % (ft, _y))
+        rows.append([(line[x * bpp], line[x * bpp + 1], line[x * bpp + 2],
+                      line[x * bpp + 3] if bpp == 4 else 255) for x in range(w)])
+        prev = line
+    return w, h, rows
+
+def sysname_expected(entry_size=SYSNAME_SIZE, card=40):
+    """宿主侧算出"卡片上那张 terminal 图标应该长什么样"（**不调**被测代码）。
+
+    模型逐条对实现里的公式（便于复核；行号会随实现变动，语义不变）：
+      ① 包里 kind=66 且 size=48 的 blob = PNG（白形 + alpha 掩膜，flags bit0=0）；
+      ② 解码 -> RGBA；上色：RGB 全换成品牌色、alpha 保留（st_img.c 的 tint 段）；
+      ③ 最近邻缩到 40×40：sx = x*48/40、sy = y*48/40（st_draw.c 的 st_scale_nn_rgba，整数除法）；
+      ④ source-over 混卡片底色：(s*a + d*(255-a) + 127)/255（st_draw.c 的 st_blit_fit）。
+    返回 dict：palette = "墨迹"（a>=32）颜色按 16 级量化后的去重代表值（给 coverage 用；
+    tol=10 吸收 ≤8 的量化误差）；ink = 墨迹像素占比。
+    为什么不做整图逐像素比：贴图偏移 ±1 px 就会全红 —— 那是几何噪声，不是缺陷；而
+    "墨迹覆盖率 + 与三张真图两两不同"已经能把"画的是包里的掩膜图标"和"色块/空白/别的图"分开。
+    """
+    if SYSNAME_EXPECT:
+        return SYSNAME_EXPECT
+    pack = parse_iconpack(PACK_HOST)
+    hits = [r for r in pack["recs"] if r["kind"] == SYSNAME_KIND and r["size"] == entry_size]
+    if len(hits) != 1:
+        raise ValueError("包里 kind=%d size=%d 的条目有 %d 条（应为 1）"
+                         % (SYSNAME_KIND, entry_size, len(hits)))
+    ent = hits[0]
+    blob = pack["data"][ent["off"]:ent["off"] + ent["len"]]
+    pw, ph, rows = decode_png_rgba(blob)
+    tint, tint_src = read_app_color(SYSNAME_KIND)
+    tinted = not (ent["flags"] & 1)          # flags bit0=1 = 颜色已烘焙，不再上色
+    # ★ 调色板按 16 级量化（每通道取高 4 位、代表值再 +8）：coverage 的 tol=10 能把
+    #   "量化代表值 vs 屏幕真值"的 ≤8 偏差吃掉，而颜色数从几百降到十几个 ——
+    #   best_window 是 O(窗口 × 像素 × 调色板)，不量化会让这一条慢到几十秒（纯 Python）。
+    cnt = {}
+    ink = 0
+    for y in range(card):
+        sy = y * ph // card
+        for x in range(card):
+            sx = x * pw // card
+            r, g, b, a = rows[sy][sx]
+            if tinted:
+                r, g, b = tint
+            if a <= 0:
+                continue                        # 全透明：屏幕上是卡片底色，不算墨迹
+            if a >= 255:
+                col = (r, g, b)
+            else:
+                col = ((r * a + CO_CARD[0] * (255 - a) + 127) // 255,
+                       (g * a + CO_CARD[1] * (255 - a) + 127) // 255,
+                       (b * a + CO_CARD[2] * (255 - a) + 127) // 255)
+            if a >= 32:
+                ink += 1
+                key = (col[0] >> 4, col[1] >> 4, col[2] >> 4)
+                cnt[key] = cnt.get(key, 0) + 1
+    palette = [((k[0] << 4) + 8, (k[1] << 4) + 8, (k[2] << 4) + 8)
+               for k, _v in sorted(cnt.items(), key=lambda kv: -kv[1])]
+    SYSNAME_EXPECT.update({
+        "w": pw, "h": ph, "bytes": len(blob),
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "crc": zlib.crc32(blob) & 0xFFFFFFFF,
+        "entry": ent, "tint": tint, "tint_src": tint_src,
+        "palette": palette, "ink": ink / float(card * card),
+    })
+    return SYSNAME_EXPECT
+
 
 # ---------------------------------------------------------------- QEMU / 夹具
 def start_vm(disk, serial, mon_port, tag="Vimtu64-icon"):
@@ -395,7 +591,7 @@ def font_host(name):
 
 
 def write_sources_list(path):
-    """两条源：本地 file:// 真仓库（7 个可安装包）+ 一条 HTTP（4 条假包，只为让刷新真的走 HTTP）。
+    """两条源：本地 file:// 真仓库（8 个可安装包）+ 一条 HTTP（4 条假包，只为让刷新真的走 HTTP）。
 
     字段语义见 user/vpm/vp_src.c（type/name/url/enabled，name 唯一，url 只认 file:/// 与 http://）。
     ★ name=local 是**故意**的：/var/lib/vpm/lists/<name>.Packages 就是按源名落盘的，
@@ -490,7 +686,9 @@ def store_task_a(neg, good):
              "wait 1500",
              "# (1) 先装 icon-z-gone，让它真的落盘，再 remove 把图标文件删掉"]
     lines += ["install %s" % neg["gone"], "wait 7000", "remove %s" % neg["gone"], "wait 5000"]
-    for name in good + [neg["badpng"], neg["dotdot"], neg["sysname"]]:
+    # ★ 8 个包：3 张真图标 + 1 个系统图标名（terminal，v0.14.2 起会真的解包）+ 4 个回退
+    #   （badpng / dotdot / gone / none）。gone 上一段已经装过又删了，这里不再装。
+    for name in good + [neg["badpng"], neg["dotdot"], neg["sysname"], neg["none"]]:
         lines += ["install %s" % name, "wait 6000"]
     lines += ["# (3) 唯一一次 refresh：建 v2 索引 + 首帧（decode ok / fallback 都在这一帧之后）",
               "refresh",
@@ -759,6 +957,78 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
                                    str({d["name"]: (d["sha256"], want.get(d["name"]))
                                         for d in ok_good})))
 
+    # ---------------- ★ 系统图标名（v0.14.2：真的去解内置图标包）----------------
+    # 历史：manifest.icon 不以 '/' 开头（例如 "terminal"）以前只打 reason=sysname 就回退；
+    # 现在按"名字 -> kind -> 包内 (kind,size) 条目 -> PNG 字节 -> 解码 -> 上色 -> 40x40"出真图。
+    # 判据分两半，且**互不依赖**：
+    #   ① 串口侧（s1..s3）：包打开打点 + decode ok 行的 path/w/h/kind + 不再有该包的回退行；
+    #   ② 宿主侧（s4..s6）：用纯标准库（struct/zlib）**自己**解析 build/iconpack.bin，取
+    #      kind=66/size=48 的 blob，它的 sha256 前 16 位必须与串口行**逐字**相同 —— 这是
+    #      "解的就是包里那段字节"的硬证据（同名文件 / 色块 / 别的档位都过不了这一条）。
+    # 像素判据（s7/s8）在下面的截图段里，用的是宿主侧自己算出来的期望调色板。
+    print("\n---- ★ 系统图标名：内置图标包解码（v0.14.2）----")
+    packs = [l for l in lines if "[STORE] iconpack open path=" in l]
+    check("s1 [STORE] iconpack open path=%s bytes=%d entries=%d ok=1 恰好 1 次"
+          % (PACK_VFS, PACK_BYTES, PACK_ENTRIES),
+          len(packs) == 1
+          and field(packs[0], "path=") == PACK_VFS
+          and num_field(packs[0], "bytes=") == PACK_BYTES
+          and num_field(packs[0], "entries=") == PACK_ENTRIES
+          and tok(packs[0], "ok=1"),
+          packs[0].strip() if packs else pick(lines, "[STORE] iconpack"))
+    sys_dec = [d for d in dec if d["name"] == SYSNAME_PKG]
+    check("s2 %s：系统图标名 `%s` 解出了真图（path=%s w=h=%d kind=sysname）"
+          % (SYSNAME_PKG, SYSNAME_NAME, SYSNAME_PATH, SYSNAME_SIZE),
+          bool(sys_dec) and all(d["path"] == SYSNAME_PATH and d["w"] == SYSNAME_SIZE
+                                and d["h"] == SYSNAME_SIZE and d["bytes"] > 0
+                                and tok(d["line"], "kind=sysname") for d in sys_dec),
+          ("%d 条：%s" % (len(sys_dec), sys_dec[-1]["line"].strip()[:160])) if sys_dec
+          else "（没有该包的 decode ok 行）")
+    sys_fb = [f for f in fb if f["name"] == SYSNAME_PKG]
+    check("s3 %s：**不再**回退（旧期望 sysname/not-abs 作废：名字形态现在真的解码）" % SYSNAME_PKG,
+          not sys_fb, str([f["line"].strip()[:140] for f in sys_fb][:2]))
+    host = None
+    try:
+        host = parse_iconpack(PACK_HOST)
+    except (OSError, ValueError, struct.error, zlib.error) as e:
+        print("    [图标包] 宿主侧解析失败：%s" % e)
+    hits = ([r for r in host["recs"]
+             if r["kind"] == SYSNAME_KIND and r["size"] == SYSNAME_SIZE] if host else [])
+    check("s4 宿主侧独立解析 %s：ver=1 entries=%d bytes=%d（与串口行一致），kind=%d/size=%d 条目唯一"
+          % (q(PACK_HOST), PACK_ENTRIES, PACK_BYTES, SYSNAME_KIND, SYSNAME_SIZE),
+          host is not None and host["ver"] == 1 and host["entries"] == PACK_ENTRIES
+          and host["bytes"] == PACK_BYTES and host["total"] == host["bytes"] and len(hits) == 1,
+          "ver=%s entries=%s bytes=%s total=%s；kind/size 命中 %d 条"
+          % (host["ver"] if host else "-", host["entries"] if host else "-",
+             host["bytes"] if host else "-", host["total"] if host else "-", len(hits)))
+    host_entry = hits[0] if (host is not None and len(hits) == 1) else None
+    host_sha = ""
+    if host_entry is not None:
+        blob = host["data"][host_entry["off"]:host_entry["off"] + host_entry["len"]]
+        host_sha = hashlib.sha256(blob).hexdigest()[:16]
+    check("s5 blob 的 sha256 前 16 位 == 串口 decode ok 的 sha256=（解的就是包里那段字节）",
+          bool(sys_dec) and bool(host_sha) and all(d["sha256"] == host_sha for d in sys_dec),
+          "宿主 sha256[:16]=%s；串口=%s"
+          % (host_sha or "-", sorted({d["sha256"] for d in sys_dec}) or "-"))
+    exp = None
+    try:
+        exp = sysname_expected()
+    except (OSError, ValueError, struct.error, zlib.error) as e:
+        print("    [图标包] 宿主侧期望图构建失败：%s" % e)
+    check("s6 包的 PNG 真能解（纯 zlib）：尺寸 48×48、crc32 == 条目表、bytes 与串口一致",
+          exp is not None and host_entry is not None
+          and (exp["w"], exp["h"]) == (SYSNAME_SIZE, SYSNAME_SIZE)
+          and exp["crc"] == host_entry["crc"]
+          and bool(sys_dec) and all(d["bytes"] == exp["bytes"] for d in sys_dec),
+          "w=%s h=%s bytes=%s crc=0x%08x（条目表 %s）；串口 bytes=%s"
+          % (exp["w"] if exp else "-", exp["h"] if exp else "-",
+             exp["bytes"] if exp else "-", exp["crc"] if exp else 0,
+             "0x%08x" % host_entry["crc"] if host_entry else "-",
+             sorted({d["bytes"] for d in sys_dec}) or "-"))
+    if exp is not None:
+        print("    [图标包] terminal@48：品牌色 %s（%s）期望墨迹占比 %.3f 调色板 %d 色"
+              % (exp["tint"], exp["tint_src"], exp["ink"], len(exp["palette"])))
+
     # ---- 像素：三张卡片图标区 ----
     cols = 3
     for l in lines:
@@ -813,6 +1083,11 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
                   % (p["name"], idx, sx, sy, x0 + best["dx"], y0 + best["dy"],
                      best["dx"], best["dy"], distinct_colors(best["pxs"]), best["cov"],
                      crop_sha1(best["pxs"])[:12]))
+        # ★ 三张真图"同页共存不串图"的数值见证：首行三张卡片的 screen 坐标与 v0.14.1 完全相同
+        #   （新增的第 8 个包 icon-z-sysnm 排在第 3 行，不在首行），所以这里的覆盖率与两两
+        #   通道差应当与历史实测同量级（覆盖 0.922；通道差 137.47 / 114.64 / 88.04）。
+        #   阈值仍是"覆盖 >= 0.5、通道差 > 8"；若实测值变了，先按实测更新数值并在提交说明里
+        #   写清原因（例如换了图标素材），**不许**为了让判据过而把阈值往下调。
         for p in fx["good"]:
             b = crops.get(p["name"])
             check("a8 %s：卡片图标区**不是单色块**（改前 st_ui.c:302 是纯色块）" % p["name"],
@@ -832,6 +1107,35 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
             diff = mean_abs_diff(ca["pxs"], cb["pxs"]) if (ca and cb) else -1.0
             check("a10 %s 与 %s 的图标区像素彼此不同" % (a, b),
                   ca is not None and cb is not None and not same_sha and diff > 8.0,
+                  "平均通道差=%.2f sha1相同=%s" % (diff, same_sha))
+        # ---- s7/s8：系统图标名那张卡片（内置图标包里的 terminal@48）----
+        # 调色板来自**宿主侧自己算的期望图**（见 sysname_expected），不是从截图里抄颜色：
+        #   品牌色 + alpha 掩膜 + 最近邻缩放 + 混卡片底色的模型，逐条对 st_img.c:411-418 /
+        #   st_draw.c:171-188 / st_draw.c:194-219 的公式。
+        # 阈值 0.05 是"肯定画了东西"的下界（掩膜图标的墨迹占比远高于它），而不是"这 40x40
+        # 与期望图逐像素相同"—— 后者会被 ±1 px 的贴图偏移判成红（那是几何噪声，不是缺陷）。
+        syscrop = None
+        sysinfo = "宿主侧期望图没建起来（见 s6 的失败原因）"
+        if exp is not None and SYSNAME_PKG in order:
+            sidx = order.index(SYSNAME_PKG)
+            ssx, ssy = card_icon_xy(geom, sidx, cols)
+            sbest = best_window(px, w, h, rect[0] + ssx, rect[1] + ssy, span=16,
+                                size=geom["ST_CARD_ICON"], palette=exp["palette"], step=2)
+            syscrop = sbest["pxs"]
+            sysinfo = ("卡片#%d 图标区 surface=(%d,%d) 最佳偏移=(%d,%d) 覆盖=%.3f "
+                       "distinct=%s 期望墨迹=%.3f"
+                       % (sidx, ssx, ssy, sbest["dx"], sbest["dy"], sbest["cov"],
+                          distinct_colors(syscrop) if syscrop else "越界", exp["ink"]))
+            print("    [像素] %-14s %s" % (SYSNAME_PKG, sysinfo))
+        check("s7 %s：卡片图标区覆盖度 > 0.05（不是纯色块、不是空白）" % SYSNAME_PKG,
+              syscrop is not None and exp is not None and sbest["cov"] > 0.05, sysinfo)
+        for p in fx["good"]:
+            c = crops.get(p["name"])
+            same_sha = (c is not None and syscrop is not None
+                        and crop_sha1(c["pxs"]) == crop_sha1(syscrop))
+            diff = mean_abs_diff(c["pxs"], syscrop) if (c is not None and syscrop is not None) else -1.0
+            check("s8 %s（系统图标名）与 %s 的图标区像素彼此不同" % (SYSNAME_PKG, p["name"]),
+                  c is not None and syscrop is not None and not same_sha and diff > 8.0,
                   "平均通道差=%.2f sha1相同=%s" % (diff, same_sha))
     else:
         check("a8..a10 像素判据（需要 screendump + 窗口矩形）", False,
@@ -906,14 +1210,23 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
           not [p for p in paths_req if ".png" in p.lower()],
           str([p for p in paths_req if ".png" in p.lower()][:3]))
 
-    # ---------------- d. 四种失败回退 ----------------
-    print("\n---- d. 四种失败回退 ----")
-    for kind, pkg in sorted(fx["neg_by_kind"].items()):
+    # ---------------- d. 失败回退（四种：badpng / dotdot / gone / none）----------------
+    # ★ v0.14.2：sysname 形态**不再是回退** —— 名字形态现在真的解内置图标包（判据 = 上面的
+    #   s1..s8）；只有"名字不在名字表里"（icon-z-none）才是回退，且必须给 why=not-in-table。
+    print("\n---- d. 失败回退（badpng / dotdot / gone / none）----")
+    fb_kinds = {k: v for k, v in fx["neg_by_kind"].items() if k in NEG_REASONS}
+    for kind, pkg in sorted(fb_kinds.items()):
         mine_fb = [f for f in fb if f["name"] == pkg]
         allowed = NEG_REASONS[kind]
         hit = [f for f in mine_fb if f["reason"] in allowed]
         check("d1 %s（%s）：出现 icon fallback 且 reason∈%s" % (pkg, kind, list(allowed)),
               bool(hit), (mine_fb[-1] if mine_fb else "（没有该包的 fallback 行）"))
+        if kind == "none":
+            # "名字不在表里"必须给 why=not-in-table（不是 no-pack / no-entry / bad-entry）：
+            # 三个 why 指向三种不同缺陷（包没装到卷里 / 表里没这档 / 名字打错），混了就诊断不出来。
+            check("d1b %s（名字不在名字表里）：回退行带 why=not-in-table" % pkg,
+                  any(tok(f["line"], "why=not-in-table") for f in hit),
+                  hit[-1]["line"].strip()[:140] if hit else "（没有该包的 fallback 行）")
         mine_dec = [d for d in dec if d["name"] == pkg]
         if kind == "gone":
             # ★ "装好后手动删"这一条**必然是两段式**：文件在盘上时解码成功（正确行为），
@@ -927,11 +1240,11 @@ def judge_round_a(lines, fx, geom, shots, reqlog):
         else:
             check("d2 %s：**没有** icon decode ok（失败就是失败，不许假成功）" % pkg,
                   not mine_dec, str([d["line"] for d in mine_dec][:2]))
-    # d3 只看夹具自己的 4 个负向包（zz-gallery 那些**本来就没有** Manifest-Icon，
-    #   它们的 fallback 是 `reason=no-path icon=` —— icon 字段空是正确语义，不是缺陷）。
-    neg_names = set(fx["neg_by_kind"].values())
+    # d3 只看夹具自己的 4 个**回退**负向包（sysname 已转正向判据；zz-gallery 那些**本来就没有**
+    #   Manifest-Icon，它们的 fallback 是 `reason=no-path icon=` —— icon 字段空是正确语义，不是缺陷）。
+    neg_names = set(fb_kinds.values())
     neg_fb = [f for f in fb if f["name"] in neg_names]
-    check("d3 四个负向包的 fallback 行里都带着 icon=<原文>（可诊断：越权路径/图标名原样打出来）",
+    check("d3 四个回退负向包的 fallback 行里都带着 icon=<原文>（可诊断：越权路径/图标名原样打出来）",
           len(neg_fb) >= len(neg_names) and all(f["icon"] for f in neg_fb),
           str([(f["name"], f["icon"]) for f in neg_fb][:5]))
     for f in FORBIDDEN:
@@ -1079,6 +1392,71 @@ def self_check(fx, geom):
           (sx2, sy2) == (sx + geom["ST_CARD_W"] + geom["ST_GAP"],
                          sy + geom["ST_CARD_H"] + geom["ST_GAP"]), "(%d,%d)" % (sx2, sy2))
 
+    # ---- 内置图标包（宿主侧独立解析）与系统图标名判据自证 ----
+    # ⑩ 手工编码一张 4x4 真彩 PNG，四行分别用 filter 0/1/2/3（None/Sub/Up/Average）：
+    #    decode_png_rgba 必须逐像素还原。为什么值得单测：内置图标包的 PNG 是 PIL 写的
+    #    （tools/svg2png.py:481 的 img.save），逐行自适应 filter 0..4 —— 只认 filter 0
+    #    的解码器会在这里安静地解错，而错调色板会让下面的覆盖度判据变成噪声。
+    def synth_png(rows, ftypes):
+        sw = len(rows[0])
+        prev = bytes(sw * 3)
+        raw = bytearray()
+        for y, row in enumerate(rows):
+            cur = bytes(v for px in row for v in px)
+            ft = ftypes[y]
+            line = bytearray(len(cur))
+            for k in range(len(cur)):
+                a = cur[k - 3] if k >= 3 else 0
+                b = prev[k]
+                c = prev[k - 3] if k >= 3 else 0
+                if ft == 0:
+                    p = 0
+                elif ft == 1:
+                    p = a
+                elif ft == 2:
+                    p = b
+                elif ft == 3:
+                    p = (a + b) >> 1
+                else:
+                    pp = a + b - c
+                    pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
+                    p = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[k] = (cur[k] - p) & 0xFF
+            raw += bytes([ft]) + bytes(line)
+            prev = cur
+        return (b"\x89PNG\r\n\x1a\n"
+                + mod._png_chunk(b"IHDR", struct.pack(">IIBBBBB", sw, len(rows), 8, 2, 0, 0, 0))
+                + mod._png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                + mod._png_chunk(b"IEND", b""))
+
+    rows4 = [[((x * 40 + y) & 0xFF, (y * 30 + x * 3) & 0xFF, (x * 7 + y * 11) & 0xFF)
+              for x in range(4)] for y in range(4)]
+    dx, dyy, dpx = decode_png_rgba(synth_png(rows4, [0, 1, 2, 3]))
+    check("自检 ⑩ decode_png_rgba 认得 filter 0..4（手工编码 4x4 -> 逐像素还原）",
+          (dx, dyy) == (4, 4)
+          and [[p[:3] for p in r] for r in dpx] == rows4
+          and all(p[3] == 255 for r in dpx for p in r),
+          "%dx%d 首行首像素 %s" % (dx, dyy, dpx[0][0] if dpx else "-"))
+    # ⑪/⑫ 真包（build/iconpack.bin）的宿主侧解析 + terminal@48 的期望图
+    try:
+        hostp = parse_iconpack(PACK_HOST)
+        hitp = [r for r in hostp["recs"]
+                if r["kind"] == SYSNAME_KIND and r["size"] == SYSNAME_SIZE]
+        expp = sysname_expected()
+        check("自检 ⑪ 宿主侧解析 build/iconpack.bin：ver=1 entries=%d bytes=%d、kind=66/size=48 唯一"
+              % (PACK_ENTRIES, PACK_BYTES),
+              hostp["ver"] == 1 and hostp["entries"] == PACK_ENTRIES
+              and hostp["bytes"] == PACK_BYTES and len(hitp) == 1,
+              "ver=%d entries=%d bytes=%d 命中 %d 条"
+              % (hostp["ver"], hostp["entries"], hostp["bytes"], len(hitp)))
+        check("自检 ⑫ terminal@48 的期望图（宿主侧自己上色+缩放+混底）：48x48、墨迹占比 > 0.05",
+              (expp["w"], expp["h"]) == (SYSNAME_SIZE, SYSNAME_SIZE)
+              and expp["ink"] > 0.05 and len(expp["palette"]) >= 2,
+              "墨迹=%.3f 调色板=%d 色 品牌色=%s（%s）"
+              % (expp["ink"], len(expp["palette"]), expp["tint"], expp["tint_src"]))
+    except (OSError, ValueError, struct.error, zlib.error) as e:
+        check("自检 ⑪..⑫ 宿主侧解析 build/iconpack.bin", False, str(e))
+
 
 # ---------------------------------------------------------------- main
 def main():
@@ -1086,7 +1464,11 @@ def main():
     need = [("system.img", os.path.join(BUILD, "system.img")),
             ("vpm/vpm.elf", os.path.join(BUILD, "vpm", "vpm.elf")),
             ("store/store.elf", os.path.join(BUILD, "store", "store.elf")),
-            ("wm.elf", os.path.join(BUILD, "wm.elf"))]
+            ("wm.elf", os.path.join(BUILD, "wm.elf")),
+            # ★ v0.14.2：系统图标名的判据要在**宿主侧独立解析**这份包（build64.sh 用它 dd 进
+            #   系统镜像；卷内同一份 = /etc/iconpack.bin）。缺它就不是"环境没准备好"，
+            #   s4/s5/s6 无从下手 -> 直接退 2，而不是让判据假红。
+            ("build/iconpack.bin", PACK_HOST)]
     bad = [rel for rel, p in need if not os.path.isfile(p)]
     for fn, _vol, _mode in FONT_FILES:
         if not font_host(fn):
@@ -1120,7 +1502,7 @@ def main():
         print("    %-14s %-24s sha256=%s bytes=%d 调色板 %d 色"
               % (p["name"], os.path.basename(p["png"]), p["sha256"], p["bytes"],
                  len(p["palette"])))
-    print("[0] 四个负向：%s"
+    print("[0] 五个负向/系统名夹具：%s"
           % ", ".join("%s(%s)" % (n["name"], n["kind"]) for n in fx["neg"]))
     check("0 夹具：3 张真 PNG 互不相同（sha256 两两不同）",
           len({p["sha256"] for p in fx["good"]}) == 3,
@@ -1128,7 +1510,7 @@ def main():
     with open(fx["packages_index"], "r", encoding="utf-8") as f:
         pkg_text = f.read()
     want_icons = ([p["icon"] for p in fx["good"]] + [n["icon"] for n in fx["neg"]])
-    check("0b 夹具：Packages 里 7 条都带 Manifest-Icon（vpm_build.py 透传）",
+    check("0b 夹具：Packages 里 8 条都带 Manifest-Icon（vpm_build.py 透传；含系统图标名 terminal）",
           all(("Manifest-Icon: %s" % ic) in pkg_text for ic in want_icons),
           fx["packages_index"])
 

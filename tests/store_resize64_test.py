@@ -35,13 +35,18 @@
       "几条矩形"（n）与"哪一分支"（changed）上。
   R8  ★ 反向对照 ①：缩到 700（cols=2）与 560（cols=1）各一次；每条的 cols 都必须 ==
       clamp((w-188)/212, 1, 5)（按 st.h 的公式现算），且不溢出（px <= 1048576）。
-  R9  ★ 反向对照 ②（**UNVERIFIED**）：伪造非法尺寸（w<=0 / w*h > 1,048,576）应打
-      `[STORE] resize reject reason=<invalid|overflow> want=…x… px=… cap=1048576`。
-      任务文件**没有**"发 resize 事件"的命令（st_task.c 只认 wait/refresh/cats/scroll/clickrow/
-      search/clear/install/remove/open/close/log/kwfocus/type/key/done），本任务书又禁止自造内核
-      入口 -> 这一条**不判 PASS/FAIL**，如实打 UNVERIFIED 并给出消解动作（见 unverified 调用处）。
-  R10 ★ px 预算：**所有** resize 行 `0 < px <= 1048576`；不出现
-      `[STORE] resize reject reason=overflow`；不出现 `[WL64] surface resize FAILED`；
+  R9  ★ 反向对照 ②（v0.14.2 起**真判据**，不再 UNVERIFIED）：任务文件里那两条伪造尺寸
+      （`resize 0 560` / `resize 4000 4000`，st_task.c 把两个参数**原样**下传 st_action_resize ——
+      与内核 V64_WL_EV_RESIZE 同一个入口）必须：
+      · 两条 `[STORE] task line=<n> cmd=resize arg=0 560 / arg=4000 4000`（两个参数都到分发层，
+        且后一条的行号 = 前一条 + 1）；
+      · `[STORE] resize reject reason=invalid want=0x560 px=0 cap=1048576`；
+      · `[STORE] resize reject reason=overflow want=4000x4000 px=16000000 cap=1048576`；
+      · 负向：**没有** `[STORE] resize w=0 ` / `[STORE] resize w=4000 `（画布一个像素都没动），
+        两条 reject 之间**没有** `[WL64] surface resize`（没走内核、没动画布）。
+  R10 ★ px 预算：**所有** resize 行 `0 < px <= 1048576`；除 R9 那条**故意**造的 overflow 之外
+      不出现 `[STORE] resize reject reason=overflow`（R10b 按 R9 锚点的行号区间收窄 —— 判据既不删
+      也不放宽：区间之外的任何 overflow reject 仍然 FAIL）；不出现 `[WL64] surface resize FAILED`；
       内核侧见证 `[WL64] surface resize id=… from=WxH to=WxH px=… cap=1048576` 至少一条/次拖拽。
   R11 ★ 之后只有局部 damage：最后一次拖拽之后（host 做"悬停 + 滚轮"），**每一条** damage 都必须
       `full=0` 且 `area < 900*560`（= 504000，开机整窗面积；不是当前窗口面积 —— 那是放宽）。
@@ -329,18 +334,30 @@ def write_store_lnk(path):
 
 
 def write_task_file(path):
-    """任务文件：只做"等界面画好 + 打一个同步标记 cats"，之后长时间静默等宿主拖拽。
+    """任务文件："等界面画好 + 同步标记 cats + 两条伪造尺寸（R9）"，之后长时间静默等宿主拖拽。
 
     为什么这样写：
       · 商店**开机自己就会**跑一次 vpm update（store_main.c:174）并在 ##ST-DONE 后重载第 1 页，
         所以这里**不需要**再 `refresh`（多刷一次只会多一大块 damage，给 R11 添噪声）。
+      · ★ R9（v0.14.2）：`resize <w> <h>` 是 st_task.c 的**既有**命令，它把两个参数原样下传
+        st_action_resize（与内核 V64_WL_EV_RESIZE 同一个入口），由校验层拒并打
+        `[STORE] resize reject reason=invalid|overflow …`。所以"伪造非法尺寸"不需要自造内核入口：
+          resize 0 560       -> reason=invalid  want=0x560      px=0
+          resize 4000 4000   -> reason=overflow want=4000x4000  px=16000000
+        ★ 这两条必须排在 `cats` **之后**、`wait 600000` 之前：cats 是宿主截图/判定的同步点，
+          放它前面会让"首屏画好了"这件事被两次拒绝打点淹没；放 wait 之后则永远跑不到。
+          注释行不占任务行号（st_task.c 的 task_next_line 跳过 # 与空行），所以 R9 判
+          "后一条 task line = 前一条 + 1" 是确定的。
       · 拖拽是宿主动作（鼠标），任务文件只能"让路"：`wait 600000`（10 分钟）足够整轮拖拽 + 4 张
         截图；宿主跑完直接杀 VM，不依赖 done（`[STORE] done` 若出现只作 info 打印）。
     """
     text = "\n".join([
-        "# 验收夹具（tests/store_resize64_test.py 生成）：只等界面就绪 + 一个同步标记",
+        "# 验收夹具（tests/store_resize64_test.py 生成）：同步标记 + R9 的两条伪造尺寸",
         "wait 25000",
         "cats",
+        "# R9：非法尺寸（0 宽 / 超大）原样下传 st_action_resize -> 由校验层拒绝并打点",
+        "resize 0 560",
+        "resize 4000 4000",
         "wait 600000",
         "done",
         "",
@@ -398,6 +415,43 @@ def resize_lines(lines):
         out.append({"i": i, "line": l, "w": num_field(l, "w="), "h": num_field(l, "h="),
                     "cols": num_field(l, "cols="), "cards": num_field(l, "cards="),
                     "px": num_field(l, "px="), "changed": num_field(l, "changed=")})
+    return out
+
+def task_lines(lines):
+    """`[STORE] task line=<n> cmd=<cmd> arg=<原文>`（st_task.c 每执行一条任务命令打一行）。
+
+    ★ `arg` 是这条命令**除 cmd 之外的全部原文**（st_task.c:121-125），所以 `resize 0 560`
+      的 arg 逐字是 "0 560" —— 这正是 R9 要的"两个参数都到了分发层"的证据。
+      注释行/空行不占行号（st_task.c:70 的 continue），所以 resize 那两行的 n 必然相邻。
+    """
+    out = []
+    for i, l in enumerate(lines):
+        m = re.search(r"\[STORE\] task line=(\d+) cmd=(\S+) arg=(.*)$", l)
+        if m:
+            out.append({"i": i, "line": l, "n": int(m.group(1)),
+                        "cmd": m.group(2), "arg": m.group(3).strip()})
+    return out
+
+
+def resize_rejects(lines):
+    """`[STORE] resize reject reason=<invalid|overflow|enospc> want=<w>x<h> px=<n> cap=<n>`
+
+    打点见 user/store/st_input.c（st_action_resize 的三道闸门）。want= 是**原文的 w x h**，
+    所以 `resize 0 560` 打出来是 want=0x560（不是 0x0、也不是被夹过的值）。
+    """
+    out = []
+    for i, l in enumerate(lines):
+        if "[STORE] resize reject" not in l:
+            continue
+        m = re.search(r"reject reason=(\S+) want=(\d+)x(\d+) px=(-?\d+) cap=(\d+)", l)
+        if not m:
+            out.append({"i": i, "line": l, "reason": "", "want": "", "w": -1, "h": -1,
+                        "px": -1, "cap": -1})
+            continue
+        out.append({"i": i, "line": l, "reason": m.group(1),
+                    "want": "%sx%s" % (m.group(2), m.group(3)),
+                    "w": int(m.group(2)), "h": int(m.group(3)),
+                    "px": int(m.group(4)), "cap": int(m.group(5))})
     return out
 
 
@@ -829,9 +883,10 @@ def self_check_fixture(img, task, lnk, pkgs, sources):
     check("store.lnk 带 exec=/bin/store（开始菜单能扫到）", "exec=/bin/store" in lk,
           lk.replace("\n", " "))
     tk = open(task, encoding="utf-8").read()
-    check("任务文件：一个 cats 同步标记 + 足够长的拖拽窗口",
-          tk.count("\ncats") == 1 and "wait 600000" in tk,
-          tk.replace("\n", " | ")[:110])
+    check("任务文件：一个 cats 同步标记 + 足够长的拖拽窗口 + R9 的两条伪造尺寸",
+          tk.count("\ncats") == 1 and "wait 600000" in tk
+          and "resize 0 560" in tk and "resize 4000 4000" in tk,
+          tk.replace("\n", " | ")[:150])
 
 
 def self_check_pure(geom):
@@ -909,6 +964,33 @@ def self_check_pure(geom):
     check("自检 ⑦ 3 列 / 4 列的屏幕按 5 列判 -> 必须判 FAIL（判据不会假绿）",
           (not ok3[0]) and (not ok4[0]), "3 列：%s｜4 列：%s" % (ok3[1], ok4[1]))
     check("自检 ⑧ 5 列的屏幕按 5 列判 -> 通过", ok5[0], ok5[1])
+
+    # ---- R9 解析器自证（合成日志；这些函数是 R9/R10b 的唯一入口）----
+    r9synth = [
+        "[STORE] task line=2 cmd=cats arg=-",
+        "[STORE] task line=3 cmd=resize arg=0 560",
+        "[STORE] resize reject reason=invalid want=0x560 px=0 cap=1048576",
+        "[STORE] task line=4 cmd=resize arg=4000 4000",
+        "[STORE] resize reject reason=overflow want=4000x4000 px=16000000 cap=1048576",
+        "[STORE] task line=5 cmd=wait arg=600000",
+    ]
+    tl9 = task_lines(r9synth)
+    rj9 = resize_rejects(r9synth)
+    tz9 = [t for t in tl9 if t["cmd"] == "resize" and t["arg"] == "0 560"]
+    th9 = [t for t in tl9 if t["cmd"] == "resize" and t["arg"] == "4000 4000"]
+    check("自检 ⑨ task 行解析：resize 的两个参数逐字取到、两条 resize 的行号相邻",
+          len(tl9) == 4 and bool(tz9) and bool(th9) and th9[0]["n"] == tz9[0]["n"] + 1,
+          str([(t["n"], t["cmd"], t["arg"]) for t in tl9]))
+    check("自检 ⑩ reject 行解析：invalid want=0x560 px=0 / overflow want=4000x4000 px=16000000",
+          len(rj9) == 2 and rj9[0]["reason"] == "invalid" and rj9[0]["want"] == "0x560"
+          and rj9[0]["px"] == 0 and rj9[1]["reason"] == "overflow"
+          and rj9[1]["want"] == "4000x4000" and rj9[1]["px"] == 16000000
+          and rj9[1]["cap"] == 1048576,
+          str([(r["reason"], r["want"], r["px"], r["cap"]) for r in rj9]))
+    check("自检 ⑪ 负例：正常 resize 行不会被当成 reject（reject 解析器不制造假阳）",
+          resize_rejects(["[STORE] resize w=900 h=560 cols=3 cards=9 px=504000 changed=1"]) == []
+          and task_lines(["[STORE] task end lines=7"]) == [],
+          "正常行/收尾行都解析成空")
 
 
 # ---------------------------------------------------------------- 主流程
@@ -1189,20 +1271,73 @@ def main():
                   % (tag, want_w, want_cols), okc,
                   last["line"] if last else "（没有 resize 行）")
 
-        # ---- R9 反向对照 ②：伪造非法尺寸（UNVERIFIED）----
-        unverified("R9 伪造非法尺寸 -> [STORE] resize reject reason=<invalid|overflow>",
-                   "任务文件没有 resize 命令，本任务书禁止自造内核入口。"
-                   "消解动作：实现侧在 st_task.c 加一条 `resize <w> <h>`（直接调 st_action_resize，"
-                   "与内核 V64_WL_EV_RESIZE 同一个入口），本脚本把 D9 阶段换成它即可判 invalid/overflow。")
+        # ---- R9 反向对照 ②：任务文件伪造非法尺寸（v0.14.2 的取证通道；不再是 UNVERIFIED）----
+        # 依据：st_task.c 的 `resize <w> <h>` 把两个参数**原样**下传 st_action_resize（与内核
+        #   V64_WL_EV_RESIZE 同一个入口），由它拒并打
+        #   `[STORE] resize reject reason=<invalid|overflow> want=WxH px=N cap=1048576`。
+        # 判据三件事：① 两个参数都到了分发层（task 行的 arg 原文 + 行号相邻）；
+        #   ② 校验层如实拒绝（两条 reject 行的每个字段）；③ 拒绝时**没走内核、没动画布**
+        #   （没有 `[STORE] resize w=0 / w=4000` 这种"成功"行，两条 reject 之间没有
+        #   `[WL64] surface resize`）。
+        tl = task_lines(lines)
+        rz = [t for t in tl if t["cmd"] == "resize"]
+        t_zero = [t for t in rz if t["arg"] == "0 560"]
+        t_huge = [t for t in rz if t["arg"] == "4000 4000"]
+        check("R9 任务文件把两个参数都下到分发层（task line=<n> cmd=resize arg=0 560 / arg=4000 4000）",
+              bool(t_zero) and bool(t_huge)
+              and t_huge[0]["n"] == t_zero[0]["n"] + 1
+              and t_huge[0]["i"] > t_zero[0]["i"],
+              "全部 resize 任务行 %s"
+              % [(t["n"], t["arg"], t["line"].strip()[:60]) for t in rz][:4])
+        rej = resize_rejects(lines)
+        inv = [r for r in rej if r["reason"] == "invalid" and r["want"] == "0x560"
+               and r["px"] == 0 and r["cap"] == geom["ST_CAP_PX"]]
+        ovf = [r for r in rej if r["reason"] == "overflow" and r["want"] == "4000x4000"
+               and r["px"] == 16000000 and r["cap"] == geom["ST_CAP_PX"]]
+        check("R9b 非法尺寸 0x560 -> resize reject reason=invalid want=0x560 px=0 cap=%d"
+              % geom["ST_CAP_PX"], len(inv) == 1,
+              inv[0]["line"].strip()[:140] if inv
+              else (str([r["line"].strip()[:110] for r in rej][:3]) if rej else "（没有 reject 行）"))
+        check("R9c 溢出 4000x4000 -> resize reject reason=overflow want=4000x4000 px=16000000 cap=%d"
+              % geom["ST_CAP_PX"], len(ovf) == 1,
+              ovf[0]["line"].strip()[:140] if ovf
+              else (str([r["line"].strip()[:110] for r in rej][:3]) if rej else "（没有 reject 行）"))
+        bad_w0 = [l for l in lines if "[STORE] resize w=0 " in l]
+        bad_w4k = [l for l in lines if "[STORE] resize w=4000 " in l]
+        check("R9d 负向：没有 `[STORE] resize w=0 ` / `[STORE] resize w=4000 `（拒绝 = 画布一个像素都没动）",
+              not bad_w0 and not bad_w4k,
+              "w=0 命中 %d 条 / w=4000 命中 %d 条：%s"
+              % (len(bad_w0), len(bad_w4k), [l.strip()[:90] for l in (bad_w0 + bad_w4k)[:2]]))
+        if inv and ovf:
+            r9i = sorted([inv[0]["i"], ovf[0]["i"]])
+            wl_inside = [w["line"].strip()[:120] for w in wl_all if r9i[0] < w["i"] < r9i[1]]
+        else:
+            wl_inside = []
+        check("R9e 两条 reject 之间没有 [WL64] surface resize（没走内核、没动画布）",
+              bool(inv) and bool(ovf) and not wl_inside,
+              "区间 [%s]；命中 %d 条：%s"
+              % ("%d..%d" % (r9i[0], r9i[1]) if (inv and ovf) else "无锚点",
+                 len(wl_inside), wl_inside[:2]))
 
         # ---- R10 px 预算 / 内核见证 / 无 overflow / 无 FAILED ----
         px_bad = [r["line"].strip()[:70] for r in rs_all
                   if not (0 < r["px"] <= geom["ST_CAP_PX"])]
         check("R10 所有 resize 行 0 < px <= %d（ST_CAP_PX）" % geom["ST_CAP_PX"],
               bool(rs_all) and not px_bad, "%d 条越界：%s" % (len(px_bad), px_bad[:3]))
-        rej_ovf = [l for l in lines if "[STORE] resize reject" in l and "reason=overflow" in l]
-        check("R10b 不出现 [STORE] resize reject reason=overflow", not rej_ovf,
-              "" if not rej_ovf else rej_ovf[0])
+        # ★ R10b（v0.14.2 收窄，**不删也不放宽**）：R9 用任务文件**故意**造了一条 overflow
+        #   reject（4000x4000），所以这里只把「R9 锚点所在的区间」排除掉 —— 锚点 = 那两条
+        #   reject 行（reason=invalid want=0x560 / reason=overflow want=4000x4000）的行号区间。
+        #   区间**之外**任何一条 overflow reject 仍然判 FAIL（没有放宽成"只要不崩就行"）；
+        #   锚点缺失（R9 已经红了）时区间为空，这条退回原来的全量严格判据。
+        r9_lo = r9_hi = -1
+        if inv and ovf and t_zero and t_huge:
+            r9_lo = min(inv[0]["i"], ovf[0]["i"])
+            r9_hi = max(inv[0]["i"], ovf[0]["i"])
+        rej_ovf = [r for r in rej
+                   if r["reason"] == "overflow" and not (r9_lo <= r["i"] <= r9_hi)]
+        check("R10b R9 锚点（行 %d..%d）之外不出现 [STORE] resize reject reason=overflow"
+              % (r9_lo, r9_hi), not rej_ovf,
+              "%d 条越界：%s" % (len(rej_ovf), [r["line"].strip()[:120] for r in rej_ovf[:2]]))
         wl_bad = [w for w in wl_all if w["px"] > w["cap"] or w["cap"] != geom["ST_CAP_PX"]]
         check("R10c 内核侧见证：至少一条 [WL64] surface resize … cap=1048576 且 px<=cap",
               bool(wl_all) and not wl_bad,
@@ -1280,7 +1415,7 @@ if __name__ == "__main__":
     rc = main()
     total = PASS + FAIL
     print("\nstore_resize64_test: %d/%d PASS%s"
-          % (PASS, total, ("，UNVERIFIED %d（见 R9）" % UNVERIFIED_N) if UNVERIFIED_N else ""))
+          % (PASS, total, ("，UNVERIFIED %d" % UNVERIFIED_N) if UNVERIFIED_N else ""))
     if FAIL:
         print("失败项： " + ", ".join(FAILED))
     sys.exit(rc)

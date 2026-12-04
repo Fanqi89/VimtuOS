@@ -90,8 +90,12 @@ static_assert(ELF64_MAX_FILE_BYTES64 == VFS64_MAX_FILE_BYTES,
 //   * 可执行文件/解释器的大小上限 = **文件系统**上限（VFS64_MAX_FILE_BYTES，v6 卷 = 512 MiB），
 //     不再是 96 KiB、也不是曾经写死的 8 MiB；实测 ≥4 MiB 的映像与 ≥2 MiB 的解释器都能装
 //     （见 [ELF64] read 打点）。门限本身仍 = 该 FS 上限（elf64.h 直接引用 + 下面 static_assert 钉死）。
-//   * .bss 里只剩 1 个 16 KiB 分块缓冲 + 元数据缓冲（比原来的 2×96 KiB 还小）。
-#define ELF64_READ_CHUNK64  16384u
+//   * .bss 里只剩 1 个 64 KiB 分块缓冲 + 元数据缓冲（比原来的 2×96 KiB 还小）。
+//   ★ v0.14.2：16 KiB -> 64 KiB。与 vfs64 的 VFS_READ_BATCH_SECT64(128 扇区 = 64 KiB) 对齐，
+//     让"ELF 分块 = 一条 ATA 命令"不再有一半是半截命令；顺带把每次装载的
+//     vfs64_read_at64 + elf64_yield64 调用数从 157 降到 ~45（每次 yield 要 hlt 到一个 4 ms tick）。
+//     注意：这一改同样**只省固定开销**，逐扇区成本不变（见 docs/方案_v0142_读盘与图标.md）。
+#define ELF64_READ_CHUNK64  65536u
 // ★ v0.12.12 诊断：分段计时（rdtsc 周期）。装载 2.7 MB 实测 17.9 s，必须量出到底花在哪一段：
 //   元数据/布局 / 逐页映射 / 成批读盘+拷贝 / .bss 清零。只在"这次真读了盘"的装载里打一行 [ELF64] perf。
 // ★ C10：同一行后面追加 *_ms（TSC -> ms，标定见 e64_calib_cyc_per_ms64）；原 *_cyc 字段一个不删。

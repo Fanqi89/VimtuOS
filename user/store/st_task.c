@@ -20,6 +20,9 @@
  *   install <name>   vpm install（= 点行内"安装"按钮）
  *   remove <name>    vpm remove
  *   open <path>      打开一个包文件（= 双击 .deb）
+ *   resize <w> <h>   ★ v0.14.2：把窗口改到 w×h（= 内核投 V64_WL_EV_RESIZE 的同一条入口
+ *                    st_action_resize）。非法值（0/负数/超大）在这里**原样下传**，由它拒并打
+ *                    `[STORE] resize reject reason=invalid|overflow` —— 这是 R9 的取证通道。
 
  *   log              切换日志面板
  *   kwfocus          ★ v0.12.20：把键盘焦点给搜索框（走 st_click，与真点一下同一条路）
@@ -144,6 +147,21 @@ void st_task_tick(struct StApp* a, int dt_ms) {
     } else if (starts_with(line, "install")) {
         if (arg[0]) (void)st_action_install(a, arg);
         else printf("[STORE] task FAILED cmd=install reason=no-arg\n");
+    } else if (starts_with(line, "resize")) {
+        /* ★ v0.14.2：resize <w> <h> —— 与内核 V64_WL_EV_RESIZE 走**同一个** st_action_resize。
+         * 解析纪律（很关键，写错就成假绿）：
+         *   · 0 / 负数 / 超大值**原样**传给校验层，不在这里夹上限、不把 0 当"缺参数"；
+         *   · 只有"根本没有第二个数"才打 task FAILED reason=no-arg（照 install/remove 的格式）。 */
+        const char* p = arg;
+        while (*p == ' ') p++;
+        const int ok1 = (*p == '-') || (*p >= '0' && *p <= '9');
+        const int w = ok1 ? atoi_simple(p) : 0;
+        if (ok1) { if (*p == '-') p++; while (*p >= '0' && *p <= '9') p++; }
+        while (*p == ' ') p++;
+        const int ok2 = (*p == '-') || (*p >= '0' && *p <= '9');
+        const int h = ok2 ? atoi_simple(p) : 0;
+        if (ok1 && ok2) (void)st_action_resize(a, w, h);
+        else printf("[STORE] task FAILED cmd=resize reason=no-arg\n");
     } else if (starts_with(line, "remove")) {
         if (arg[0]) (void)st_action_remove(a, arg);
         else printf("[STORE] task FAILED cmd=remove reason=no-arg\n");

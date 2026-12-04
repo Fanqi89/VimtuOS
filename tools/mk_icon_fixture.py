@@ -23,16 +23,22 @@
     ★ 三张的颜色集合两两不相交（红白 / 绿绿 / 蓝黄），所以"卡片区像素是不是**这张**图"
       可以用调色板覆盖率判，而不是只能判"不是纯色"。
 
-包名（互不相同，且按字节序 red < green < blue 的**字典序**要心里有数：
-    `icon-fixture-blue` < `icon-fixture-green` < `icon-fixture-red`，
-    商店卡片按 name 升序排，所以第 1/2/3 张卡片依次是 blue/green/red）。
+包名（互不相同，且按字节序的**字典序**要心里有数：`icon-a-blue` < `icon-a-green` < `icon-a-red`，
+    商店卡片按 name 升序排，所以第 0/1/2 张卡片依次是 blue/green/red；负向包 `icon-z-*`
+    全排在它们后面，且 `icon-z-gone` < `icon-z-none` < `icon-z-sysnm`）。
 
-负向夹具（--negatives，给"四种失败回退"判据用；与三张真图**同一条 spec 通道**）：
-    icon-neg-badpng   files[] 里放**截断的 PNG**（前 60 B）-> 解码失败 reason=decode
-    icon-neg-dotdot   manifest.icon 含 `..`                    -> reason=dotdot
-    icon-neg-sysname  manifest.icon = "terminal"（非绝对路径）  -> reason=sysname/not-abs
-    icon-neg-gone     manifest.icon 指向的文件**在装完后被删**（`remove` 掉该包）-> reason=open
-                      （fixture 侧只负责把文件打进去；"删"由任务文件的 remove 完成）
+负向/系统名夹具（--negatives；与三张真图**同一条 spec 通道**；manifest 里每条带 expect 字段）：
+    icon-z-badpng   files[] 里放**截断的 PNG**（前 60 B）-> 解码失败 reason=decode
+    icon-z-dotdot   manifest.icon 含 `..`                    -> reason=dotdot
+    icon-z-gone     manifest.icon 指向的文件**在装完后被删**（`remove` 掉该包）-> reason=open
+                    （fixture 侧只负责把文件打进去；"删"由任务文件的 remove 完成）
+    icon-z-sysnm    ★ v0.14.2 起是**正向**：manifest.icon = "terminal"（非绝对路径 = 系统图标名），
+                    实现会去解 /etc/iconpack.bin 的 kind=66/size=48 条目
+                    -> `icon decode ok … path=pack:apps/terminal@48.png w=48 h=48 kind=sysname`
+    icon-z-none     manifest.icon = "no-such-icon"（非路径，且不在名字表里）
+                    -> `icon fallback … reason=name-missing why=not-in-table`
+                    ★ 这条与 sysnm 是**成对**的判据：一个证明"名字能解出包里的字节"，
+                      一个证明"表里没有的名字如实回退、绝不假装成功"。
 
 用法
     py -3 tools/mk_icon_fixture.py --out build64/iconfix
@@ -82,11 +88,18 @@ PATTERNS = [
 ]
 
 # 负向夹具：name -> (kind, manifest.icon, files[] 计划)
+#   ★ v0.14.2：sysname（manifest.icon 不以 '/' 开头）**不再是回退** —— 名字形态现在会真的
+#     去解 /etc/iconpack.bin（名字表：terminal/settings/mypc/...），这一条现在是**正向**夹具：
+#     期望 `[STORE] icon decode ok … path=pack:apps/terminal@48.png w=48 h=48 kind=sysname`。
+#     "名字不在表里"才是回退，由 none（icon = "no-such-icon"）负责：
+#     `[STORE] icon fallback … reason=name-missing why=not-in-table`。
+#   每条负向条目在 manifest 里带 expect 字段（fallback / sysname-decode），测试侧按它分流。
 NEGATIVES = [
     ("icon-z-badpng",  "badpng",  "/usr/share/icon-z-badpng/icon.png", "badpng"),
     ("icon-z-dotdot",  "dotdot",  "/usr/share/icon-z-dotdot/../../../etc/passwd", None),
-    ("icon-z-sysnm", "sysname", "terminal", None),
+    ("icon-z-sysnm",   "sysname", "terminal", None),
     ("icon-z-gone",    "gone",    "/usr/share/icon-z-gone/icon.png", "goodpng"),
+    ("icon-z-none",    "none",    "no-such-icon", None),
 ]
 
 
@@ -243,11 +256,18 @@ def write_fixture(out_dir, negatives=False, build=False, quiet=False):
             spec = _spec_one(name, summary, "负向 %s" % kind, icon, files)
             spec_path = os.path.join(spec_neg, "spec_%s.json" % name)
             _write_json(spec_path, spec)
+            # ★ v0.14.2：sysname 形态不再是"回退" —— 名字形态现在会真的去解 /etc/iconpack.bin，
+            #   所以 manifest 里显式登记本条夹具的**期望结论**，测试侧直接按它分流判据：
+            #     expect="sysname-decode" -> 正向（decode ok + kind=sysname）
+            #     expect="fallback"       -> 回退（icon fallback + 不许 decode ok）
+            expect = "sysname-decode" if kind == "sysname" else "fallback"
             manifest["negatives"].append({"name": name, "kind": kind, "icon": icon,
+                                          "expect": expect,
                                           "spec": spec_path, "summary": summary})
             manifest["specs"].append(spec_path)
             if not quiet:
-                print("%s neg=%s kind=%s icon=%s（失败回退判据用）" % (TAG, name, kind, icon))
+                print("%s neg=%s kind=%s icon=%s expect=%s（回退/系统名判据用）"
+                      % (TAG, name, kind, icon, expect))
 
     man_path = os.path.join(out_dir, "manifest.json")
     _write_json(man_path, manifest)
@@ -388,12 +408,21 @@ def self_test():
            all(any(f["path"] == "usr/share/%s/icon.png" % n for f in
                    json.load(open(p, encoding="utf-8"))["packages"][0]["files"])
                for p, n in zip(man["specs"][:3], names)))
-        ck("负向夹具 4 个（badpng/dotdot/sysname/gone）",
-           [n["kind"] for n in man["negatives"]] == ["badpng", "dotdot", "sysname", "gone"],
+        ck("负向/系统名夹具 5 个（badpng/dotdot/sysname/gone/none）",
+           [n["kind"] for n in man["negatives"]]
+           == ["badpng", "dotdot", "sysname", "gone", "none"],
            str([n["kind"] for n in man["negatives"]]))
-        ck("dotdot 的 icon 真的含 `..`、sysname 的 icon 真的不是绝对路径",
+        ck("dotdot 的 icon 真的含 `..`、sysname 的 icon 真的不是绝对路径（= 名字形态）",
            ".." in man["negatives"][1]["icon"] and not man["negatives"][2]["icon"].startswith("/"),
            "%s / %s" % (man["negatives"][1]["icon"], man["negatives"][2]["icon"]))
+        ck("none 的 icon = no-such-icon（非路径、且不在名字表里 -> 回退 name-missing/not-in-table）",
+           man["negatives"][4]["icon"] == "no-such-icon"
+           and not man["negatives"][4]["icon"].startswith("/"),
+           man["negatives"][4]["icon"])
+        ck("expect 标记：只有 sysname 是正向解码（其余 4 个走回退）",
+           [n["expect"] for n in man["negatives"]]
+           == ["fallback", "fallback", "sysname-decode", "fallback", "fallback"],
+           str([(n["name"], n["expect"]) for n in man["negatives"]]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -409,7 +438,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="mk_icon_fixture.py",
                                 description="造 3 张互不相同的真 PNG 图标 + spec + 清单（纯标准库）")
     ap.add_argument("--out", metavar="DIR", default=None, help="输出目录")
-    ap.add_argument("--negatives", action="store_true", help="连四种失败回退夹具一起造")
+    ap.add_argument("--negatives", action="store_true",
+                    help="连 5 个负向/系统名夹具一起造（4 个回退 + 1 个系统图标名正向）")
     ap.add_argument("--build", action="store_true", help="连 .vpm + Packages 一起出（调 vpm_build/vpm_repo）")
     ap.add_argument("--size", type=int, default=64, help="PNG 边长（默认 64，契约值别改）")
     ap.add_argument("-q", "--quiet", action="store_true")

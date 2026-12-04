@@ -1289,8 +1289,14 @@ static bool blk_read(uint32_t blk, uint8_t* buf) {
 //   实测 load_ms=30444（≈30 s，5.6 ms/命令）—— 完全是命令延迟在主导，不是带宽。
 //   这里把**物理连续**的数据块并成一条命令（一次最多 VFS_READ_BATCH_SECT64 个扇区），
 //   命令数降到 ~1/32。与 ino_cache_fill 的 32 扇区窗口读同一个思路（那条注释里已有同款实测）。
-#define VFS_READ_BATCH_SECT64 32u
+//   ★ v0.14.2：32 -> 128 扇区（16 KiB -> 64 KiB）。注意这一改**只省命令固定开销**：
+//     实测每扇区边际成本 ≈3 ms（PATA PIO 的逐扇区 DRQ 握手），而命令固定开销只有 ≈2.5 ms，
+//     所以理论收益 ≤2%（[ELF64] perf 的 copy_ms 会给出实测值）。
+//     真正的瓶颈与后续路线写在 docs/方案_v0142_读盘与图标.md，别把这条改动当"提速 4 倍"。
+//     `[VFS64] read batch` 打点把生效值摊在串口上（改前/改后对照的依据，勿删）。
+#define VFS_READ_BATCH_SECT64 128u
 static uint8_t g_rdbuf[VFS_READ_BATCH_SECT64 * 512u];
+static int g_rd_batch_logged = 0;
 
 static bool blk_write(uint32_t blk, const uint8_t* buf) {
     if (blk >= g_blocks) { log_bad_block(blk); return false; }
@@ -3394,6 +3400,18 @@ static int read_at_inode(const uint8_t* ino, uint32_t off, void* buf, uint32_t l
         while (i + nblk < last && nblk < VFS_READ_BATCH_SECT64 &&
                rmap_get(&r, ino, i + nblk, &blk2) && blk2 == blk + nblk) {
             nblk++;
+        }
+        if (!g_rd_batch_logged) {
+            g_rd_batch_logged = 1;
+            dbg64_line_begin64();
+            dbg64_str("[VFS64] read batch sect=");
+            dbg64_dec(VFS_READ_BATCH_SECT64);
+            dbg64_str(" bytes=");
+            dbg64_dec((uint64_t)VFS_READ_BATCH_SECT64 * 512ull);
+            dbg64_str(" first_nblk=");
+            dbg64_dec(nblk);
+            dbg64_nl();
+            dbg64_line_end64();
         }
         if (!dev_read(g_start + blk, nblk, g_rdbuf)) return -1;
         for (uint32_t j = 0; j < nblk; j++) {

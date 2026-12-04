@@ -139,16 +139,20 @@ static inline int st_panel_h(int cap_h, int list_h) {
  *   写进该槽自己的固定缓冲，然后 stbi64_arena_reset() 把 arena 整片回收：
  *     · 槽里的像素与 arena 无关，后续解码永远覆盖不到它；
  *     · 绘制时是 40×40 -> 40×40 的直拷 + alpha 混合（每帧零缩放、零解码）。
- *   48 槽 × 6400 B ≈ 307 KB 静态缓冲：注意本目录用 `-fno-zero-initialized-in-bss`，
- *   所以它进 `.data`（**文件字节**也会涨，实测值见 build_store.sh 注释/交接单），
- *   不是只涨 memsz —— 这在 1 MiB 上限内是划算的（换来"缓存永不失效"的确定性）。 */
+ *   ★ v0.14.2：48 × 6400 B = 307,200 B 现在**不再进 .data**，而是启动时 mmap 一块
+ *   "图标池"（本目录用 `-fno-zero-initialized-in-bss`，静态数组会把 307 KB 真的写进
+ *   ELF 文件字节；mmap 池不进 ELF）。`px` 因此改成**指向池内本槽**的指针：
+ *     · 分配失败 = px 为 0 -> st_img_icon 打 `reason=no-pool` 回退（绝不越界写）；
+ *     · 槽内缓冲依旧与 stb 竞技场无关，"缓存永不失效"的确定性一分没减。
+ */
 #define ST_ICON_CACHE   48
 #define ST_ICON_MAX_PX  256                                /* 单边像素上限（超过就回退，不解超大图） */
 #define ST_ICON_EXT_MAX 5                                  /* ".jpeg" 这种 4 字符扩展名 + NUL */
+#define ST_ICON_POOL_BYTES (ST_ICON_CACHE * ST_CARD_ICON * ST_CARD_ICON * 4)  /* 307,200 = mmap 池 */
 struct StIcon {
-    char     path[VPIDX_ICON];      /* 缓存 key（与索引记录的 icon 同一上限 128 B） */
+    char     path[VPIDX_ICON];      /* 缓存 key（与索引记录的 icon 同一上限 128 B；系统图标名存 "pack:<sub>/<name>@<size>.png"） */
     int      w, h;                  /* **源图**尺寸（打点 src=<w>x<h> 用；画的时候是 40×40） */
-    uint8_t  px[ST_CARD_ICON * ST_CARD_ICON * 4];   /* 40×40 RGBA（解码后立刻缩好，与 arena 无关） */
+    uint8_t* px;                    /* -> mmap 图标池里本槽的 40×40 RGBA（与 arena 无关） */
     uint32_t sha1;                  /* 解码时算的 sha256 前 4 字节（诊断/身份，不是完整哈希） */
     uint32_t last;                  /* 最近命中的帧号（LRU 依据） */
     uint8_t  used;

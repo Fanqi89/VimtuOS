@@ -23,9 +23,16 @@
  *
  * 打点（验收按这些行 grep，格式勿改）：
  *   [STORE] img arena bytes=<n> ok=<0|1>
- *   [STORE] icon decode ok name=<pkg> path=<path> w=<w> h=<h> bytes=<n> sha256=<16hex>
+ *   [STORE] icon pool bytes=307200 ok=<0|1> slots=48       （★ v0.14.2：图标缓存池在 mmap 里，不进 ELF）
+ *   [STORE] iconpack open path=/etc/iconpack.bin bytes=<n> entries=<n> ok=1
+ *   [STORE] iconpack absent reason=<no-buf|open|header|magic|version|entries|size|table> path=…
+ *   [STORE] icon decode ok name=<pkg> path=<path> w=<w> h=<h> bytes=<n> sha256=<16hex> kind=<file|sysname>
+ *                                  （★ kind=file = 卷内 PNG；kind=sysname = 内置图标包里的**同名同源**图标，
+ *                                     path 形如 pack:apps/terminal@48.png）
  *   [STORE] icon decode count=<n> frame=<f>          （每次真解码后一行）
- *   [STORE] icon fallback name=<pkg> icon=<原文> reason=<no-path|old-index|sysname|dotdot|url|too-long|ext|open|too-big|decode>
+ *   [STORE] icon fallback name=<pkg> icon=<原文> reason=<no-path|old-index|sysname|dotdot|url|too-long|ext|open|too-big|decode|no-pool>
+ *                                  （★ v0.14.2：系统图标名的回退原因细分 reason=<name-missing|bad-entry>+why=；
+ *                                     `sysname` 这一条**只在旧库里出现过**，现在名字形态会真的解码）
  *                                  （★ **同一 icon 原文只打一行**：卡片每帧重画，逐帧打会把串口刷爆，
  *                                     也会放大成"每帧一次失败的 open"。安装/卸载清该包缓存后会重新打一次）
  *   [STORE] icon cache hit name=<pkg> path=<path>     （**每帧第一次**命中才打，避免刷屏）
@@ -38,7 +45,9 @@
 #include "st.h"
 #include <string.h>
 
-/* 商店口径的三个上限（-D 也可覆盖，但这些值就是本进程的正确值，写在源码里更好核对） */
+/* 内置图标包（名字表 + 包格式）：与内核 kernel/icons64.cpp 的表逐条对拍，见头文件注释 */
+#include "../lib/iconpack64.h"
+
 #ifndef STBI64_ARENA_BYTES
 #define STBI64_ARENA_BYTES (512u * 1024u)
 #endif
@@ -55,8 +64,9 @@
 /* 图标路径长度上限（字符）：>120 直接回退（记录上限 127 B，留出余量给日志/拼接） */
 #define STI_ICON_PATH_MAX 120
 
-/* ==================== 缓存 ==================== */
+/* ==================== 缓存（★ v0.14.2：像素在 mmap 池里，不进 ELF）==================== */
 static struct StIcon g_icon[ST_ICON_CACHE];
+static uint8_t* g_pool;           /* 48 × 6400 B = 307,200 B mmap 池（分配失败则图标全回退） */
 static int    g_frame;            /* 当前帧号（st_img_frame 写） */
 static int    g_hit_logged;       /* 本帧是否已经打过 cache hit / blit（每帧各只打一行） */
 static int    g_decodes;          /* 累计真解码次数（decode count 的分子） */
@@ -90,11 +100,22 @@ int st_img_init(void) {
             g_fbuf_cap = (unsigned long)STBI64_MAX_FILE;
         }
     }
+    /* ★ v0.14.2：图标缓存池（48 槽 × 40×40 RGBA）。以前是 307 KB 静态数组，因为本目录用
+     *   `-fno-zero-initialized-in-bss` 会**真的写进 store.elf 的 .data**（实测 128 KB -> 518 KB）；
+     *   改成 mmap 之后 ELF 里只多一条分配调用。分配失败不致命：px=0 时图标走 no-pool 回退。 */
+    if (!g_pool) {
+        const long rc = (long)__v64_syscall(9, 0, (long)ST_ICON_POOL_BYTES, 3, 0x22, -1);
+        if (rc > 0) g_pool = (uint8_t*)(unsigned long)rc;
+    }
+    for (int i = 0; i < ST_ICON_CACHE; i++)
+        g_icon[i].px = g_pool ? (g_pool + (unsigned long)i * (unsigned long)(ST_CARD_ICON * ST_CARD_ICON * 4)) : 0;
     /* 打点一次：arena 是 mmap 的（不进 ELF），把字节数摊在串口上以便验收对账 */
     printf("[STORE] img arena bytes=%u ok=%d\n",
            (unsigned)stbi64_arena_bytes(), g_fbuf ? 1 : 0);
+    printf("[STORE] icon pool bytes=%u ok=%d slots=%d\n",
+           (unsigned)ST_ICON_POOL_BYTES, g_pool ? 1 : 0, ST_ICON_CACHE);
     sti_log_fflush();
-    return (g_fbuf && stbi64_arena_bytes()) ? 1 : 0;
+    return (g_fbuf && stbi64_arena_bytes() && g_pool) ? 1 : 0;
 }
 
 void st_img_frame(int frame) {
@@ -332,38 +353,15 @@ static int sti_fallback(const char* pkg, const char* icon, const char* reason, c
     return 0;
 }
 
-/* ==================== 解析 + 解码（唯一入口）====================
- * 分支顺序就是方案 §A4 表的顺序；每个分支都打**同一行**格式的 fallback（reason 不同）。
- * 返回 1 = 有真图（g_cur_* 指向该槽的 40×40）；0 = 回退（调用方画色块 + 首字母）。 */
-int st_img_icon(const char* name, const char* icon) {
-    const char* pkg = (name && name[0]) ? name : "-";
-    g_cur_px = 0;
-    g_cur_w = g_cur_h = g_cur_comp = 0;
-
-    /* ① 空串：v1 旧库的 icon 一律是空串（记录里根本没有这一格），要能分辨出来 */
-    if (!icon || !icon[0])
-        return sti_fallback(pkg, "", (st_db_ver() == 1) ? "old-index" : "no-path", 0);
-    /* ② 不以 '/' 开头 = 系统图标名（方案 §A3 的另一种形态）：本轮**不解**系统图标包，如实回退 */
-    if (icon[0] != '/')
-        return sti_fallback(pkg, icon, "sysname", 0);
-    /* ③ 路径穿越：卷内绝对路径里出现 ".." 一律不认 */
-    if (sti_has(icon, ".."))
-        return sti_fallback(pkg, icon, "dotdot", 0);
-    /* ④ URL（"://"）：图标只认卷内路径，不联网取图（铁律：只有点安装才下载包体） */
-    if (sti_has(icon, "://"))
-        return sti_fallback(pkg, icon, "url", 0);
-    /* ⑤ 太长（记录上限 127 B，这里再收一道 120） */
-    if (sti_strlen(icon) > STI_ICON_PATH_MAX)
-        return sti_fallback(pkg, icon, "too-long", 0);
-    /* ⑥ 扩展名：只认 stb 编进来的三种（png/bmp/jpg/jpeg） */
-    if (!sti_ext_ok(icon))
-        return sti_fallback(pkg, icon, "ext", 0);
-
-    /* ⑦ 缓存命中：**每帧只打第一行**（一屏 9~15 张卡片，逐张打会把串口刷满）。
-     *   ★ 命中时像素已经在槽里（40×40 RGBA），所以下面这条 blit 打点能证明"画的不是色块"。 */
+/* ==================== 缓存命中 / 落缓存（两条来源共用）====================
+ * ★ key 是**缓存 key**（路径形态 = 卷内绝对路径；系统图标名形态 = "pack:<sub>/<name>@<size>.png"），
+ *   logpath 只是打点里 path= 的显示值。两条来源走**同一段**落缓存代码，
+ *   所以"解码后立刻缩进槽自有缓冲 + 立刻 reset arena"这条假绿防线只有一处实现（见文件头 ★★）。 */
+static int sti_cache_take(const char* pkg, const char* key) {
     for (int i = 0; i < ST_ICON_CACHE; i++) {
-        if (!g_icon[i].used || !sti_streq(g_icon[i].path, icon)) continue;
+        if (!g_icon[i].used || !sti_streq(g_icon[i].path, key)) continue;
         struct StIcon* e = &g_icon[i];
+        if (!e->px) continue;                       /* 池没分到：当作没命中，让调用方走回退 */
         e->last = (uint32_t)g_frame;
         g_cur_px = e->px;
         g_cur_w = ST_CARD_ICON;
@@ -378,73 +376,281 @@ int st_img_icon(const char* name, const char* icon) {
         }
         return 1;
     }
+    return 0;
+}
+
+/* 把 n 字节图像（在 g_fbuf 里）缩成 40×40 落进缓存槽。
+ *   tint_kind != 0 -> 这是**包里的掩膜图标**（白形 + alpha），按 kind 上色后再缩放；
+ *   tint_kind == 0 -> 原色（应用自带的彩色 PNG）。
+ * 返回 1 = 成功（并已打 decode ok）；0 = 失败（已打 fallback）。 */
+static int sti_store_image(const char* pkg, const char* key, const char* logpath, int n, int tint_kind) {
+    int w = 0, h = 0, c = 0;
+    if (!stbi_info_from_memory(g_fbuf, n, &w, &h, &c))
+        return sti_fallback(pkg, logpath, "decode", 0);
+    if (w <= 0 || h <= 0 || w > ST_ICON_MAX_PX || h > ST_ICON_MAX_PX) {
+        char ex[32];
+        (void)st_fmt(ex, (int)sizeof ex, " w=%d h=%d", w, h);
+        return sti_fallback(pkg, logpath, "too-big", ex);
+    }
+    int dw = 0, dh = 0, dc = 0;
+    const int want = (c >= 4) ? 4 : 3;
+    stbi64_arena_reset();
+    if (!stbi64_decode(g_fbuf, n, want, &dw, &dh, &dc)) {
+        char ex[64];
+        (void)st_fmt(ex, (int)sizeof ex, " why=%s", stbi64_err());
+        stbi64_arena_reset();                       /* 失败也回收：下一次解码从干净状态开始 */
+        return sti_fallback(pkg, logpath, "decode", ex);
+    }
+    const uint8_t* src = stbi64_pixels();
+    if (!src || dw <= 0 || dh <= 0) {
+        stbi64_arena_reset();
+        return sti_fallback(pkg, logpath, "decode", 0);
+    }
+    /* ★ 掩膜上色：包里的图标是"白色形状 + alpha 覆盖率"，RGB 换成 palette 才与开始菜单同色。
+     *   只对 4 通道（有 alpha）做，且必须在**缩放之前**做。 */
+    if (tint_kind > 0 && dc >= 4) {
+        const uint32_t rgb = (tint_kind >= 64) ? iconpk_app_color64(tint_kind) : ICONPK_SYS_FG64;
+        uint8_t* m = (uint8_t*)(unsigned long)(const unsigned long)src;
+        const uint8_t r = (uint8_t)((rgb >> 16) & 0xFFu);
+        const uint8_t g = (uint8_t)((rgb >> 8) & 0xFFu);
+        const uint8_t b = (uint8_t)(rgb & 0xFFu);
+        for (int i = 0, np = dw * dh; i < np; i++) { m[i * 4] = r; m[i * 4 + 1] = g; m[i * 4 + 2] = b; }
+    }
+    const int slot = sti_slot();
+    struct StIcon* e = &g_icon[slot];
+    if (!e->px) {                                   /* 池没分到：绝不往空指针写 */
+        stbi64_arena_reset();
+        return sti_fallback(pkg, logpath, "no-pool", 0);
+    }
+    int k = 0;
+    for (; key[k] && k < (int)sizeof(e->path) - 1; k++) e->path[k] = key[k];
+    e->path[k] = 0;
+    e->w = dw;
+    e->h = dh;
+    st_scale_nn_rgba(e->px, ST_CARD_ICON, ST_CARD_ICON, src, dw, dh, dc);
+    e->last = (uint32_t)g_frame;
+    e->used = 1;
+    char sha16[17];
+    sti_sha16(g_fbuf, n, sha16);
+    {   /* sha1 字段 = sha256 前 8 个十六进制字符数值化（诊断用身份，不是独立哈希） */
+        uint32_t id = 0;
+        for (int i = 0; i < 8; i++) {
+            const char ch = sha16[i];
+            const uint32_t nib = (ch >= 'a') ? (uint32_t)(ch - 'a' + 10)
+                                            : (uint32_t)(ch - '0');
+            id = (id << 4) | nib;
+        }
+        e->sha1 = id;
+    }
+    stbi64_arena_reset();                           /* 像素已拷进槽：整片 arena 立刻回收 */
+    g_decodes++;
+    g_cur_px = e->px;
+    g_cur_w = ST_CARD_ICON;
+    g_cur_h = ST_CARD_ICON;
+    g_cur_comp = 4;
+    printf("[STORE] icon decode ok name=%s path=%s w=%d h=%d bytes=%d sha256=%s kind=%s\n",
+           pkg, logpath, dw, dh, n, sha16, (tint_kind > 0) ? "sysname" : "file");
+    printf("[STORE] icon decode count=%d frame=%d\n", g_decodes, g_frame);
+    sti_log_fflush();
+    return 1;
+}
+/* ==================== ★ v0.14.2：系统图标名 -> 内置图标包 ====================
+ * 现场：`Manifest-Icon: terminal` 这类**不以 '/' 开头**的图标名，以前只打 reason=sysname 就回退。
+ * 现在按"名字 -> kind -> 包内 (kind,size) 条目 -> PNG 字节 -> stb 解码 -> 着色 -> 40×40"解析。
+ *
+ * 为什么直接读 `/etc/iconpack.bin` 而不是 /icons/<sub>/<name>@<size>.png：
+ *   · 包是**每个卷都一定有的单个文件**（38,401 B，tools/demo_pack_win.py 无条件装卷），
+ *     而逐文件 PNG 依赖 build/icons 的收集结果（还混着历史 @48 残留）；
+ *   · 包里的字节与内核 icons64 解码的是**同一段 blob**，sha256 能逐字对上 —— 这就是"同源"的硬证据；
+ *   · 不需要动内核 ABI（ring3 自己解析 24 B 头 + 32 B 条目，格式见 user/lib/iconpack64.h）。
+ * 回退仍然存在且可触发：包缺失/坏包 -> reason=name-missing why=no-pack；
+ *   名字不在表里 -> reason=name-missing why=not-in-table；条目非法 -> reason=bad-entry。绝不假装有图标。 */
+struct StiPackEnt { uint32_t kind, size, off, len, crc, flags, w, h; };
+static struct {
+    int       state;        /* 0=还没试过 1=可用 2=不可用 */
+    int       fd;
+    int       entries;
+    uint32_t  bytes;
+    struct StiPackEnt e[ICONPK_MAX_ENTRIES];
+} g_pack;
+
+static uint32_t sti_rd32(const unsigned char* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* pread 补齐（内核单次 pread 上限 4096，见 kernel/syscall64.cpp 的 LX64_READ_MAX）。
+ * 返回实际读到的字节数（< len 表示文件短了/出错）。 */
+static int sti_pread_all(int fd, void* buf, int len, long off) {
+    int got = 0;
+    while (got < len) {
+        int chunk = len - got;
+        if (chunk > 4096) chunk = 4096;
+        const ssize_t r = pread(fd, (unsigned char*)buf + got, (size_t)chunk, (off_t)(off + got));
+        if (r < 0) return -1;
+        if (r == 0) break;
+        got += (int)r;
+    }
+    return got;
+}
+
+/* 惰性打开 + 解析包头/条目表（整个进程只做一次）。返回 1 = 可用。 */
+static int sti_pack_ensure(void) {
+    if (g_pack.state) return g_pack.state == 1;
+    g_pack.state = 2;
+    if (!g_fbuf) {
+        printf("[STORE] iconpack absent reason=no-buf\n");
+        sti_log_fflush();
+        return 0;
+    }
+    g_pack.fd = open(ICONPK_VFS_PATH, O_RDONLY);
+    if (g_pack.fd < 0) {
+        printf("[STORE] iconpack absent reason=open path=%s\n", ICONPK_VFS_PATH);
+        sti_log_fflush();
+        return 0;
+    }
+    const char* why = 0;
+    if (sti_pread_all(g_pack.fd, g_fbuf, (int)ICONPK_HDR_BYTES, 0) != (int)ICONPK_HDR_BYTES) why = "header";
+    else {
+        static const char MAG[ICONPK_MAGIC_LEN + 1] = "VIMTUI01";
+        for (unsigned i = 0; i < ICONPK_MAGIC_LEN && !why; i++)
+            if (g_fbuf[i] != (unsigned char)MAG[i]) why = "magic";
+        if (!why && sti_rd32(g_fbuf + 8) != 1u) why = "version";
+        const uint32_t ents = why ? 0u : sti_rd32(g_fbuf + 12);
+        const uint32_t tot  = why ? 0u : sti_rd32(g_fbuf + 16);
+        if (!why && (ents == 0u || ents > ICONPK_MAX_ENTRIES)) why = "entries";
+        if (!why && (tot < ICONPK_HDR_BYTES + ICONPK_REC_BYTES * ents || tot > ICONPK_MAX_BYTES)) why = "size";
+        if (!why) {
+            const int tab = (int)(ICONPK_REC_BYTES * ents);
+            if (sti_pread_all(g_pack.fd, g_fbuf, tab, (long)ICONPK_HDR_BYTES) != tab) why = "table";
+        }
+        if (!why) {
+            g_pack.entries = (int)ents;
+            g_pack.bytes = tot;
+            for (int i = 0; i < g_pack.entries; i++) {
+                const unsigned char* p = g_fbuf + (unsigned)(i * (int)ICONPK_REC_BYTES);
+                struct StiPackEnt* t = &g_pack.e[i];
+                t->kind  = sti_rd32(p + 0);  t->size  = sti_rd32(p + 4);
+                t->off   = sti_rd32(p + 8);  t->len   = sti_rd32(p + 12);
+                t->crc   = sti_rd32(p + 16); t->flags = sti_rd32(p + 20);
+                t->w     = sti_rd32(p + 24); t->h     = sti_rd32(p + 28);
+            }
+        }
+    }
+    if (why) {
+        printf("[STORE] iconpack absent reason=%s path=%s\n", why, ICONPK_VFS_PATH);
+        sti_log_fflush();
+        return 0;
+    }
+    g_pack.state = 1;
+    printf("[STORE] iconpack open path=%s bytes=%u entries=%d ok=1\n",
+           ICONPK_VFS_PATH, (unsigned)g_pack.bytes, g_pack.entries);
+    sti_log_fflush();
+    return 1;
+}
+
+/* 同一个 kind 选档：优先"不小于需求的最小档"，没有更大的就取最大档（与内核 ic_pick 同语义）。 */
+static const struct StiPackEnt* sti_pack_pick(int kind, int want) {
+    const struct StiPackEnt* best = 0;
+    for (int i = 0; i < g_pack.entries; i++) {
+        const struct StiPackEnt* e = &g_pack.e[i];
+        if ((int)e->kind != kind || (int)e->size < want) continue;
+        if (!best || e->size < best->size) best = e;
+    }
+    if (best) return best;
+    for (int i = 0; i < g_pack.entries; i++) {
+        const struct StiPackEnt* e = &g_pack.e[i];
+        if ((int)e->kind != kind) continue;
+        if (!best || e->size > best->size) best = e;
+    }
+    return best;
+}
+
+/* 名字形态入口：返回 1 = 有真图；0 = 回退（已打点）。 */
+static int sti_sysname(const char* pkg, const char* icon) {
+    const int kind = iconpk_kind_by_name64(icon);
+    if (kind < 0)
+        return sti_fallback(pkg, icon, "name-missing", " why=not-in-table");
+    if (!sti_pack_ensure())
+        return sti_fallback(pkg, icon, "name-missing", " why=no-pack");
+    const struct StiPackEnt* pe = sti_pack_pick(kind, ST_CARD_ICON);
+    if (!pe)
+        return sti_fallback(pkg, icon, "name-missing", " why=no-entry");
+    if (pe->len == 0u || pe->len > ICONPK_BLOB_MAX || pe->off < ICONPK_HDR_BYTES ||
+        pe->off >= g_pack.bytes || (unsigned long)pe->off + pe->len > (unsigned long)g_pack.bytes) {
+        char ex[48];
+        (void)st_fmt(ex, (int)sizeof ex, " off=%u len=%u", (unsigned)pe->off, (unsigned)pe->len);
+        return sti_fallback(pkg, icon, "bad-entry", ex);
+    }
+    const struct IconpkName64* nm = iconpk_by_kind64(kind);
+    /* 缓存 key 用伪路径（打点也用它）：一眼能看出"这是包里的、第几档" */
+    char key[VPIDX_ICON];
+    {
+        int k = 0;
+        const char* pre = "pack:";
+        for (int i = 0; pre[i] && k < (int)sizeof key - 1; i++) key[k++] = pre[i];
+        if (nm) {
+            for (int i = 0; nm->sub[i] && k < (int)sizeof key - 1; i++) key[k++] = nm->sub[i];
+            if (k < (int)sizeof key - 1) key[k++] = '/';
+            for (int i = 0; nm->name[i] && k < (int)sizeof key - 1; i++) key[k++] = nm->name[i];
+        } else {
+            for (int i = 0; icon[i] && k < (int)sizeof key - 1; i++) key[k++] = icon[i];
+        }
+        if (k < (int)sizeof key - 1) key[k++] = '@';
+        {   /* size 的十进制 */
+            char rev[12];
+            int rn = 0;
+            uint32_t v = pe->size;
+            if (!v) rev[rn++] = '0';
+            while (v && rn < (int)sizeof rev) { rev[rn++] = (char)('0' + (int)(v % 10u)); v /= 10u; }
+            while (rn > 0 && k < (int)sizeof key - 1) key[k++] = rev[--rn];
+        }
+        const char* ext = ".png";
+        for (int i = 0; ext[i] && k < (int)sizeof key - 1; i++) key[k++] = ext[i];
+        key[k] = 0;
+    }
+    if (sti_cache_take(pkg, key)) return 1;
+    const int got = sti_pread_all(g_pack.fd, g_fbuf, (int)pe->len, (long)pe->off);
+    if (got != (int)pe->len)
+        return sti_fallback(pkg, icon, "open", " why=pack-read");
+    /* flags bit0=0 -> 白形掩膜要上色；bit0=1 -> 颜色已烘焙，按原色画 */
+    return sti_store_image(pkg, key, key, got, (pe->flags & 1u) ? 0 : kind);
+}
+/* ==================== 解析 + 解码（唯一入口）====================
+ * 分支顺序就是方案 §A4 表的顺序；每个分支都打**同一行**格式的 fallback（reason 不同）。
+ * 返回 1 = 有真图（g_cur_* 指向该槽的 40×40）；0 = 回退（调用方画色块 + 首字母）。 */
+int st_img_icon(const char* name, const char* icon) {
+    const char* pkg = (name && name[0]) ? name : "-";
+    g_cur_px = 0;
+    g_cur_w = g_cur_h = g_cur_comp = 0;
+
+    /* ① 空串：v1 旧库的 icon 一律是空串（记录里根本没有这一格），要能分辨出来 */
+    if (!icon || !icon[0])
+        return sti_fallback(pkg, "", (st_db_ver() == 1) ? "old-index" : "no-path", 0);
+    /* ② 不以 '/' 开头 = 系统图标名（如 terminal / settings）：★ v0.14.2 起真的去内置图标包里解码。
+     *   包缺失、名字不在表里、条目非法都如实回退（reason=name-missing / bad-entry），绝不假装有图标。 */
+    if (icon[0] != '/')
+        return sti_sysname(pkg, icon);
+    /* ③ 路径穿越：卷内绝对路径里出现 ".." 一律不认 */
+    if (sti_has(icon, ".."))
+        return sti_fallback(pkg, icon, "dotdot", 0);
+    /* ④ URL（"://"）：图标只认卷内路径，不联网取图（铁律：只有点安装才下载包体） */
+    if (sti_has(icon, "://"))
+        return sti_fallback(pkg, icon, "url", 0);
+    /* ⑤ 太长（记录上限 127 B，这里再收一道 120） */
+    if (sti_strlen(icon) > STI_ICON_PATH_MAX)
+        return sti_fallback(pkg, icon, "too-long", 0);
+    /* ⑥ 扩展名：只认 stb 编进来的三种（png/bmp/jpg/jpeg） */
+    if (!sti_ext_ok(icon))
+        return sti_fallback(pkg, icon, "ext", 0);
+
+    /* ⑦ 缓存命中（每帧只打第一行；命中时像素已在槽里，blit 打点能证明画的是真图） */
+    if (sti_cache_take(pkg, icon)) return 1;
 
     /* ⑧ 读文件 */
     const int n = sti_read_file(icon);
     if (n <= 0)
         return sti_fallback(pkg, icon, "open", 0);
 
-    /* ⑨ 先探尺寸：单边 > 256 就拒绝（在**解码前**拒绝，否则 arena 会先被撑爆） */
-    {
-        int w = 0, h = 0, c = 0;
-        if (!stbi_info_from_memory(g_fbuf, n, &w, &h, &c))
-            return sti_fallback(pkg, icon, "decode", 0);
-        if (w <= 0 || h <= 0 || w > ST_ICON_MAX_PX || h > ST_ICON_MAX_PX) {
-            char ex[32];
-            (void)st_fmt(ex, (int)sizeof ex, " w=%d h=%d", w, h);
-            return sti_fallback(pkg, icon, "too-big", ex);
-        }
-        /* ⑩ 真解码：有 alpha 的图要 4 通道（卡片是圆角，透明度得留住），否则 3 通道省 1/4 内存。
-         *   ★ arena 在这一步之前一定是空的（下面每条路径都 reset），所以不会再"吃光"。 */
-        int dw = 0, dh = 0, dc = 0;
-        const int want = (c >= 4) ? 4 : 3;
-        stbi64_arena_reset();
-        if (!stbi64_decode(g_fbuf, n, want, &dw, &dh, &dc)) {
-            char ex[64];
-            (void)st_fmt(ex, (int)sizeof ex, " why=%s", stbi64_err());
-            stbi64_arena_reset();                       /* 失败也回收：下一次解码从干净状态开始 */
-            return sti_fallback(pkg, icon, "decode", ex);
-        }
-        const uint8_t* src = stbi64_pixels();
-        if (!src || dw <= 0 || dh <= 0) {
-            stbi64_arena_reset();
-            return sti_fallback(pkg, icon, "decode", 0);
-        }
-        /* ⑪ 落缓存：**先把像素缩进槽自己的缓冲**，再回收 arena。
-         *   这一步是"缓存不再被后续解码覆盖"的唯一保证（见文件头 ★★）。 */
-        const int slot = sti_slot();
-        struct StIcon* e = &g_icon[slot];
-        int k = 0;
-        for (; icon[k] && k < (int)sizeof(e->path) - 1; k++) e->path[k] = icon[k];
-        e->path[k] = 0;
-        e->w = dw;
-        e->h = dh;
-        st_scale_nn_rgba(e->px, ST_CARD_ICON, ST_CARD_ICON, src, dw, dh, dc);
-        e->last = (uint32_t)g_frame;
-        e->used = 1;
-
-        char sha16[17];
-        sti_sha16(g_fbuf, n, sha16);
-        {   /* sha1 字段 = sha256 前 8 个十六进制字符数值化（诊断用身份，不是独立哈希） */
-            uint32_t id = 0;
-            for (int i = 0; i < 8; i++) {
-                const char ch = sha16[i];
-                const uint32_t nib = (ch >= 'a') ? (uint32_t)(ch - 'a' + 10)
-                                                : (uint32_t)(ch - '0');
-                id = (id << 4) | nib;
-            }
-            e->sha1 = id;
-        }
-        stbi64_arena_reset();                           /* 像素已拷进槽：整片 arena 立刻回收 */
-        g_decodes++;
-        g_cur_px = e->px;
-        g_cur_w = ST_CARD_ICON;
-        g_cur_h = ST_CARD_ICON;
-        g_cur_comp = 4;
-        printf("[STORE] icon decode ok name=%s path=%s w=%d h=%d bytes=%d sha256=%s\n",
-               pkg, icon, dw, dh, n, sha16);
-        printf("[STORE] icon decode count=%d frame=%d\n", g_decodes, g_frame);
-        sti_log_fflush();
-        return 1;
-    }
+    /* ⑨~⑪ 探尺寸 / 真解码 / 落缓存：与系统图标名那条走**同一段**（见 sti_store_image） */
+    return sti_store_image(pkg, icon, icon, n, 0);
 }
