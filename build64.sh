@@ -1811,6 +1811,11 @@ echo "==> ★ v0.5.11：把数据分区（VimtuFS2 卷）**并入安装载荷** 
 echo "==> ★ v0.12.9：浏览器 /bin/browser（NetSurf 核心 + vimtu fetcher）"
 BROWSER_OK=0
 if [ -f third_party/netsurf/content/fetch.c ]; then
+    # ★ v0.14.2（M0）：JS 绑定生成链 —— nsgenbind 宿主工具 → 223 个 .c（绑定）。
+    #   必须排在 core 构建之前：netsurf_core_build_win.sh 的 javascript 组会去
+    #   build64/netsurf/gen/duktape/*.c 里收源码，缺了它会直接报错停下（不给"编过但没接上 JS"）。
+    bash tools/nsgenbind_build_win.sh    || echo "WARN: nsgenbind 构建失败（JS 绑定生成不出来）"
+    bash tools/netsurf_gen_bindings.sh   || echo "WARN: JS 绑定生成失败（javascript 组会缺源）"
     bash tools/netsurf_lib_build_win.sh  || echo "WARN: netsurf 依赖库构建失败"
     bash tools/netsurf_core_build_win.sh || echo "WARN: netsurf 核心构建失败"
     bash tools/browser_build_win.sh      || echo "WARN: browser.elf 构建失败"

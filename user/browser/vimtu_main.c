@@ -1382,6 +1382,16 @@ static int vimtu_main(int argc, char **argv, char **envp)
         return 1;
     }
     nsoption_set_bool(core_select_menu, true);      /* 没有原生下拉菜单，用核心内建的 */
+    /* ★ v0.14.2（M0）：把 JS 引擎真正打开。
+     *   两件事缺一不可：① 编译期真的把 duktape 编进了 libnetsurfcore.a（handlers 组的
+     *   javascript 子组）；② 运行期这个选项为 true。上游 desktop/options.h:127 的默认值是
+     *   **false**，而 dukky.c:583 里那句 nsoption_set_bool(enable_javascript, true) 是
+     *   **被注释掉的** —— 只做①不做②，页面里的 <script> 一条都不会跑，
+     *   html.c:503 的 c->enable_scripting 会一直是 false（box_construct / dom_event 全靠它）。
+     *   打点 enable_scripting 的取值，让"开了没生效"与"生效了但脚本报错"一眼可分。 */
+    nsoption_set_bool(enable_javascript, true);
+    vimtu_log("[BROWSER] js option enable_javascript=%d\n",
+              nsoption_bool(enable_javascript) ? 1 : 0);
     /* ★ v0.12.15：取页并发压到 4 / 单主机 2。
      *   现场：真实页面的图片（ts1.tc.mm.bing.net）拿得到 200，但正文永远收不完
      *   —— 本系统是自研 socket 栈 + 轮询式网卡（没有收包中断），十几路 TLS 同时挂着时

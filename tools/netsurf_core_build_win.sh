@@ -52,6 +52,7 @@ BASE_FLAGS="-target x86_64-linux-gnu -nostdinc $MUSLINC -mcmodel=large -fno-pic 
 
 # 构建期生成物目录（nscfg.h / testament.h）
 GEN="$OUT/gen"
+JSGEN="$GEN/duktape"
 mkdir -p "$GEN"
 
 # ① nscfg.h：把官方靠 -D 传的三样东西写成真头文件（走 -D 会掉进 shell 引号地狱：
@@ -87,6 +88,9 @@ fi
 
 # 依赖库的头（14 个库都已编好；头目录就是上游 include/）
 INC_FLAGS="-I$NS -I$NS/include -I$NS/content/handlers -I$GEN"
+# ★ javascript 组用：js.h 在 content/handlers/javascript，dukky.h / duk_config.h / duk_custom.h 在 duktape/，
+#   而 binding.h / generics.js.inc / polyfill.js.inc 是生成物（$JSGEN）。
+INC_FLAGS="$INC_FLAGS -I$NS/content/handlers/javascript -I$NS/content/handlers/javascript/duktape -I$JSGEN"
 for p in libwapcaplet libparserutils libhubbub libcss libdom libnsgif libnsbmp \
          libnsutils libnspsl libnslog libsvgtiny librosprite; do
   INC_FLAGS="$INC_FLAGS -I$NS/$p/include"
@@ -106,6 +110,7 @@ core_cfg() {
   RECURSE=1
   EXTRA=""
   EXCLUDE=""
+  GROUP_DEFS=""
   case "$1" in
     utils)      RECURSE=0; SRC_DIRS="utils" ;;
     nsurl)      RECURSE=0; SRC_DIRS="utils/nsurl" ;;
@@ -125,6 +130,14 @@ core_cfg() {
                 # ★ v0.12.15：PNG/JPEG/GIF 用**我们自己的** stb_image handler 顶上（不引 libpng/libjpeg）。
                 #   不接这个东西，真实页面（bing）会掉进"无图 + 半透明遮罩"模式，整页只剩深底。
                 EXTRA="$ROOT/user/browser/stbimg.c" ;;
+    javascript) RECURSE=0; SRC_DIRS="content/handlers/javascript"
+                # 对应上游 content/handlers/javascript/Makefile：
+                #   S_JAVASCRIPT += content.c duktape/dukky.c duktape/duktape.c fetcher.c
+                #   S_JAVASCRIPT_BINDING = $(NSGENBIND_SOURCES)   ← 223 个由 nsgenbind 生成的 .c
+                # none/ 是"没有 JS 引擎"的官方桩，与 duktape 互斥（js_* 会重复定义）
+                EXTRA="content/handlers/javascript/duktape/dukky.c content/handlers/javascript/duktape/duktape.c"
+                GROUP_DEFS="-DDUK_OPT_HAVE_CUSTOM_H"
+                EXCLUDE="content/handlers/javascript/none/none.c" ;;
     desktop)    RECURSE=0; SRC_DIRS="desktop"
                 # PDF 输出要 libharu（NETSURF_USE_HARU_PDF=0）；haru 字体同理
                 EXCLUDE="desktop/save_pdf.c desktop/font_haru.c" ;;
@@ -133,7 +146,7 @@ core_cfg() {
   return 0
 }
 
-ORDER="utils nsurl content fetchers handlers desktop"
+ORDER="utils nsurl content fetchers handlers javascript desktop"
 
 if [ "${1:-}" = "--list" ]; then
   for g in $ORDER; do echo "$g"; done
@@ -169,6 +182,19 @@ for g in $LIST; do
     FILES=$(echo $FILES | tr ' ' '\n' | grep -v -x "$NS/$x" | tr '\n' ' ')
   done
 
+  # ★ javascript 组专属：223 个绑定源是 **生成物、在 $NS 之外**（$GEN/duktape）。
+  #   EXTRA 只吃显式文件名，这里按目录 glob 补进来；缺了就直接报错停下 ——
+  #   否则会"编过但没接上 JS"，变成又一次假绿。
+  if [ "$g" = "javascript" ]; then
+    if ! ls "$JSGEN"/*.c >/dev/null 2>&1; then
+      echo "ERROR javascript 组缺生成源：$JSGEN/*.c" >&2
+      echo "      先跑：bash tools/nsgenbind_build_win.sh && bash tools/netsurf_gen_bindings.sh" >&2
+      rc_all=1
+      continue
+    fi
+    FILES="$FILES $(ls "$JSGEN"/*.c | tr '\n' ' ')"
+  fi
+
   gobj="$OBJ/$g"
   rm -rf "$gobj"; mkdir -p "$gobj"
   ok=0; fail=0
@@ -177,7 +203,7 @@ for g in $LIST; do
     b="$(basename "$f" .c)"
     # 同名不同目录加前缀（css.c 在 handlers/css 和 handlers/html 都有！）
     tag=$(echo "$f" | sed "s|^$NS/||; s|/|_|g; s|\.c$||; s|[^A-Za-z0-9_]|_|g")
-    if $CC $BASE_FLAGS $DEFS $INC_FLAGS -c "$f" -o "$gobj/$tag.o" 2>>"$gobj/cc.log"; then
+    if $CC $BASE_FLAGS $DEFS $GROUP_DEFS $INC_FLAGS -c "$f" -o "$gobj/$tag.o" 2>>"$gobj/cc.log"; then
       ok=$((ok+1))
     else
       fail=$((fail+1))

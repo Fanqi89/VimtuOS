@@ -80,6 +80,7 @@ docs/images/*
 #   Versions are pinned in that script (mbedTLS v3.6.2, NetSurf family at fixed SHAs).
 third_party/mbedtls/
 third_party/netsurf/
+third_party/nsgenbind/
 third_party/expat/
 third_party/zlib/
 third_party/ca/

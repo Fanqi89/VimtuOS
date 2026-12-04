@@ -8,11 +8,11 @@
  *    本前端的 misc 表没提供 pdf_password（用的是默认实现），于是这个符号必须有定义。
  *    语义：没有 PDF 后端 -> 返回 NSERROR_NOT_IMPLEMENTED，绝不返回 OK 假装存过文件。
  *
- * ② nserror fetch_javascript_register(void)
- *    content/fetch.c 无条件调它；实现本该来自 content/handlers/javascript/fetcher.c，而
- *    handlers 组只编 css/html/image/text 四个子目录，javascript/ 不在其中（没有 duktape，
- *    本来也用不上 JS）。这里做"注册一个什么都不提供的 scheme"的等价物：直接返回 OK。
- *    后果是 javascript: URL 没有 fetcher（页面里最多是"取不到"），不会崩。
+ * ② nserror fetch_javascript_register(void) —— **v0.14.2（M0）起已从这里移除**
+ *    那只桩属于"没有 JS 引擎"的年代。现在 javascript/ 是 core 的一个独立编译组
+ *    （tools/netsurf_core_build_win.sh 的 javascript 组，含 duktape + 223 个生成绑定），
+ *    fetch_javascript_register 由上游 content/handlers/javascript/fetcher.c 真正提供，
+ *    这里再定义一次就是**重复定义**（链接器会报 multiple definition）。
  *
  * ③ double fabs(double)
  *    desktop/frames.c 用了 fabs()，而 musl 的 libc.a 不含数学函数（在 libm.a 里），
@@ -30,12 +30,6 @@ nserror save_pdf(const char *path)
 {
     (void)path;
     return NSERROR_NOT_IMPLEMENTED;
-}
-
-nserror fetch_javascript_register(void)
-{
-    /* 没有 JS 引擎：不注册任何 scheme。核心只检查返回值，OK 表示"注册阶段没有问题"。 */
-    return NSERROR_OK;
 }
 
 double fabs(double x)

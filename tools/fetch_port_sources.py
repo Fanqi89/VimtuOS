@@ -18,6 +18,12 @@ TARGETS = [
      ["library/ssl_tls.c", "include/mbedtls/build_info.h", "library/bignum.c"]),
     ("netsurf-browser/netsurf", "170d89462442", "netsurf",
      ["content", "desktop", "include"]),
+    # ★ v0.14.2：JS 绑定生成器。pinned NetSurf 仓**没有** nsgenbind，它是独立仓库；
+    #   没有它，67 个 .bnd + 7 个 WebIDL 就生成不出 223 个绑定 .c，`js_*` 永远是空桩。
+    #   pin = bfd1f0ed6c27（2026-11-16，nsgenbind 0.9）；Windows 上编出来要打
+    #   tools/nsgenbind_patch_win.py 的补丁（临时文件名截断 → 静默不出产物），见该脚本头注释。
+    ("netsurf-browser/nsgenbind", "bfd1f0ed6c27", "nsgenbind",
+     ["src/utils.c", "src/nsgenbind-parser.y", "Makefile"]),
     ("netsurf-browser/libwapcaplet", "74e49210e9c5", "netsurf/libwapcaplet", ["src", "include"]),
     ("netsurf-browser/libparserutils", "c9971265064b", "netsurf/libparserutils", ["src", "include"]),
     ("netsurf-browser/libhubbub", "68989e60c786", "netsurf/libhubbub", ["src", "include"]),
@@ -74,21 +80,48 @@ def extract(data, dest, prefix_hint):
     return top, len(names)
 
 
+def url_candidates(repo, ref):
+    """按 ref 的形态给出候选 URL（顺带修掉一个潜伏 bug）。
+
+    ★ 实测（2026-12-04）：
+        /netsurf-browser/netsurf/tar.gz/refs/heads/170d89462442   -> 404
+        /netsurf-browser/netsurf/tar.gz/refs/tags/170d89462442    -> 404
+        /netsurf-browser/netsurf/tar.gz/170d89462442              -> 200 (4,434,444 B)
+      原实现只走 `/refs/%s/<ref>`，而本表里 netsurf 全家桶 + nsgenbind 的 pin
+      **全是短 SHA** —— 也就意味着 `third_party/` 一旦被删，重拉会整排 404
+      （当前树是"早就拉好了"，所以这个 bug 一直没暴露）。
+      改成：SHA 形态 -> 先裸 ref，再 tags，再 heads；版本串（v*/R_*）-> 先 tags。
+    """
+    base = "https://codeload.github.com/%s/tar.gz/" % repo
+    looks_sha = len(ref) >= 7 and all(c in "0123456789abcdef" for c in ref.lower())
+    if looks_sha:
+        return [base + ref, base + "refs/tags/" + ref, base + "refs/heads/" + ref]
+    if ref.startswith(("v", "R_")):
+        return [base + "refs/tags/" + ref, base + ref, base + "refs/heads/" + ref]
+    return [base + "refs/heads/" + ref, base + ref]
+
+
 def main():
     os.makedirs(DEST, exist_ok=True)
     fails = []
     for repo, ref, sub, keys in TARGETS:
-        url = "https://codeload.github.com/%s/tar.gz/refs/%s/%s" % (
-            repo, "tags" if ref.startswith(("v", "R_")) else "heads", ref)
         dest = os.path.join(DEST, sub.replace("/", os.sep))
         if all(os.path.exists(os.path.join(dest, k.replace("/", os.sep))) for k in keys):
             print("SKIP %-28s 已就位" % sub)
             continue
         t0 = time.time()
-        try:
-            data = fetch(url)
-        except RuntimeError as e:
-            print("FAIL %-28s %s" % (sub, e))
+        data = None
+        last_err = None
+        used = None
+        for url in url_candidates(repo, ref):
+            try:
+                data = fetch(url, tries=2)
+                used = url[len("https://codeload.github.com/"):]
+                break
+            except RuntimeError as e:
+                last_err = str(e)
+        if data is None:
+            print("FAIL %-28s %s" % (sub, last_err))
             fails.append(sub)
             continue
         try:
@@ -102,9 +135,22 @@ def main():
             print("FAIL %-28s 缺关键文件 %s" % (sub, missing))
             fails.append(sub)
         else:
-            print("OK   %-28s %s KB  members=%d  %.1fs  top=%s"
-                  % (sub, format(len(data) // 1024, ","), n, time.time() - t0, top))
+            print("OK   %-28s %s KB  members=%d  %.1fs  top=%s  via=%s"
+                  % (sub, format(len(data) // 1024, ","), n, time.time() - t0, top, used))
     print("\n===== %s =====" % ("ALL OK" if not fails else "FAILED: " + ", ".join(fails)))
+
+    # ★ v0.14.2：nsgenbind 在 Windows 上必须打补丁才能出产物（临时文件名截断 → 自删产物），
+    #   而 third_party/ 被 .gitignore 忽略，重拉会静默丢掉它。与 flex 补丁同等对待。
+    if not fails:
+        ngp = os.path.join(ROOT, "tools", "nsgenbind_patch_win.py")
+        if os.path.isfile(ngp):
+            rc = subprocess.call([sys.executable, ngp])
+            print("[fetch] nsgenbind_patch_win.py rc=%d" % rc)
+            if rc != 0:
+                fails.append("nsgenbind-patch")
+                print("FAIL nsgenbind-patch：绑定生成器会静默不出产物（223 个 .c 一个都拿不到）")
+        else:
+            print("WARN 缺 tools/nsgenbind_patch_win.py —— nsgenbind 补丁未重放")
 
     # ★ v0.13：拉取之后**必须**把我们对 layout_flex.c 的修复重放回去。
     #   third_party/ 被 .gitignore 忽略，重拉会静默丢掉排版修复（v0.12.22 的教训）。
