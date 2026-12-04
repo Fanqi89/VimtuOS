@@ -17,8 +17,9 @@
  * 文件头 64 B：
  *   偏移  长度  字段
  *   0     4    u32  magic      = VPIDX_MAGIC
- *   4     2    u16  ver        = VPIDX_VER
- *   6     2    u16  rec_size   = VPIDX_REC（200）—— 读侧必须核对，不等就 VP_E_FORMAT
+ *   4     2    u16  ver        = VPIDX_VER（★ v0.14.1 起 = 2；**读侧兼容 1**，见下面"版本兼容"）
+ *   6     2    u16  rec_size   = 该版本记录的字节宽度（v2=328 / v1=200）
+ *                              —— 读侧必须按它算偏移，不等就 VP_E_FORMAT
  *   8     4    u32  rec_count  去重后的记录条数（= 可分页条数）
  *   12    4    u32  raw_count  去重前的 stanza 总数（诊断用，打点 `raw=<n>`）
  *   16    4    u32  flags      bit0=1 本次走全量；bit0=0 走增量差异
@@ -26,20 +27,31 @@
  *   24    8    u64  built_unix 构建时刻（unix 秒）
  *   32    32   u8   sha256     **记录区**（从 VPIDX_HDR 到文件尾）的 sha256
  *
- * 记录（定长 VPIDX_REC = 200 B，第 i 条在 VPIDX_HDR + i*200）：
- *   偏移  长度  字段
- *   0     64   char name[64]      Package（ASCII，受 vp_name_ok 约束）
- *   64    24   char ver[24]       Version
- *   88    8    char type[8]       native | linux | windows
- *   96    96   char summary[96]   Summary（UTF-8，中文显示名走这里）
- *   192   4    u32  size          Filename 的字节数（索引没给 = 0）
- *   196   2    u16  state         VPIDX_ST_*
- *   198   1    u8   src           源序号（sources.list 下标）
- *   199   1    u8   flags         bit0 = 索引里给了 SHA256
+ * 记录（定长，第 i 条在 **VPIDX_HDR + i*rec_size**）：
+ *   偏移  长度  字段                                        v1   v2
+ *   0     64   char name[64]      Package（ASCII，vp_name_ok） ✓    ✓
+ *   64    24   char ver[24]       Version                      ✓    ✓
+ *   88    8    char type[8]       native | linux | windows     ✓    ✓
+ *   96    96   char summary[96]   Summary（UTF-8，中文显示名）  ✓    ✓
+ *   192   4    u32  size          Filename 的字节数（0 = 没给） ✓    ✓
+ *   196   2    u16  state         VPIDX_ST_*                    ✓    ✓
+ *   198   1    u8   src           源序号（sources.list 下标）    ✓    ✓
+ *   199   1    u8   flags         bit0 = 索引里给了 SHA256      ✓    ✓
+ *   200   128  char icon[128]     卷内绝对路径或空串            ✗    ✓
  *
- *   ★ 字符串一律 NUL 结尾；超长在 **UTF-8 字符边界**截断（绝不在多字节中间劈开，
+ * ★ 字符串一律 NUL 结尾；超长在 **UTF-8 字符边界**截断（绝不在多字节中间劈开，
  *     否则中文显示名会被劈成乱码 —— 见 vp_idx_trunc_utf8）。
- *   ★ 定长记录 = 第 i 条偏移可直接算，不需要页目录；这也是「分页 O(1)」的根据。
+ * ★ 定长记录 = 第 i 条偏移可直接算，不需要页目录；这也是「分页 O(1)」的根据。
+ *
+ * ================== 版本兼容（v0.14.1，**旧库必须能读**）==================
+ * 为什么要升版本：v2 把记录从 200 B 扩到 328 B（尾部加 `icon[128]`）。**绝不静默改坏**：
+ *   * 写侧只写 v2（VPIDX_VER=2 / VPIDX_REC=328），`update` 之后旧库自然被整份替换；
+ *   * 读侧（本目录 vp_idx.c 与 user/store/st_db.c）接受下面的**合法配对**：
+ *       ver=1 ⇄ rec_size=200  → 只读前 200 B，`icon` 视为空串（商店回退色块 + reason=old-index）
+ *       ver=2 ⇄ rec_size=328  → 正常
+ *     非法配对（rec_size 与 ver 不匹配 / 未知 ver）→ VP_E_FORMAT，打
+ *     `[VPM] index ERR reason=bad-rec-size got=<rec_size> want=<该版本宽度>`，绝不"读多少算多少"；
+ *   * 所有偏移**一律用头里的 rec_size**，不许拿 VPIDX_REC 当偏移（那正是旧库读不了的写法）。
  *
  * 记录顺序：**按 name 字节序升序**。
  *   为什么定死顺序：① 两次 update 必须产出**逐字节相同**的文件（任务书 §5.1 判据），
@@ -54,10 +66,10 @@
  *     所以不存在「只加不删」导致的幽灵数据。
  *
  * 内存口径（任务书要求量化，实测打点 `[VPM] index build mem=…`）：
- *   ① 解析阶段 O(1)：一条 stanza 缓冲 4 KiB + 一条 200 B 记录，**不随总条数增长**；
+ *   ① 解析阶段 O(1)：一条 stanza 缓冲 4 KiB + 一条定长记录，**不随总条数增长**；
  *   ② 去重/排序阶段 O(N)：每条只留 name（64 B）+ 胜出记录定位（8 B）= 72 B/条，
  *      5000 条 ≈ 360 KB；**stanza 正文（summary/desc 全文）全程不驻留**；
- *   ③ 读侧 O(page)：一页默认 24 条 = 4800 B，搜索 O(1)（一次扫读块 4 KiB）。
+ *   ③ 读侧 O(page)：一页默认 24 条 = 24*328 = 7872 B，搜索 O(1)（一次扫读块 4 KiB）。
  * ============================================================================= */
 #ifndef VIMTU_VP_IDX_H
 #define VIMTU_VP_IDX_H
@@ -67,13 +79,15 @@
 
 /* ==================== 格式常量 ==================== */
 #define VPIDX_MAGIC      0x58444956u   /* "VIDX"（小端字节序列 V I D X） */
-#define VPIDX_VER        1u
+#define VPIDX_VER        2u            /* ★ v0.14.1：记录扩到 328 B（尾部 icon[128]） */
 #define VPIDX_HDR        64
-#define VPIDX_REC        200
+#define VPIDX_REC        328           /* v2 记录宽度（写侧只写这个） */
+#define VPIDX_REC_V1     200           /* v1 记录宽度（**只读兼容**：icon 视为空串） */
 #define VPIDX_NAME       64
 #define VPIDX_VER_S      24
 #define VPIDX_TYPE       8
 #define VPIDX_SUM        96
+#define VPIDX_ICON       128           /* icon[] 的字节数（含 NUL；有效内容 <= 127 B） */
 
 /* 分页 */
 #define VPIDX_PAGE_DEF   24            /* 每页默认 24 条（任务书指定） */
@@ -87,6 +101,20 @@
 /* 记录 flags */
 #define VPIDX_F_SHA      0x01u
 
+/* ==================== 读侧兼容的两个小工具（两端共用的唯一判定）====================
+ * 为什么要在这里：读侧有**两个**实现（vpm 的 vp_idx.c 与商店的 st_db.c），而"哪两种
+ * (ver, rec_size) 组合合法"必须是**同一个判据** —— 否则一边接受 v1、另一边境拒，症状是
+ * "vpm page 能看、商店白屏"。`static inline` 才能两端零成本共用（header-only，不新增 TU）。 */
+static inline int vp_idx_rec_w(unsigned ver) {
+    if (ver == 1u) return VPIDX_REC_V1;
+    if (ver == 2u) return VPIDX_REC;
+    return 0;                                  /* 未知版本 */
+}
+static inline int vp_idx_rec_ok(unsigned ver, unsigned rec_size) {
+    const int want = vp_idx_rec_w(ver);
+    return want > 0 && rec_size == (unsigned)want;
+}
+
 /* ==================== 一条记录（定长，可直接 memcpy 读写）==================== */
 struct VpIdxRec {
     char     name[VPIDX_NAME];
@@ -97,10 +125,15 @@ struct VpIdxRec {
     uint16_t state;
     uint8_t  src;
     uint8_t  flags;
+    /* ★ v0.14.1：卷内绝对路径（"/usr/share/<name>/icon.png"）或空串。
+     *   v1 库读出来的记录这一格**一律为空串**（读侧按 rec_size 只拷前 200 B 并清零尾巴）。 */
+    char     icon[VPIDX_ICON];
 };
-/* 编译期自检：结构体必须正好 200 B（偏移由上面的排布决定，不许有填充） */
+/* 编译期自检：结构体必须正好等于 VPIDX_REC（偏移由上面的排布决定，不许有填充） */
 typedef char vp_idx_rec_size_check[(sizeof(struct VpIdxRec) == VPIDX_REC) ? 1 : -1];
-
+/* 编译期自检：v1 的前 200 B 与 v2 的前 200 B 必须逐字段同偏移（否则 v1 只读前 200 B 会错位） */
+typedef char vp_idx_rec_v1_prefix_check[
+    (offsetof(struct VpIdxRec, icon) == VPIDX_REC_V1) ? 1 : -1];
 /* ==================== 头（64 B，读侧解析到结构体里）==================== */
 struct VpIdxHdr {
     uint32_t magic;
@@ -133,6 +166,8 @@ typedef char vp_idx_hdr_size_check[(sizeof(struct VpIdxHdr) == VPIDX_HDR) ? 1 : 
  *   [VPM] page n=<page> size=<n> got=<n> total=<n> bytes=<n>
  *   [VPM] search kw=<kw> skip=<n> limit=<n> hits=<n> scanned=<n> bytes=<n>
  *   [VPM] index ERR reason=<bad-magic|bad-ver|bad-rec-size|truncated|short-read> got=<n> want=<n>
+ *         （★ bad-rec-size 的 got = 头里的 rec_size，want = 该版本该有的宽度；
+ *            v1 库（200 B）**不是**错误：正常读、icon 当空串、商店回退色块加 reason=old-index）
  * ============================================================================= */
 
 /* ==================== 写侧（vp_idx.c）====================
@@ -179,13 +214,14 @@ int vp_idx_search(const char* path, const char* kw, int skip, int limit,
                   int (*cb)(const struct VpIdxRec*, void*), void* ud,
                   int* hits, int* scanned);
 /* 把整份索引装成 struct VpPkg*（g_index，容量 = 记录条数，写进 g_index_cap）。
- * ★ 如实登记的裁剪：200 B 记录里**没有** Filename / SHA256 / Depends / Arch，
- *   所以装出来的是"摘要级"记录（install 必须另走 vp_index_load_full，见 vpm.h）。 */
+ * ★ 如实登记的裁剪：定长记录里**没有** Filename / SHA256 / Depends / Arch，
+ *   所以装出来的是"摘要级"记录（install 必须另走 vp_index_load_full，见 vpm.h）。
+ *   v2 的 icon 会一起带出来（o_m_icon）；v1 库读出来是空串。 */
 int vp_idx_load_all(char* err, int errcap);
 
 /* ==================== ★ 落盘 state 同步（装/卸/update 之后）====================
  * 为什么要有它：`st_db.c` 按偏移读**原始记录**、`st_model.c:st_model_state()` 直接信
- * `r->state` —— 商店**没有** g_db，只有 vpm 进程内才有。所以 200 B 记录里的 state 必须
+ * `r->state` —— 商店**没有** g_db，只有 vpm 进程内才有。所以记录里的 state 必须
  * 是**真值**，不能"留给读侧现算"（v0.14.0 第一版就是那么写的，于是商店的
  * "已安装/可升级"角标与侧栏计数永远是 0）。
  *
@@ -194,7 +230,7 @@ int vp_idx_load_all(char* err, int errcap);
  *   · 已装版本 **<** 索引版本（vp_vercmp）   -> VPIDX_ST_UPG（可升级）
  *   · 已装版本 >= 索引版本                  -> VPIDX_ST_INST（已装，不降级）
  *
- * 做法：读已装库 -> 顺序扫记录区（4 KiB 块、一次最多 128 条）-> 只对**值变了**的那 200 B
+ * 做法：读已装库 -> 顺序扫记录区（4 KiB 块、一次最多 128 条）-> 只对**值变了**的那一条记录
  * 用 `vp_pwrite` 原地写回 -> 重算记录区 sha256 并回填头。**绝不整份重写索引**
  * （索引里那些字节是 update 的产物，state 只是它的一个派生位）。
  *

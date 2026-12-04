@@ -40,6 +40,11 @@
  *   [WM] drag begin id=<n> grab=<sx>,<sy> from=<x>,<y>
  *   [WM] drag move id=<n> pos=<x>,<y> dx=<n> dy=<n>
  *   [WM] drag end id=<n> pos=<x>,<y> moved=<n>
+ *   ★ v0.14.1（B6-3）拖边/拖角缩放：
+ *   [WM] resize begin id=<n> dir=<l|r|t|b|tl|tr|bl|br> from=<W>x<H>
+ *   [WM] resize move  id=<n> to=<W>x<H> rc=<0|-6|...> clamped=<0|1>
+ *   [WM] resize reject id=<n> want=<W>x<H> reason=<enospc|min|invalid rc=<n>>
+ *   [WM] resize end   id=<n> size=<W>x<H> steps=<n>
  *   [WM] blitpolicy gpu=<0|1> min_px=<n> rect_px=<n> path=<dev|soft>
  *   [WM] exit handback color=0x<hex> px=<n> frames=<n> bg=<0|1>
  *
@@ -78,6 +83,15 @@
 #define WM_CASCADE      28           /* 级联偏移（多窗口时彼此错开） */
 #define WM_CASCADE_N    6
 #define WM_BG_OBJ_BYTES (2u * 1024u * 1024u)   /* 单个 shm 对象上限（= SHM64_SLOT_BYTES64） */
+/* ★ v0.14.1（B6-3）：拖边/拖角缩放的几何与口径 */
+#define WM_RESIZE_GRIP  6            /* 边/角命中带：离外框 <= 6 px（= kernel/gui64.cpp 的 GUI64_GRIP） */
+#define WM_MIN_W        320          /* 缩放最小宽（装饰 2 + 客户区；再小标题栏放不下三按钮） */
+#define WM_MIN_H        240          /* 缩放最小高（WM_DECO_HDR 25 + 客户区） */
+#define WM_RS_LOG_PX    4            /* [WM] resize move 行节流：指针每走 4 px 最多一行 */
+#define WM_RS_L         1            /* 方向位掩码：1=l 2=r 4=t 8=b（或起来就是四个角） */
+#define WM_RS_R         2
+#define WM_RS_T         4
+#define WM_RS_B         8
 
 struct WmSlot {
     int used;
@@ -160,6 +174,19 @@ static void wm_remember(struct WmSlot* slots) {
 /* 拖动状态 */
 static int g_drag_id = 0, g_drag_grab_x = 0, g_drag_grab_y = 0;
 static int g_drag_from_x = 0, g_drag_from_y = 0, g_drag_moved = 0, g_drag_posts = 0;
+
+/* ★ v0.14.1（B6-3）：缩放状态 —— 与 g_drag_id **互斥**（一个左键按下只会进其中一条路）。
+ *   g_rs_w/g_rs_h 是"上一次成功的尺寸"，35 号返回 -6（ENOSPC）时夹回它，绝不让窗口画到缓冲外。 */
+static int g_rs_id = 0;                 /* 正在缩放的 surface id（0 = 没有） */
+static int g_rs_dir = 0;                /* WM_RS_* 位掩码（l/r/t/b 的任意组合） */
+static const char* g_rs_dirname = "-";  /* 打点用的方向名：l/r/t/b/tl/tr/bl/br */
+static int g_rs_press_x = 0, g_rs_press_y = 0;   /* 按下点（屏幕绝对坐标，算位移用） */
+static int g_rs_from_x = 0, g_rs_from_y = 0;     /* 按下瞬间的矩形（缩放全程都按它算新矩形） */
+static int g_rs_from_w = 0, g_rs_from_h = 0;
+static int g_rs_w = 0, g_rs_h = 0;               /* 上一次成功的尺寸（失败夹回的落点） */
+static int g_rs_steps = 0;                       /* 本次缩放成功改了几次尺寸（end 行） */
+static int g_rs_log_x = 0, g_rs_log_y = 0;       /* move 行节流游标（每 WM_RS_LOG_PX 一行） */
+static int g_rs_rej_w = 0, g_rs_rej_h = 0;       /* 上一次打过 reject 的 want（-1 = 还没打过） */
 
 static unsigned long long wm_us(unsigned long long tsc) {
     if (!g_tsc_per_ms) return 0;
@@ -467,6 +494,129 @@ static int wm_btn_hit(const struct WmSlot* s, int x, int y) {
         if (x >= bx0 && x < bx0 + WM_BTN_SLOT && y >= fy + 1 && y < fy + WM_DECO_HDR - 1) return b;
     }
     return -1;
+}
+
+/* ==================== ★ v0.14.1（B6-3）：**拖边/拖角缩放**（客户端侧） ====================
+ * 语义：
+ *   ① 命中：窗口外框的 WM_RESIZE_GRIP 带宽（左/右/上/下四条边 + 四个角）。**角优先于边**是位掩码
+ *      天然给出的（x 与 y 同时落在带里 -> 两条 bit 同时置位），不需要额外判序。
+ *   ② 命中与"拖动移动"**互斥**：进缩放时把 g_drag_id 清 0；进拖动要求 g_rs_id == 0。
+ *      标题栏拖动不变：顶部 6 px 归缩放，剩下 16 px（WM_DRAG_BAR 22 - 6）仍然归移动。
+ *   ③ 每次指针移动都调 35 号 wl_surface_resize；内核返回 -6（ENOSPC，w*h*4 > 该 surface 的
+ *      shm 字节数 / 像素超上限）时**夹回上一次成功的尺寸**并打 reject —— 这就是"绝不把窗口画到
+ *      缓冲之外"的保证：能画多大由内核那条闸门说了算，wm 只服从。
+ *   ④ 左/上边缩放要配对移动（对面那条边不动）：resize 成功后才提交 wl_surface_move，
+ *      失败那一步位置一个像素都不动（不会出现"尺寸没变、窗口却飘了"）。
+ *   ⑤ 焦点语义一个字节都没碰：全程只调用 27/35 号（move/resize），不碰 ev64_focus_set64。
+ */
+/* 命中：返回 WM_RS_* 位掩码（0 = 不在缩放带里）。只对**真窗口**（DECOR）开放：
+ *   折叠/最大化/最小化（Dock 收容）状态下几何由内核那三条状态决定，缩放在那三种状态下没有意义。 */
+static int wm_resize_hit(const struct WmSlot* s, int x, int y) {
+    if (!(s->info.flags & V64_WM_DECOR)) return 0;
+    if (s->info.flags & (V64_WM_COLLAPSED | V64_WM_MAXED | V64_WM_MINIMIZED)) return 0;
+    int fx, fy, fw, fh;
+    wm_frame(s, &fx, &fy, &fw, &fh);
+    if (fw <= 0 || fh <= 0) return 0;
+    if (x < fx || x >= fx + fw || y < fy || y >= fy + fh) return 0;
+    int gx = WM_RESIZE_GRIP, gy = WM_RESIZE_GRIP;
+    if (gx * 4 > fw) gx = fw / 4;              /* 小窗口：带宽收到 1/4 边，左/右带绝不重叠 */
+    if (gy * 4 > fh) gy = fh / 4;
+    if (gx < 1) gx = 1;
+    if (gy < 1) gy = 1;
+    int dir = 0;
+    if ((x - fx) < gx)               dir |= WM_RS_L;
+    else if ((fx + fw - 1 - x) < gx) dir |= WM_RS_R;
+    if ((y - fy) < gy)               dir |= WM_RS_T;
+    else if ((fy + fh - 1 - y) < gy) dir |= WM_RS_B;
+    return dir;
+}
+/* 方向名（打点契约用；顺序勿改：l/r/t/b/tl/tr/bl/br） */
+static const char* wm_resize_dirname(int dir) {
+    if (dir == (WM_RS_L | WM_RS_T)) return "tl";
+    if (dir == (WM_RS_R | WM_RS_T)) return "tr";
+    if (dir == (WM_RS_L | WM_RS_B)) return "bl";
+    if (dir == (WM_RS_R | WM_RS_B)) return "br";
+    if (dir == WM_RS_L) return "l";
+    if (dir == WM_RS_R) return "r";
+    if (dir == WM_RS_T) return "t";
+    if (dir == WM_RS_B) return "b";
+    return "-";
+}
+/* 一次缩放步（指针每动一次走一遍）：算新矩形 -> 35 号 -> 失败夹回 -> 打点。
+ * dx/dy/dw/dh 是 ⑪ 阶段的脏矩形（odmg_*）：**旧矩形与新矩形都并进去**，窗口缩小时让出来的
+ * 那块桌面才会被回填 + 重画。返回 1 = 这一帧几何真的变了。 */
+static int wm_resize_step(struct WmSlot* s, int dir, int px, int py,
+                          int* dx, int* dy, int* dw, int* dh) {
+    int ofx, ofy, ofw, ofh;
+    wm_frame(s, &ofx, &ofy, &ofw, &ofh);                /* 旧框（改之前先量，改完就算不出来了） */
+
+    const int ddx = px - g_rs_press_x, ddy = py - g_rs_press_y;
+    int nw = g_rs_from_w, nh = g_rs_from_h;             /* 尺寸永远从"按下那一刻"算，不累积 */
+    int nx = g_rs_from_x, ny = g_rs_from_y;
+    if (dir & WM_RS_L)      { nw = g_rs_from_w - ddx; nx = g_rs_from_x + ddx; }
+    else if (dir & WM_RS_R) { nw = g_rs_from_w + ddx; }
+    if (dir & WM_RS_T)      { nh = g_rs_from_h - ddy; ny = g_rs_from_y + ddy; }
+    else if (dir & WM_RS_B) { nh = g_rs_from_h + ddy; }
+    const int req_w = nw, req_h = nh;                   /* reject 行要的是"指针要的尺寸" */
+
+    /* 最小尺寸：本窗口本来就比 WM_MIN_W/H 小时**不许再缩**（否则第一次移动就会把它"弹大"到最小值）。
+     *   这样 WM_MIN_W/H 是"下限"，不是"起手就强制的尺寸"。 */
+    const int minw = (g_rs_from_w < WM_MIN_W) ? g_rs_from_w : WM_MIN_W;
+    const int minh = (g_rs_from_h < WM_MIN_H) ? g_rs_from_h : WM_MIN_H;
+    int clamped = 0;
+    if (nw < minw) { nw = minw; if (dir & WM_RS_L) nx = g_rs_from_x + (g_rs_from_w - minw); clamped = 1; }
+    if (nh < minh) { nh = minh; if (dir & WM_RS_T) ny = g_rs_from_y + (g_rs_from_h - minh); clamped = 1; }
+    if (dir & WM_RS_L) { if (nx < 0) { nw += nx; nx = 0; if (nw < minw) nw = minw; } }   /* 左/上边不拖出屏幕 */
+    if (dir & WM_RS_T) { if (ny < 0) { nh += ny; ny = 0; if (nh < minh) nh = minh; } }
+
+    if (nw == (int)s->info.w && nh == (int)s->info.h &&
+        nx == (int)s->info.x && ny == (int)s->info.y) return 0;   /* 没变化：不 syscall、不打点 */
+
+    int rc = 0;
+    if (nw != (int)s->info.w || nh != (int)s->info.h) {
+        rc = wl_surface_resize((int)s->info.id, nw, nh);
+        if (rc == 0) {
+            s->info.w = (unsigned)nw;
+            s->info.h = (unsigned)nh;
+            g_rs_w = nw; g_rs_h = nh;                   /* 记住成功尺寸（-6 的夹回落点） */
+            g_rs_steps++;
+        } else {
+            nw = g_rs_w; nh = g_rs_h;                   /* ★ 夹住：绝不超出缓冲 */
+            if (dir & WM_RS_L) nx = g_rs_from_x + (g_rs_from_w - nw);
+            if (dir & WM_RS_T) ny = g_rs_from_y + (g_rs_from_h - nh);
+        }
+    }
+    /* 位置：只有左/上边（以及拖出屏幕被夹回）才会变；resize 失败那一步位置不动 */
+    if (nx != (int)s->info.x || ny != (int)s->info.y) {
+        const int mrc = wl_surface_move((int)s->info.id, nx, ny);
+        if (mrc == 0) { s->info.x = nx; s->info.y = ny; }
+        else if (rc == 0) rc = mrc;                     /* 移动失败也要留证（reject invalid） */
+    }
+    wm_union(dx, dy, dw, dh, ofx, ofy, ofw, ofh);
+    wm_union(dx, dy, dw, dh, (int)s->info.x, (int)s->info.y, (int)s->info.w, (int)s->info.h);
+
+    /* ---- 打点：move 行按指针位移节流（>= WM_RS_LOG_PX 一行）；reject 行更稀（每 8 px 一次，
+     *   但本次缩放的**第一条**必打）—— 两条都不许在拖动时刷爆串口。 */
+    const int far = (px - g_rs_log_x >= WM_RS_LOG_PX) || (g_rs_log_x - px >= WM_RS_LOG_PX)
+                 || (py - g_rs_log_y >= WM_RS_LOG_PX) || (g_rs_log_y - py >= WM_RS_LOG_PX);
+    const int want_rej = (rc != 0 || clamped) ? 1 : 0;
+    const int rej_gap = (g_rs_rej_w < 0)
+                     || (req_w - g_rs_rej_w >= 8) || (g_rs_rej_w - req_w >= 8)
+                     || (req_h - g_rs_rej_h >= 8) || (g_rs_rej_h - req_h >= 8);
+    if (!far && !(want_rej && rej_gap)) return 1;
+    g_rs_log_x = px; g_rs_log_y = py;
+    printf("[WM] resize move  id=%d to=%dx%d rc=%d clamped=%d\n",
+           (int)s->info.id, (int)s->info.w, (int)s->info.h, rc, (rc != 0 || clamped) ? 1 : 0);
+    if (!want_rej || !rej_gap) return 1;
+    g_rs_rej_w = req_w; g_rs_rej_h = req_h;
+    if (rc == -6) {
+        printf("[WM] resize reject id=%d want=%dx%d reason=enospc rc=%d\n", (int)s->info.id, req_w, req_h, rc);
+    } else if (rc != 0) {
+        printf("[WM] resize reject id=%d want=%dx%d reason=invalid rc=%d\n", (int)s->info.id, req_w, req_h, rc);
+    } else {
+        printf("[WM] resize reject id=%d want=%dx%d reason=min\n", (int)s->info.id, req_w, req_h);
+    }
+    return 1;
 }
 /* \u88c5\u9970\u524d\u534a\uff1a\u6807\u9898\u5e26 + \u6807\u9898\u6587\u5b57 + \u4e09\u6309\u94ae\uff08+\u6700\u5927\u5316\u65f6\u7684\u5ba2\u6237\u533a\u5e95\u8272\uff09 */
 static void wm_deco_frame(const struct WmSlot* s) {
@@ -1038,7 +1188,7 @@ int main(void) {
             /* ★ 只给"有内容变化"的帧留证：纯修复帧（每 150 ms 一次，没有任何客户端提交）不打 ——
              *   每一行都会让 ring0 终端滚动重绘一次，几百行就把客户机拖到 1 fps，进而把夹具的
              *   光标闭环反馈拖死（实测）。layout / pending / 拖动中 / 第一帧 仍然照打。 */
-            const int want_frame_log = (n_frame == 1 || layout || n_pending || g_drag_id
+            const int want_frame_log = (n_frame == 1 || layout || n_pending || g_drag_id || g_rs_id
                                         || from_carry);   /* ★ v0.10.6：补画 carry 的帧必须留证 */
             g_frame_log++;
             /* 前 WM_FRAME_LOG_MAX 帧逐帧留证；之后每 16 帧一条（60 fps 下 ~4 行/秒） */
@@ -1136,7 +1286,33 @@ int main(void) {
                                 consumed = 1;
                             }
                         }
-                        if (!consumed && hs && (raw[i].y - (int)hs->info.y) < WM_DRAG_BAR) {
+                        /* ★ v0.14.1（B6-3）：**边/角缩放**（优先于标题栏移动；三按钮已经在上面吃掉）。
+                         *   与拖动互斥：进缩放就把拖动状态清掉，下面那条拖动判据也要求 g_rs_id == 0。 */
+                        if (!consumed && hs) {
+                            const int rdir = wm_resize_hit(hs, raw[i].x, raw[i].y);
+                            if (rdir) {
+                                g_rs_id      = (int)hs->info.id;
+                                g_rs_dir     = rdir;
+                                g_rs_dirname = wm_resize_dirname(rdir);
+                                g_rs_press_x = raw[i].x;
+                                g_rs_press_y = raw[i].y;
+                                g_rs_from_x  = (int)hs->info.x;
+                                g_rs_from_y  = (int)hs->info.y;
+                                g_rs_from_w  = (int)hs->info.w;
+                                g_rs_from_h  = (int)hs->info.h;
+                                g_rs_w       = g_rs_from_w;      /* 上一次成功的尺寸 = 当前尺寸 */
+                                g_rs_h       = g_rs_from_h;
+                                g_rs_steps   = 0;
+                                g_rs_log_x   = g_rs_press_x;     /* move 行节流游标从按下点起算 */
+                                g_rs_log_y   = g_rs_press_y;
+                                g_rs_rej_w   = -1;               /* 本次缩放的第一次 reject 必打 */
+                                g_rs_rej_h   = -1;
+                                g_drag_id    = 0;                /* 互斥：绝不同时拖 + 缩 */
+                                printf("[WM] resize begin id=%d dir=%s from=%dx%d\n",
+                                       g_rs_id, g_rs_dirname, g_rs_from_w, g_rs_from_h);
+                            }
+                        }
+                        if (!consumed && !g_rs_id && hs && (raw[i].y - (int)hs->info.y) < WM_DRAG_BAR) {
                             g_drag_id = (int)hs->info.id;
                             g_drag_grab_x = raw[i].x - hs->info.x;
                             g_drag_grab_y = raw[i].y - hs->info.y;
@@ -1145,6 +1321,22 @@ int main(void) {
                             g_drag_moved = 0;
                             printf("[WM] drag begin id=%d grab=%d,%d from=%d,%d\n",
                                    g_drag_id, g_drag_grab_x, g_drag_grab_y, g_drag_from_x, g_drag_from_y);
+                        }
+                    }
+
+                    /* ★ v0.14.1（B6-3）：缩放拖动中 —— 每次指针移动都调 35 号（内部已做 -6 夹取与打点） */
+                    if (g_rs_id && is_move) {
+                        struct WmSlot* rs = NULL;
+                        for (int k = 0; k < WM_MAX_SURF; k++)
+                            if (slots[k].used && (int)slots[k].info.id == g_rs_id) { rs = &slots[k]; break; }
+                        if (rs) {
+                            (void)wm_resize_step(rs, g_rs_dir, raw[i].x, raw[i].y,
+                                                 &odmg_x, &odmg_y, &odmg_w, &odmg_h);
+                        } else {
+                            /* 窗口没了：缩放中止，但 end 行照打（测试按它计数） */
+                            printf("[WM] resize end   id=%d size=%dx%d steps=%d\n",
+                                   g_rs_id, g_rs_w, g_rs_h, g_rs_steps);
+                            g_rs_id = 0;
                         }
                     }
 
@@ -1175,6 +1367,16 @@ int main(void) {
                         } else {
                             g_drag_id = 0;      /* 窗口没了：拖动中止 */
                         }
+                    }
+
+                    /* ★ v0.14.1（B6-3）：松手 -> 缩放结束（end 行一定打：最终尺寸 + 成功改尺寸的次数） */
+                    if (is_up && (raw[i].code & 1u) && g_rs_id) {
+                        struct WmSlot* rs = NULL;
+                        for (int k = 0; k < WM_MAX_SURF; k++)
+                            if (slots[k].used && (int)slots[k].info.id == g_rs_id) { rs = &slots[k]; break; }
+                        printf("[WM] resize end   id=%d size=%dx%d steps=%d\n", g_rs_id,
+                               rs ? (int)rs->info.w : g_rs_w, rs ? (int)rs->info.h : g_rs_h, g_rs_steps);
+                        g_rs_id = 0;
                     }
 
                     if (is_up && (raw[i].code & 1u) && g_drag_id) {

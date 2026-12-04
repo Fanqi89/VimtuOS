@@ -936,6 +936,23 @@ static uint64_t now_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
+/* ============================== ★ C10：装载分段打点（方案 §C10） ==============================
+ * 目标：把"用户点开 -> 第一帧上屏"切成 7 段 + firstpaint，回答"这 16.7 s 到底花在哪一段"。
+ *   判据行：[BROWSER] load stage=<cfg|table|netsurf|stb|url|window|kbd|firstpaint> ms=<n>
+ *   ms 口径 = now_ms()（CLOCK_MONOTONIC）相对 vimtu_main 开头那一次的时间，**累计**不是增量。
+ *   每段在 main 里只经过一次；firstpaint 用静态标志保证只打一次（绝不每帧刷）。
+ *   不引入任何新依赖：只用本文件已有的 now_ms()/vimtu_log()。 */
+static uint64_t g_load_t0;                 /* vimtu_main 开头的起点（0 = 还没开始） */
+static int      g_load_paint_logged;       /* firstpaint 只打一次 */
+
+static void load_stage_log(const char *stage)
+{
+    const uint64_t t = now_ms();
+
+    vimtu_log("[BROWSER] load stage=%s ms=%llu\n", stage,
+              (unsigned long long)(g_load_t0 != 0 ? (t - g_load_t0) : 0));
+}
+
 /* 明文 HTTP 探针：只做 "连上 -> 发一个 GET -> 收应答头" 三件事，用来把"TCP/TLS 到底哪一段不通"
  * 切开。为什么值得放在启动路径里：本内核的 socket 层是自研的，TLS 出问题时串口上没有任何
  * 中间证据（fetcher 的 NSLOG 只在 成功/失败 两头打点）。这里用**明文**跑一遍同样的 socket
@@ -1310,6 +1327,9 @@ static int vimtu_main(int argc, char **argv, char **envp)
 
     (void)envp;
 
+    /* ★ C10：分段计时起点（一定要在**第一件事**之前：verbose 日志本身也要算进 cfg 段） */
+    g_load_t0 = now_ms();
+
     /* 串口 verbose 日志：页面空白时，这是唯一能看到 fetch 进展的地方（见函数注释） */
     vimtu_enable_verbose_log();
 
@@ -1338,6 +1358,7 @@ static int vimtu_main(int argc, char **argv, char **envp)
         start_url = DEFAULT_URL;
         vimtu_log("[BROWSER] home=default url=%s\n", start_url);
     }
+    load_stage_log("cfg");                     /* ★ C10 段 1：首页/参数/homedir 配置（含 verbose 日志开关） */
 
     /* ---- ① GUI 表：netsurf_init 之前必须先注册，否则核心一进 netsurf_init 就会
      *        因为 guit == NULL 解引用（options/hlcache 都从这里取表）---- */
@@ -1353,6 +1374,7 @@ static int vimtu_main(int argc, char **argv, char **envp)
               (guit != NULL && guit->window != NULL && guit->window->create != NULL) ? 1 : 0,
               (guit != NULL && guit->corewindow != NULL &&
                guit->corewindow->invalidate != NULL) ? 1 : 0);
+    load_stage_log("table");                   /* ★ C10 段 2：GUI 表注册（guit 三个必需成员） */
     /* ---- ② 选项：不读 Choices 文件（本系统没有配置文件），只用编译期默认值 ---- */
     err = nsoption_init(NULL, &nsoptions, &nsoptions_default);
     if (err != NSERROR_OK) {
@@ -1378,6 +1400,7 @@ static int vimtu_main(int argc, char **argv, char **envp)
         vimtu_log("[BROWSER] fatal netsurf_init err=%d\n", (int)err);
         return 1;
     }
+    load_stage_log("netsurf");                 /* ★ C10 段 3：选项 + 位图格式 + netsurf_init（核心初始化） */
     /* ★ v0.12.15：注册 stb_image 编的 PNG/JPEG/GIF 处理器。
      *   时机：必须在 netsurf_init() 之后（content_factory 那时才存在），
      *        又必须在第一次导航之前（取图时才查这张表）。
@@ -1389,6 +1412,7 @@ static int vimtu_main(int argc, char **argv, char **envp)
         vimtu_log("[BROWSER] image handlers png/jpeg/gif rc=%d\n", (int)irc);
     }
     vimtu_log("[BROWSER] init ok\n");
+    load_stage_log("stb");                     /* ★ C10 段 4：nsstb_init（PNG/JPEG/GIF 处理器） */
 
     /* ---- ⑤ 打开首页 ----
      *
@@ -1405,6 +1429,7 @@ static int vimtu_main(int argc, char **argv, char **envp)
             return 1;
         }
     }
+    load_stage_log("url");                     /* ★ C10 段 5：nsurl_create（URL 解析） */
 
     err = browser_window_create(BW_CREATE_HISTORY, url, NULL, NULL, &bw);
     nsurl_unref(url);
@@ -1421,6 +1446,7 @@ static int vimtu_main(int argc, char **argv, char **envp)
      *   换算 "+"/"×" 的点击坐标（不许盲点）。 */
     vimtu_shell_log_tabs();
     g_app.need_paint = true;
+    load_stage_log("window");                  /* ★ C10 段 6：browser_window_create + Tab 栏几何 */
 
     /* ★ v0.13：启动时的焦点/打点/键盘申请三件事（顺序固定）。
      *   ① page rect：此刻还不知道窗口在屏幕哪（客户端没有查自己位置的号段，
@@ -1431,6 +1457,7 @@ static int vimtu_main(int argc, char **argv, char **envp)
     page_rect_log();
     vimtu_focus_set(VIMTU_FOCUS_ADDR, "start");
     request_kbd_focus("start");
+    load_stage_log("kbd");                     /* ★ C10 段 7：page rect + 焦点 + 键盘申请 */
 
 
     /* ---- ⑥ 事件循环 ---- */
@@ -1534,6 +1561,12 @@ static int vimtu_main(int argc, char **argv, char **envp)
 
         if (g_app.need_paint) {
             vimtu_window_paint();
+            /* ★ C10：**第一帧真正上屏**（vimtu_window_paint 内含 vimtu_canvas_flush ->
+             *   wl surface commit）。只打一次，静态标志守住，之后每帧都不刷。 */
+            if (!g_load_paint_logged) {
+                g_load_paint_logged = 1;
+                load_stage_log("firstpaint");
+            }
             frames_idle = 0;
             last_keepalive = now_ms();
         } else {

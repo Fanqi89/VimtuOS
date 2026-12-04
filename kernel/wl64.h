@@ -24,6 +24,8 @@
 //   19 wl_surface_destroy(surf)                      -> 0 / 负错误码
 //   20 wl_seat_get()                                 -> seat id (>=1) / 负错误码
 //   21 wl_display_dispatch(timeout_ms, out, max)     -> 本次投递给客户端的 seat 事件条数 / 负错误码
+//   35 wl_surface_resize(surf, w, h)                -> 0 / 负错误码（★ v0.14.1：改 surface 尺寸 +
+//                                                      给拥有者投 type=8 的 RESIZE 事件；不碰焦点/位置）
 //
 // 参数寄存器（与 A1/A5 前置同一条约定）：rdi/rsi/rdx/r10 = 参数 1..4；rax = 返回（负数 = 错误）。
 // ★ damage 的寄存器打包（4 个参数放不下 5 个分量）：rdi=surf、rsi=(x | y<<32)、rdx=(w | h<<32)。
@@ -82,6 +84,9 @@
 //   [WL64] seat no-surface pid=<n> type=<n> x=<n> y=<n>            （指针不在自己任何 surface 上）
 //   [WL64] seat drops pid=<n> suppressed=<n>
 //   [WL64] surface destroy id=<n> pid=<n> shm=<0|id> refs_after=<n> held=<n> why=<client|exit>
+//   [WL64] surface resize id=<n> pid=<n> from=<WxH> to=<WxH> px=<n> cap=<n> shm=<n>   （★ v0.14.1：35 号）
+//   [WL64] surface resize FAILED id=<n> reason=bad-arg w=<n> h=<n> cap_px=<n> err=<n>
+//   [WL64] surface resize FAILED id=<n> reason=no-buffer need=<n> avail=<n> err=<n>
 //   [WL64] release pid=<n> surfs=<n> shm_refs_ret=<n>               （进程退出/销毁时的兜底回收）
 //   [WL64] selftest PASS / [WL64] selftest FAIL mask=<n>
 //   [WL64] demo start pid=<n> mode=<full|short> path=<p> pool_free=<n>
@@ -115,10 +120,15 @@ static inline uint32_t wl64_slot_dx64(uint32_t slot) { return (slot & 1u) ? 112u
 static inline uint32_t wl64_slot_dy64(uint32_t slot) { return (slot & 1u) ?  88u : 16u; }
 // ★ v0.5.0（大窗口）：单 surface 像素上限 16384 -> **524288**（= 2 MiB 缓冲 / 4B = 896x585 级别），
 //   帧表长度跟随 shm 单对象页数上限（512 页）。旧值 16384 像素 = 128x128 —— 浏览器/办公套件这类
-//   真窗口根本放不下。为什么只放到 2 MiB：每进程 shm 映射窗是 4 槽 x 单槽，窗总大小必须留在
-//   用户窗口（16 MiB）里且不压到设备映射窗/代码段（见 proc64.h 的布局注释）。
-static const uint32_t WL64_MAX_PIXELS64   = 524288;       // 单 surface 像素上限（= 2MiB 缓冲 / 4B）
-static const uint32_t WL64_MAX_FRAMES64   = 512;          // = proc64.h 的 SHM64_MAX_PAGES64
+//   真窗口根本放不下。
+// ★ v0.14.1（B7 像素预算，路线①）：524288 -> **1048576**（= 4 MiB 缓冲 / 4B = 1328x560 级别的
+//   自适应网格窗口；5 列 216x112 卡片需要 743,680 px，2 MiB 上限下**不可能**）。帧表跟随
+//   shm 单对象页数上限（proc64.h 的 SHM64_MAX_PAGES64 = 1024 页 = 4 MiB），两者由下面的自检
+//   断言钉死（WL64_MAX_PIXELS64*4 == SHM64_MAX_PAGES64*4KiB、MAX_FRAMES == SHM64_MAX_PAGES64），
+//   所以这两个数不是"拍出来的上限"：改一个必须改另一个。合成器的映射窗步长
+//   （WL64_SURF_WIN_STRIDE64）也必须同步 >= 这个缓冲上限，见下面的映射窗一节。
+static const uint32_t WL64_MAX_PIXELS64   = 1048576;      // 单 surface 像素上限（= 4 MiB 缓冲 / 4B）
+static const uint32_t WL64_MAX_FRAMES64   = 1024;         // = proc64.h 的 SHM64_MAX_PAGES64（1024 页 = 4 MiB）
 
 // 像素格式（与 A1 的 Fb64Info.format 同一口径）
 static const uint32_t WL64_FORMAT_XRGB888864 = 0;
@@ -232,8 +242,10 @@ static const uint32_t WL64_DECOR_H64            = 25;     // 装饰占掉的高�
 //   合成它又回来了"。所以窗口状态（折叠/最大化）由内核的 surface 表持有，两条路都从 23 号导出里读。
 //   action：1 = close（销毁 surface + 给拥有者投一条 type=7 的 CLOSE 事件）
 //           2 = collapse 开关（折叠成只留 25px 标题带；再点一次展开）
-//           3 = maximize 开关（工作区占满：装饰框铺满整屏，客户区内容按原尺寸贴左上；尺寸不缩放，
-//               因为 surface 尺寸是客户端定的 —— 这条限制如实写在这里，不假装能拉伸内容）
+//           3 = maximize 开关（工作区占满：装饰框铺满整屏，客户区内容**按比例缩放铺满**整屏 ——
+//               实现见 wl64.cpp 的 wl64_blit_scaled64；v0.11.2 的旧注释写的是"原尺寸贴左上"，
+//               代码从 v0.11.3 起就是等比缩放铺满，这里把口径改对。仍然不改变 surface 尺寸
+//               —— 尺寸只由 15 号 create 或 35 号 resize 决定）
 //   权限：拥有者进程 或 注册合成器（与 27/28 号同一条）。
 static const uint32_t WL64_ABI_SURFACE_CTL64    = 30;
 static const uint32_t WL64_CTL_CLOSE64          = 1;
@@ -250,8 +262,14 @@ static const uint32_t WL64_SURFINFO_MAXED64     = 0x20u;  // 已最大化（装�
 static const uint32_t WL64_CTL_MIN2DOCK64      = 4;       // 30 号动作：最小化收容到 Dock（frame 高 0）
 static const uint32_t WL64_CTL_RESTORE64       = 5;       // 30 号动作：从 Dock 恢复（几何逐像素还原）
 static const uint32_t WL64_SURFINFO_MINIMIZED64 = 0x40u;  // 已最小化（内容与标题带都不合成；不可命中）
-// 合成器/内核通知客户端"窗口被关掉了"的事件类型（Ev64Event.type；与 input64.h 的 1..6 不冲突）
+// 合成器/内核通知客户端的事件类型（Ev64Event.type；与 input64.h 的 1..6 不冲突）：
+//   7 = close ：窗口被关掉了（30 号 close 按钮）。x/y 是**窗口屏幕位置**（诊断用）。
+// ★ v0.14.1（B6）：8 = resize —— surface 尺寸被改过（客户端自己调 35 号 wl_surface_resize）。
+//   复用 40 B 事件结构，**不扩结构**：ev.x = 新宽、ev.y = 新高（对这条事件来说 x/y 是**尺寸**，
+//   不是屏幕坐标，所以 21 号 dispatch 不对它做命中测试/焦点切换）；其余字段 0，
+//   t_ms = 当前 tick（与 CLOSE 同一条投递路径：ev64_push64 到拥有者的队列）。
 static const uint32_t WL64_EV_CLOSE64           = 7u;
+static const uint32_t WL64_EV_RESIZE64          = 8u;
 // ★ v0.11.2：29 = wl_surface_title(surf, out, cap) —— 合成器要画标题栏文字，得先能读到标题。
 //   out = 用户缓冲（cap 字节，含结尾 0），最多 31 B 有效内容；权限同 23 号（注册合成器 / 拥有者）。
 static const uint32_t WL64_ABI_SURFACE_TITLE64  = 29;
@@ -285,17 +303,28 @@ static const uint32_t WL64_TITLE_BMP_H64            = 24;    // 标题位图高�
 static const uint32_t WL64_APP_ICON_PX64            = 16;    // 标题栏/Dock 图标边长（px）
 static const uint32_t WL64_APP_NAME_MAX64           = 32;    // 应用身份名缓冲（31 B + NUL）
 
-// 合成器的缓冲映射窗：FB 映射区（5GiB..+40MiB）的**顶部 512 KiB** = 8 个 surface 槽 × 64 KiB
-// （= 单 shm 对象上限）。为什么放这里而不是新开一段 VA：① 5GiB 起那一段已经在
+// 合成器的缓冲映射窗：FB 映射区（5GiB..+88MiB）里的 **[+72MiB, +80MiB) = 槽位数 × 4 MiB**。
+// 为什么放这里而不是新开一段 VA：① 5GiB 起那一段已经在
 //   usermode64.cpp 的 u64_va_in_user_area64() 白名单里（页级原语的唯一范围判据，不去动它）；
-//   ② 后备缓冲 <= 3840x2160x4 约 33 MiB < 40MiB-512KiB —— 自检里断言两者不重叠；
+//   ② 后备缓冲 <= 3840x2160x4 约 33 MiB，而 DRM 窗占到 +72MiB —— 自检里断言两者不重叠；
 //   ③ 建页表项走的就是 fb_map 用的 user64_map_phys_page64()。
 // ★ v0.10.5：每个 surface 的映射窗 = WL64_SURF_WIN_STRIDE64，必须 >= 单 surface 缓冲上限
-//   （WL64_MAX_PIXELS64 * 4 = 2 MiB），否则合成器 map 到一半就 ENOSPC —— 实测 695x541 的
+//   （WL64_MAX_PIXELS64 * 4），否则合成器 map 到一半就 ENOSPC —— 实测 695x541 的
 //   图片窗口（368 页）在旧 64 KiB/槽 的窗口里 page=112 就失败，窗口在那儿但内容全黑。
-static const uint64_t WL64_SURF_WIN_STRIDE64 = 2048ULL * 1024ULL;
-static const uint64_t WL64_SURF_WIN_BYTES64 =
-    (uint64_t)WL64_MAX_SURFACES64 * WL64_SURF_WIN_STRIDE64;      // 8 * 2 MiB = 16 MiB
+// ★ v0.14.1（B7）：步长 2 MiB -> **4 MiB**（跟上 WL64_MAX_PIXELS64 = 1,048,576 px）；
+//   窗总长 = **槽位数**（WL64_MAX_SLOTS64 = 2）× 步长 = **8 MiB**，不再是
+//   WL64_MAX_SURFACES64(8) × 步长（= 32 MiB）。两个理由，都是硬约束不是省：
+//     ① 映射窗 VA 是按 surface 的**槽位**索引的（wl64_surf_win_va64(s->slot)，而
+//        slot = 创建序号 % WL64_MAX_SLOTS64 ∈ {0,1}），所以最多只有 2 块地会被用到；
+//     ② FB 映射区给 wl 窗只留了 16 MiB（usermode64.h：USER64_FB_BYTES64 = 72 + 16 MiB，
+//        且 u64_va_in_user_area64() 只认到 +88MiB）。32 MiB 会越出白名单 -> 高位槽的
+//        surfmap 一律 ENOSPC（窗口全黑），selftest bit4 的"窗在 FB 区内"断言也会红。
+//   下面的自检把"总长 == 槽位数 × 步长""步长 >= 像素上限 × 4""窗尾不越出 FB 映射区"三条
+//   同时钉住，所以这条缩窄没有削弱任何断言。
+static const uint32_t WL64_SURF_WIN_SLOTS64  = WL64_MAX_SLOTS64;              // 映射窗个数 = 槽位数
+static const uint64_t WL64_SURF_WIN_STRIDE64 = 4096ULL * 1024ULL;             // 4 MiB = 单 surface 缓冲上限
+static const uint64_t WL64_SURF_WIN_BYTES64  =
+    (uint64_t)WL64_SURF_WIN_SLOTS64 * WL64_SURF_WIN_STRIDE64;    // 2 * 4 MiB = 8 MiB（FB 区里留了 16 MiB）
 // ★ 窗底 = DRM 映射窗的结束处（不是"FB 区顶端减去窗长"—— 那样会压在 DRM 窗上）。
 static inline uint64_t wl64_surf_win_base64() { return USER64_FB_VA64 + USER64_FB_DRM_END64; }
 static inline uint64_t wl64_surf_win_va64(uint32_t slot) { return wl64_surf_win_base64() + (uint64_t)slot * WL64_SURF_WIN_STRIDE64; }
@@ -351,6 +380,18 @@ int64_t wl64_surface_move64(uint64_t surf, uint64_t xy);          // 27（★ W3
 int64_t wl64_surface_set_decor64(uint64_t surf, uint64_t flags, uint64_t title_uptr);
 // 30（★ v0.11.2）：标题栏三按钮的真实语义（close / collapse 开关 / maximize 开关）。见上面常量段。
 int64_t wl64_surface_ctl64(uint64_t surf, uint64_t action);
+// ★ v0.14.1（B6/B7）：35 = wl_surface_resize(surf, w, h) —— **ring3 自己改窗口尺寸**。
+//   为什么需要：ring3 窗口的"窗口尺寸"本来就是 surface 尺寸（内核 Window 的八向缩放只作用于
+//   gui64 的 Window，ring3 surface 在 gui64 眼里只是 Dock 项），所以拖边/拖角由**客户端自己**
+//   （user/wm）调这个号 —— 与内核 Window 的八向缩放是两条独立路径，互不影响。
+//   校验（绝不允许越界）：w,h > 0 且 w*h <= WL64_MAX_PIXELS64（否则 EINVAL）；
+//   w*h*4 <= 该 surface 当前 shm 可用字节（否则 ENOSPC）。尺寸没变 = 幂等（返回 0，不打点不投事件）。
+//   成功：改 s->w/h + 重新入队合成 + 给拥有者投一条 type=8 的 RESIZE 事件（x=w、y=h）+ 打点
+//   `[WL64] surface resize id=.. pid=.. from=WxH to=WxH px=.. cap=.. shm=..`。
+//   ★ **不碰焦点**（ev64_focus_set64 只在 appload 成功时调），也不改 x/y/z 序（窗口位置不变）。
+//   权限：拥有者进程 或 注册合成器（与 27/28 号同一条）。
+static const uint32_t WL64_ABI_SURFACE_RESIZE64  = 35;
+int64_t wl64_surface_resize64(uint64_t surf, uint64_t w, uint64_t h);   // 35（★ v0.14.1）
 // 29（★ v0.11.2）：读标题栏文字（合成器画标题用）。返回写入的字节数（含结尾 0），负 = 错误。
 int64_t wl64_surface_title64(uint64_t surf, uint64_t out_uptr, uint64_t cap);
 // ★ v0.11.4：31 标题覆盖率位图 / 32 应用身份 / 33 应用图标（语义见上面常量段）

@@ -113,7 +113,11 @@ int st_model_match(const struct StModel* m, int i) {
     return 1;
 }
 
-void st_model_counts(struct StModel* m) {
+/* ★ v0.14.1：列数与可见行数由调用方传（= a->cols 与 ST_ROWS(a)，都是运行时值）；
+ *   本函数只做"计数 + 可见序 + 夹 top"。900×560（cols=3、rows=3）下与改动前**逐值相同**
+ *   （唯一的差别是把编译期常量换成了参数）。 */
+void st_model_counts(struct StModel* m, int cols, int rows_vis) {
+    if (cols < 1) cols = 1;
     for (int c = 0; c < ST_CATS; c++) m->cnt[c] = 0;
     int nat = 0, lin = 0, win = 0;
     for (int i = 0; i < m->n_loaded; i++) {
@@ -128,8 +132,8 @@ void st_model_counts(struct StModel* m) {
     for (int i = 0; i < m->n_loaded && m->nview < ST_PAGE_CAP; i++)
         if (st_model_match(m, i)) m->view[m->nview++] = i;
 
-    /* top 必须夹回合法范围（分类/搜索一变，行数就变了） */
-    const int mt = st_model_max_top(m);
+    /* top 必须夹回合法范围（分类/搜索/列数一变，行数就变了） */
+    const int mt = st_model_max_top(m, cols, rows_vis);
     if (m->top > mt) m->top = mt;
     if (m->top < 0) m->top = 0;
 }
@@ -146,21 +150,28 @@ int st_model_find(const struct StModel* m, const char* name) {
     return -1;
 }
 
-int st_model_rows(const struct StModel* m) {
+/* 可见总行数 = ceil(nview / cols)（cols = a->cols，运行时值；<1 时按 1 夹住，绝不除 0） */
+int st_model_rows(const struct StModel* m, int cols) {
     if (m->nview <= 0) return 0;
-    return (m->nview + ST_GRID_COLS - 1) / ST_GRID_COLS;
+    if (cols < 1) cols = 1;
+    return (m->nview + cols - 1) / cols;
 }
 
-/* 最大首行号（**行量化**滚动）：见 st.h 网格段对 max_scroll 的说明。 */
-int st_model_max_top(const struct StModel* m) {
-    const int rows = st_model_rows(m);
-    return (rows > ST_GRID_ROWS) ? (rows - ST_GRID_ROWS) : 0;
+/* 最大首行号（**行量化**滚动）：见 st.h 网格段对 max_scroll 的说明。
+ * ★ v0.14.1：可见行数也是运行时的（窗口高变了，一屏能放几行就变了），所以由调用方
+ *   把 cols 与 rows_vis 一起传进来（= a->cols 与 ST_ROWS(a)，两者都只有调用方知道）。 */
+int st_model_max_top(const struct StModel* m, int cols, int rows_vis) {
+    const int rows = st_model_rows(m, cols);
+    if (rows_vis < 1) rows_vis = 1;
+    return (rows > rows_vis) ? (rows - rows_vis) : 0;
 }
 
 /* 追加一页记录。缓冲满时**丢最早一页**再接（而不是停下不再加载）：
  * 这样 5000 条也能一路滚到底，内存恒定 96*200 B。
- * dropped 回填被丢弃的条数（调用方据此知道要不要整列表重画、并把 top 上移若干行）。 */
-int st_model_append(struct StModel* m, const struct VpIdxRec* recs, int n, int* dropped) {
+ * dropped 回填被丢弃的条数（调用方据此知道要不要整列表重画、并把 top 上移若干行）。
+ * ★ v0.14.1：cols 由调用方传（"丢掉几条 = 几行"必须用运行时列数算）。 */
+int st_model_append(struct StModel* m, const struct VpIdxRec* recs, int n, int* dropped, int cols) {
+    if (cols < 1) cols = 1;
     int drop = 0;
     if (dropped) *dropped = 0;
     if (!recs || n <= 0) return 0;
@@ -170,7 +181,7 @@ int st_model_append(struct StModel* m, const struct VpIdxRec* recs, int n, int* 
         if (drop > 0) {
             memmove(m->pg, m->pg + drop, (size_t)(m->n_loaded - drop) * sizeof(struct VpIdxRec));
             m->n_loaded -= drop;
-            const int rows = drop / ST_GRID_COLS;
+            const int rows = drop / cols;
             m->top -= rows;
             if (m->top < 0) m->top = 0;
             m->sel = -1;                     /* 可见序整体位移，旧选中号不再指同一个包 */
@@ -184,10 +195,11 @@ int st_model_append(struct StModel* m, const struct VpIdxRec* recs, int n, int* 
     return take;
 }
 
-void st_model_set_cat(struct StModel* m, int cat) {
+/* 切分类：top/sel 归零后重算（cols/rows_vis 由调用方给，运行时值） */
+void st_model_set_cat(struct StModel* m, int cat, int cols, int rows_vis) {
     if (cat < 0 || cat >= ST_CATS) return;
     m->cat = cat;
     m->top = 0;
     m->sel = -1;
-    st_model_counts(m);
+    st_model_counts(m, cols, rows_vis);
 }

@@ -21,8 +21,13 @@
       理由：① 条数从 3 变 63，是因为夹具换成"3 个真包 + 3×20 条假包"（卡片网格要 3 页才
       翻得动），数字在脚本里现算、不写死；② 新加的 `src=db` 是"数据来自落盘索引而不是
       vpm list --json"的直接证据（st_input.c:225）。**强度只增不减**。
-  R6b 新增：`[STORE] db open magic=0x58444956 ver=1 rec=200 total=<条数>`（st_db.c:113）
+  R6b 新增：`[STORE] db open magic=0x58444956 ver=2 rec=328 total=<条数>`（st_db.c:113；
+      ★ v0.14.1 写侧升到 v2/328 B（尾部 icon[128]），与 tests/appstore_icon_test.py 的 d6 同一口径；
+        读侧兼容 v1/200 由那边的轮 B 单独证）
   R7  分类：`[STORE] cats all=<总条数> … native=N linux=N windows=N`（数字按夹具现算，仍是精确值）
+      ★ v0.14.1 标记分离：reload 那条已改成 `[STORE] reload cats …`（st_input.c:303-313），
+        本脚本读的一直是**任务命令 cats** 打的那一行（子串 "[STORE] cats " 匹配不上 reload 行），
+        所以改名不影响 R7..R7e；另加 R7f 钉"cats 行 == 任务 cmd=cats 条数"（一一对应，判据只增不减）。
   R8  局部重绘：原判据保留（`[STORE] frame … blith=<560` 仍在打）；另加 R8d：
       `[STORE] damage … 0<area<900*560`（§3 的脏矩形像素数）
   R8b 原判据保留：`[STORE] done … partial= > 0`（store_main.c:241 仍在打）
@@ -40,8 +45,8 @@
   R17 无 PANIC / 无 TRIPLE FAULT / 无 `[STORE] FAILED`
   R18 键盘输入链路（点搜索框/逐字符/退格/中点插入/回车/Esc）
   R19 进度走管道（`[STORE] progress name=` 逐条出现，不再读 /var/lib/vpm/progress）
-  A1  ★ 卡片网格常量与公式一致（docs §3，实测 st_input.c:114）：
-      `[STORE] grid cols=3 rows=3 card=216x112 gap=12 page=24 loaded=<n> total=<夹具条数>`
+  A1  ★ 卡片网格常量与公式一致（docs §3；v0.14.1 起 ST_CARD_W 216 -> 200，见 st.h:76-113）：
+      `[STORE] grid cols=3 rows=3 card=200x112 gap=12 page=24 loaded=<n> total=<夹具条数>`
   A2  ★ 刷新打点（st_input.c:223）：`[STORE] render refresh=auto page=1 pkgs=<夹具条数> shown=<n>`
   A3  ★ 落盘索引没出错：不出现 `[STORE] db ERR`，**唯一例外**是首屏那次
       `reason=no-file`（索引还没建，store_main.c:154 明确登记的"空态"，不是错误）
@@ -478,7 +483,7 @@ def main():
               "真包=%d" % real_pkgs)
         # damage 解析器自证：一条首屏整窗 + 一条 full=1 + 两条局部
         synth = [
-            "[STORE] grid cols=3 rows=3 card=216x112 gap=12 page=24 loaded=24 pkgs=%d" % exp_total,
+            "[STORE] grid cols=3 rows=3 card=200x112 gap=12 page=24 loaded=24 pkgs=%d" % exp_total,
             "[STORE] damage n=1 rects=0,0,900,560 area=504000 full=1",
             "[STORE] render refresh=auto page=1 loaded=24",
             "[STORE] damage n=2 rects=176,52,724,120 area=86880 full=0",
@@ -573,11 +578,16 @@ def main():
               and tok(l, "rc=0") and tok(l, "src=db")]
         check("R6 [STORE] repo cmd=list packages=%d installed=0 rc=0 src=db" % exp_total,
               bool(r6), r6[0] if r6 else (repo_lines[0] if repo_lines else "（未出现）"))
-        #   落盘索引的**正路**打点（st_db.c:113）：magic/ver/rec/total 全部对上才算真读到了
+        #   落盘索引的**正路**打点（st_db.c:113）：magic/ver/rec/total 全部对上才算真读到了。
+        #   ★ v0.14.1（真图标那批）把**写侧**记录从 v1/200 B 升到 **v2/328 B**（尾部 icon[128]，
+        #     见 user/vpm/vp_idx.h 与 st.h:47-50），所以这里钉的是"写侧当前真值" v2/328 ——
+        #     与 tests/appstore_icon_test.py 的 d6 同一条口径（`db open … ver=2 rec=328`）。
+        #     **读侧仍兼容 v1/200**，那条由 tests/appstore_icon_test.py 的轮 B 单独证（B4/B6），
+        #     所以这里不放松成"ver∈{1,2}"：那是把两件事混成一条、强度反而降了。
         dbopen = [l for l in lines if "[STORE] db open " in l]
-        r6b = [l for l in dbopen if tok(l, "magic=0x%x" % 0x58444956) and tok(l, "ver=1")
-               and tok(l, "rec=200") and tok(l, "total=%d" % exp_total)]
-        check("R6b [STORE] db open magic=0x58444956 ver=1 rec=200 total=%d" % exp_total,
+        r6b = [l for l in dbopen if tok(l, "magic=0x%x" % 0x58444956) and tok(l, "ver=2")
+               and tok(l, "rec=328") and tok(l, "total=%d" % exp_total)]
+        check("R6b [STORE] db open magic=0x58444956 ver=2 rec=328 total=%d" % exp_total,
               bool(r6b), r6b[-1] if r6b else (dbopen[0] if dbopen else "（未出现 db open）"))
         if repo_lines and not any(tok(l, "src=db") for l in repo_lines):
             print("  [info] repo cmd=list 缺少 src=db（旧打点）—— 说明这条链路还没切到落盘索引")
@@ -618,6 +628,16 @@ def main():
               cats_all_exact[-1] if cats_all_exact else (cats_all[-1] if cats_all else "（未出现全量 cats 行）"))
         check("R7e 三生态在同一行 cats 里都 > 0（native/linux/windows 同屏可见）",
               bool(cats_3eco), cats_3eco[-1] if cats_3eco else (cats[-1] if cats else "（未出现）"))
+        # ★ v0.14.1 标记分离（st_input.c:303-313）：reload 那一行改成了 `[STORE] reload cats …`，
+        #   为的是不与"宿主截图同步标记 = [STORE] cats"撞车。上面的 R7..R7e 读的一直是
+        #   **任务命令 `cats`** 打的那一行（子串 "[STORE] cats " 从来匹配不上 "[STORE] reload cats"），
+        #   所以标记改名**不影响** R7 的绿。这里再钉一条：cats 行的条数必须恰好等于任务文件里
+        #   `cats` 命令的执行条数 —— 任何"别的路径也打 [STORE] cats"的回归都会被这条抓出来
+        #   （判据只增不减：原来只是"出现一条"，现在还要求"一一对应"）。
+        task_cats = [l for l in lines if "[STORE] task line=" in l and tok(l, "cmd=cats")]
+        check("R7f [STORE] cats 行与任务命令 cats 一一对应（reload cats 不计入）",
+              len(cats) == len(task_cats),
+              "cats 行 %d 条 / 任务 cmd=cats %d 条" % (len(cats), len(task_cats)))
 
         # ---- R8 局部重绘（原判据保留：st_ui.c 仍打 frame/blith）----
         bl = []
@@ -802,13 +822,15 @@ def main():
               len(pr19) >= 3, pr19[-1] if pr19 else "（未出现）")
 
         # ---- A1..A6 ★ v0.14.0：卡片网格 / 刷新 / 落盘索引 / damage 判据 ----
-        # A1 网格常量与 docs §3 的公式一致：(724-24+12)/228 = 3 列、466/124 = 3 行、
-        #    卡片 216x112、gap 12、每页 24 条；`total=` 是索引总条数（st_input.c:114）。
+        # A1 网格常量与 docs §3 的公式一致（v0.14.1 起 ST_CARD_W 216 -> 200，见 st.h:76-113）：
+        #    cols(w=900) = clamp((900-176-2*12+12)/(200+12), 1, 5) = 712/212 = 3 列、
+        #    rows(h=560) = (478-24+12)/124 = 3 行、卡片 200x112、gap 12、每页 24 条；
+        #    `total=` 是索引总条数（st_input.c:114）。
         grids = [l for l in lines if "[STORE] grid " in l]
         g1 = [l for l in grids if tok(l, "cols=3") and tok(l, "rows=3")
-              and tok(l, "card=216x112") and tok(l, "gap=12") and tok(l, "page=24")
+              and tok(l, "card=200x112") and tok(l, "gap=12") and tok(l, "page=24")
               and tok(l, "total=%d" % exp_total)]
-        check("A1 [STORE] grid cols=3 rows=3 card=216x112 gap=12 page=24 total=%d（§3 公式）"
+        check("A1 [STORE] grid cols=3 rows=3 card=200x112 gap=12 page=24 total=%d（§3 公式）"
               % exp_total, bool(g1),
               g1[-1] if g1 else (grids[-1] if grids else "（未出现 grid 行）"))
         # A2 刷新打点（st_input.c:223）：`render refresh=<why> page=1 pkgs=<总条数> shown=<本页>`

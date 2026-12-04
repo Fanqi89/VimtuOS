@@ -52,6 +52,12 @@ int wl_surface_title(int surf, char* out, unsigned cap) {
     return (int)__v64_int80(V64_NR_WL_SURFACE_TITLE, (long)surf, (long)(unsigned long)out, (long)cap, 0);
 }
 
+/* ★ v0.14.1（B6/B7）：ring3 自己改窗口尺寸（号 35）。语义/错误码见 user/lib/wl.h 的
+ *   V64_NR_WL_SURFACE_RESIZE 段；内核侧落点 wl64_surface_resize64。 */
+int wl_surface_resize(int surf, int w, int h) {
+    return (int)__v64_int80(V64_NR_WL_SURFACE_RESIZE, (long)surf, (long)w, (long)h, 0);
+}
+
 /* ★ v0.11.4：标题覆盖率位图（内核光栅化，中文靠它）/ 应用身份 / 应用图标。
  *   为什么要走内核：/lib/wm.elf 的装载窗口只有 64 KiB，装不下 stb_truetype ——
  *   客户端与合成器都不该自己带字体/图标解码器，内核是唯一来源（与装饰单一真源同一思路）。 */

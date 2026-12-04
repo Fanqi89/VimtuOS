@@ -97,10 +97,30 @@ P5-3  没有 `index commit`
 P5-4  排除 `/__*` 控制面之后，**被测方请求数 = 0**（全禁用就不该联网）
 
 ===============================================================================
+P6  —— 落盘索引 **v2**（328 B 记录 + 尾部 char icon[128]）与 **v1 兼容**（§A2）
+===============================================================================
+夹具（本阶段现场造，不用大索引）：一份 HTTP 源，120 条 stanza `ic-000..ic-119`，
+      其中**第 100 条**（0 基 99 = `ic-099`）带 `Manifest-Icon: /usr/share/ic-099/icon.png`。
+      条数与 icon 位置都写成常量/表达式，改夹具不会让判据悄悄失效。
+P6-1a update 成功（出现 `[VPM] index commit ok`）
+P6-1b 宿主侧按字节布局读：`ver=2`、`rec_size=328`、`rec_count=120`、
+      `文件字节数 = 64 + 120*328`（= 39432）
+P6-1c ★ **偏移公式是 `64 + i*rec_size`**：手工 `struct.unpack` 直接取 `64+100*328` 的名字
+      == `ic-100`、`64+99*328` == `ic-099`（写死 200 偏移永远对不上）
+P6-1d 第 100 条的 `icon` 字段 == Packages 的 `Manifest-Icon`；其余记录 icon 为空串
+P6-1e 宿主侧 `verify()` 全绿（含「头 sha256 == 记录区 sha256」）
+P6-1f 串口侧：`[VPM] page n=1 size=24 got=24 total=120 bytes=7872`（24*328，不是 4800）
+P6-1g `vpm page --json` 第 5 页里带 `"icon":"/usr/share/ic-099/icon.png"`（A2.5 的 JSON 字段）
+P6-2a 手造 **v1 库**（200 B 记录、ver=1）塞进卷 -> `page --page 1 --json` 能出数据：
+      task 行 `cmd=page rc=ok`，`[VPM] page n=1 size=24 got=3 total=3 bytes=600`
+P6-2b 那 3 条记录的 JSON 里 `icon` 是空串（v1 没有 icon 字段，**不许编一个出来**）
+P6-2c 没有 `page FAILED`（v1 不被当坏库拒掉）
+
+===============================================================================
 为什么用**任务文件**而不是敲命令：v0.12.17 的教训 —— 1 fps 界面下同一条 21 字符命令实测
   出现过 0/21、7/21、14/21、21/21 四种结果。这里只敲一次 `run /bin/vpm`（12 字符），
   每条阶段的具体命令都写在**生成的**任务文件里（`--keep` 时会告诉你路径）。
-  注意：tools/vpm_fixture_task.txt 是 P0 用的固定文件；P1..P5 的任务文件由本脚本现场生成
+  注意：tools/vpm_fixture_task.txt 是 P0 用的固定文件；P1..P6 的任务文件由本脚本现场生成
   （内容全在 `make_task_*` 里，改 CLI 语法只改那一处）。
 
 ★ CLI 表面（已对照 user/vpm/vpm.c 的实际实现核对过；若 vpm 侧再改名字，
@@ -110,7 +130,7 @@ P5-4  排除 `/__*` 控制面之后，**被测方请求数 = 0**（全禁用就�
     search <kw>                            （--limit / --skip 是全局选项）
 
 用法：
-    py -3 tests/vpm64_test.py [--keep] [--port 8765] [--timeout 420] [--phases P0,P1]
+    py -3 tests/vpm64_test.py [--keep] [--port 8765] [--timeout 420] [--phases P0,P1,P6]
     py -3 tests/vpm64_test.py --build-only      # 只造夹具不跑 QEMU（宿主侧预检）
 退出码：0 = 全绿；1 = 有 FAIL；2 = 环境问题（缺夹具/缺 QEMU）。
 """
@@ -148,7 +168,7 @@ PORT = 8765
 TIMEOUT = 420
 KEEP = "--keep" in sys.argv
 BUILD_ONLY = "--build-only" in sys.argv
-PHASES = "P0,P1,P2,P3,P4,P5"
+PHASES = "P0,P1,P2,P3,P4,P5,P6"
 for i, a in enumerate(sys.argv):
     if a == "--port" and i + 1 < len(sys.argv):
         PORT = int(sys.argv[i + 1])
@@ -167,6 +187,7 @@ QEMU_CANDIDATES = [
 # ★ CLI 表面（已与 user/vpm/vpm.c 的实际实现对齐）：改语法只改这三行
 CMD_UPDATE = "update"
 CMD_PAGE = "page --page %d --page-size %d"          # vpm.c:1122 / cmd_page()
+CMD_PAGE_JSON = "page --page %d --page-size %d --json"   # ★ P6：带 icon 字段的那份 JSON
 CMD_SEARCH = "search %s"
 
 # 夹具卷尺寸（扇区，512 B/扇区）
@@ -732,12 +753,20 @@ def phase_p1(work, state):
               len(shas) >= 2 and shas[0] == shas[1], "sha=%s vs %s" % (shas[:1], shas[1:2]))
 
         # ---- P1-4 分页 ----
+        #   ★ v0.14.1：`bytes=` 是 `got * rec_size`，而 rec_size 随**格式版本**变
+        #     （v1=200 -> 24 条 4800 B；v2=328 -> 24 条 7872 B）。这里不写死某一版，
+        #     只要求"24 条 * 头里声明的宽度"，同时把实际值打出来；v2 到底是不是 328
+        #     由 **P6-1b/P6-1f** 精确钉住（那里才是格式判据的家）。
         pages = [tok(l) for l in lines if "[VPM] page n=" in l]
         p1 = [p for p in pages if p.get("n") == "1"]
         p209 = [p for p in pages if p.get("n") == "209"]
-        check("P1-4a 第 1 页：size=24 got=24 total=5000 bytes=4800",
+        page_bytes_ok = [p for p in p1
+                         if p.get("bytes") in (str(PAGE_DEF * IDX.VPIDX_REC_V1),
+                                               str(PAGE_DEF * IDX.VPIDX_REC_V2))]
+        check("P1-4a 第 1 页：size=24 got=24 total=5000 bytes=24*rec_size（%d 或 %d）"
+              % (PAGE_DEF * IDX.VPIDX_REC_V1, PAGE_DEF * IDX.VPIDX_REC_V2),
               bool(p1) and p1[0].get("size") == "24" and p1[0].get("got") == "24"
-              and p1[0].get("total") == str(BIG_TOTAL) and p1[0].get("bytes") == "4800",
+              and p1[0].get("total") == str(BIG_TOTAL) and bool(page_bytes_ok),
               str(p1[-1]) if p1 else "（没出现 page n=1）")
         last_got = BIG_TOTAL - ((BIG_TOTAL + PAGE_DEF - 1) // PAGE_DEF - 1) * PAGE_DEF
         check("P1-4b 最后一页（209）不足 24 条：got=%d" % last_got,
@@ -818,18 +847,22 @@ def phase_p1(work, state):
         except IDX.IdbError as e:
             check("P1-9b 头部合法（magic/ver/rec_size/长度）", False, str(e))
             return
-        check("P1-9b 头部合法（magic=VIDX ver=1 rec_size=200）",
-              h.magic == IDX.VPIDX_MAGIC and h.ver == 1 and h.rec_size == 200,
+        #   ★ v0.14.1：写侧只写 v2（328 B + icon[128]），但**读侧兼容 v1**。
+        #     所以这里判的是"头自洽"（ver 与 rec_size 必须是合法组合、文件长度 = 64+rec_count*rec_size）；
+        #     "写的是不是 v2/328" 由 **P6-1b** 精确钉住（格式升级的判据集中在 P6）。
+        check("P1-9b 头部自洽（magic=VIDX，ver/rec_size 是合法组合 %s）" % (IDX.VER_REC,),
+              h.magic == IDX.VPIDX_MAGIC and IDX.VER_REC.get(h.ver) == h.rec_size,
               "magic=0x%08x ver=%d rec_size=%d" % (h.magic, h.ver, h.rec_size))
-        check("P1-9c rec_count=5000 且文件长度 = 64 + 5000*200",
-              h.rec_count == BIG_TOTAL and h.file_bytes == 64 + BIG_TOTAL * 200,
-              "rec_count=%d bytes=%d" % (h.rec_count, h.file_bytes))
+        check("P1-9c rec_count=5000 且文件长度 = 64 + 5000*rec_size（%d B）"
+              % (64 + BIG_TOTAL * h.rec_size),
+              h.rec_count == BIG_TOTAL and h.file_bytes == 64 + BIG_TOTAL * h.rec_size,
+              "rec_count=%d bytes=%d rec_size=%d" % (h.rec_count, h.file_bytes, h.rec_size))
         st = IDX.scan(dbp)
         check("P1-9d 头 sha256 == 记录区 sha256", st["sha_match"],
               "header=%s 实测=%s" % (st["header_sha256"][:16], st["reg_sha256"][:16]))
         check("P1-9e name 严格升序、无重名", st["sorted_strict"] and not st["duplicates"],
               "dups=%s" % st["duplicates"][:3])
-        check("P1-9f 200 B 记录一条不乱：字段都有 NUL 结尾且是合法 UTF-8",
+        check("P1-9f 记录一条不乱：字段都有 NUL 结尾且是合法 UTF-8（v2 连 icon[128] 一起查）",
               not st["nul_missing"] and not st["bad_utf8"],
               "nul_missing=%s bad_utf8=%s" % (st["nul_missing"][:3], st["bad_utf8"][:3]))
         check("P1-9g type 计数与夹具一致（native/linux/windows）",
@@ -1229,8 +1262,264 @@ def phase_p5(work, state):
         stop_serve(srv)
 
 
+# ==================== 阶段 P6：索引 v2（328 B + icon）+ v1 兼容 ====================
+# 为什么单独一个阶段、且用 120 条的小夹具：
+#   ① 格式升级（200 -> 328）的判据要能"一条命令单独复现"，别埋进 P1 的 5000 条里；
+#   ② "偏移必须用 rec_size"这件事最有说服力的证据是**第 100 条**还读得对（64 + 99*328 已过 32 KB，
+#      写死 200 偏移必然读错），120 条让第 100 条不落在首页、也不是末页边界；
+#   ③ 第 100 条带 Manifest-Icon —— 只有这样才同时验到"icon 字段来自 Packages 的 Manifest-Icon"。
+P6_TOTAL = 120
+P6_ICON_IDX = 99                              # 0 基：第 100 条
+P6_ICON_PKG = "ic-%03d" % P6_ICON_IDX
+P6_ICON_PATH = "/usr/share/%s/icon.png" % P6_ICON_PKG
+V1_RECS = 3                                   # v1 兼容那一半的库条数
+
+
+def p6_packages_text():
+    """120 条 stanza（`ic-000..ic-119`），**只有第 100 条**带 Manifest-Icon。
+
+    只有一条带 icon 是有意的：这样"每条记录的 icon 各自落位"会被
+    "第 100 条有、其余为空"这一对正反断言同时钉住（偏移错一位就会串到别人身上）。
+    """
+    out = []
+    for i in range(P6_TOTAL):
+        name = "ic-%03d" % i
+        lines = ["Package: %s" % name,
+                 "Version: 1.0.%d" % (i % 10),
+                 "Architecture: vimtu64",
+                 "Type: native",
+                 "Section: graphics",
+                 "Summary: 图标索引夹具 %03d" % i,
+                 "Description: P6 夹具：验 328 B 记录的 icon 字段（第 100 条带 icon）。",
+                 "Filename: %s_1.0.0_vimtu64.vpm" % name,
+                 "Size: 1",
+                 "SHA256: " + "0" * 64]
+        if i == P6_ICON_IDX:
+            lines.append("Manifest-Icon: %s" % P6_ICON_PATH)
+        out.append("\n".join(lines))
+    return "\n\n".join(out) + "\n\n"
+
+
+def make_task_p6():
+    """P6-A：update 建 v2 索引 -> 首页（验 bytes=24*328）-> 单条页（验 icon 字段）。
+
+    ★ 为什么 icon 用 `--page-size 1` 取单条：`vpm page --json` 的 24 条 JSON 是一整段
+      3.6 KB 的连续输出，在串口上会被别的打点行插进来，宿主侧拼不回去（实测 `[None, None]`）。
+      取 1 条 = 一百多字节，串口上是完整一行，解析稳。
+    """
+    return "\n".join([
+        "# P6（tests/vpm64_test.py 生成）：索引 v2（328 B + icon[128]）",
+        CMD_UPDATE,
+        CMD_PAGE % (1, PAGE_DEF),               # 第 1 页 24 条：bytes 应为 24*328（串口单行打点）
+        CMD_PAGE_JSON % (1, 1),                 # 单条：icon 应为空
+        CMD_PAGE_JSON % (P6_ICON_IDX + 1, 1),   # 单条：第 100 条，icon 应为 Manifest-Icon
+    ]) + "\n"
+
+
+def p6_json_pages(data):
+    """从串口里把 `vpm page --json` 的输出还原成每页一个 list。
+
+    vpm.c 的输出是 `{"packages":[` + 逗号分隔的对象 + `]}`（out_line/out_raw 混用），
+    串口会把它拆成多行，所以这里按标记拼回去再 json.loads；解析不了就给 None（判据会红）。
+    """
+    pages = []
+    pos = 0
+    while True:
+        i = data.find("{\"packages\":[", pos)
+        if i < 0:
+            break
+        j = data.find("]}", i)
+        if j < 0:
+            break
+        blob = data[i:j + 2]
+        try:
+            pages.append(json.loads(blob)["packages"])
+        except ValueError:
+            pages.append(None)
+        pos = j + 2
+    return pages
+
+
+def load_bin(path):
+    """宿主侧独立解析：返回 {"h": Header, "recs": [Rec]}（走 tests/idxdb_parse.py 的读路径）。"""
+    h = IDX.read_header(path)
+    blob = open(path, "rb").read()
+    return {"h": h, "blob": blob,
+            "recs": [IDX._rec_at(blob, i, h.rec_size, h.ver) for i in range(h.rec_count)]}
+
+
+def phase_p6(work, state):
+    print("\n===== P6 索引 v2（328 B + icon[128]）与 v1 兼容 =====")
+    repo = os.path.join(BUILD, "vpmrepo")
+    # ---------------- P6-A：v2 ----------------
+    img = os.path.join(work, "p6a.img")
+    serial = os.path.join(work, "serial_p6a.log")
+    log = os.path.join(work, "p6a_req.jsonl")
+    serve_root = os.path.join(work, "p6http")
+    os.makedirs(os.path.join(serve_root, "native"), exist_ok=True)
+    write_text(os.path.join(serve_root, "native", "Packages"), p6_packages_text())
+    sl = write_text(os.path.join(work, "sources_p6a.list"),
+                    "# P6-A：一条 HTTP 源（120 条 ic-*），只为验 328 B 记录 + icon 字段\n"
+                    "type=native name=p6icon url=http://10.0.2.2:%d/native enabled=1\n" % PORT)
+    task = write_text(os.path.join(work, "task_p6a.txt"), make_task_p6())
+    if not build_fixture(img, VOL_LEGACY, repo, sources=sl, task=task, no_compact=True):
+        check("P6-1 夹具盘构建", False, "vpm_pack_win 失败")
+        return
+    check("P6-1 夹具盘构建（%d 条 ic-*，第 %d 条带 Manifest-Icon）" % (P6_TOTAL, P6_ICON_IDX + 1),
+          os.path.isfile(img), "%d B" % (os.path.getsize(img) if os.path.isfile(img) else -1))
+    if BUILD_ONLY:
+        p6_v1_fixture(work, repo)                   # --build-only 也验"v1 库能预置进卷"
+        return
+    srv = None
+    try:
+        srv = start_serve(serve_root, log)
+        if not check("P6-1s 夹具服务起来", srv is not None):
+            return
+        data, ok_desk, ok_task = boot_and_run(img, serial, "P6A", TIMEOUT)
+        lines = data.splitlines()
+        check("P6-1 启动并进入桌面", ok_desk)
+        check("P6-1t 任务跑完（task done）", ok_task, pick(lines, "task done"))
+        check("P6-1a update 成功（[VPM] index commit ok）",
+              "[VPM] index commit ok" in data, pick(lines, "[VPM] index commit"))
+
+        # ---- 宿主侧：按字节布局独立读（不 import 任何 C 代码）----
+        dbp = db_to_file(img, os.path.join(work, "p6a.db"))
+        if check("P6-1b0 卷里读得出 /var/lib/vpm/index/vpm.db", dbp is not None):
+            mod = load_bin(dbp)
+            h = mod["h"]
+            check("P6-1b v2 头：ver=2 rec_size=328 rec_count=%d" % P6_TOTAL,
+                  h.ver == 2 and h.rec_size == 328 and h.rec_count == P6_TOTAL,
+                  "ver=%d rec_size=%d rec_count=%d" % (h.ver, h.rec_size, h.rec_count))
+            want_bytes = IDX.VPIDX_HDR + P6_TOTAL * 328
+            check("P6-1b2 文件长度 = 64 + %d*328 = %d B" % (P6_TOTAL, want_bytes),
+                  h.file_bytes == want_bytes, "%d B" % h.file_bytes)
+            # ★ 手工按 `64 + i*rec_size` 取第 99/100/101 条（不经 idxdb_parse 的记录迭代器）
+            blob = mod["blob"]
+            for idx in (P6_ICON_IDX - 1, P6_ICON_IDX, P6_ICON_IDX + 1):
+                want = "ic-%03d" % idx
+                off = IDX.VPIDX_HDR + idx * 328
+                name = blob[off:off + 64].split(b"\x00")[0].decode("utf-8", "replace")
+                check("P6-1c 手工读 64+%d*328=%d 处名字 == %s（第 %d 条）"
+                      % (idx, off, want, idx + 1), name == want, "读到 %r" % name)
+            # 反证：同一份文件按固定 200 B 偏移取第 100 条，名字必然错
+            off200 = IDX.VPIDX_HDR + P6_ICON_IDX * 200
+            bad200 = blob[off200:off200 + 64].split(b"\x00")[0].decode("utf-8", "replace")
+            check("P6-1c2 反证：按固定 200 B 偏移读第 %d 条会读错（偏移必须随 rec_size）"
+                  % (P6_ICON_IDX + 1), bad200 != P6_ICON_PATH, "按 200 读成 %r" % bad200)
+            recs = mod["recs"]
+            r100 = [r for r in recs if r.name == P6_ICON_PKG]
+            check("P6-1d 第 %d 条（%s）的 icon == Packages 的 Manifest-Icon"
+                  % (P6_ICON_IDX + 1, P6_ICON_PKG),
+                  bool(r100) and r100[0].icon == P6_ICON_PATH,
+                  "icon=%r" % (r100[0].icon if r100 else None))
+            others = [r.name for r in recs if r.name != P6_ICON_PKG and r.icon]
+            check("P6-1d2 其余 %d 条记录的 icon 都是空串" % (P6_TOTAL - 1), not others,
+                  "非空：%s" % others[:3])
+            ok, probs = IDX.verify(dbp)
+            check("P6-1e 宿主侧 verify() 全绿（含头 sha256 == 记录区 sha256）", ok,
+                  "; ".join(probs))
+
+        # ---- 串口侧：bytes=24*328 ----
+        pages = [tok(l) for l in lines if "[VPM] page n=" in l]
+        p1 = [p for p in pages if p.get("n") == "1"]
+        check("P6-1f [VPM] page n=1 size=24 got=24 total=%d bytes=%d（24*328，不是 4800）"
+              % (P6_TOTAL, PAGE_DEF * 328),
+              bool(p1) and p1[0].get("got") == "24" and p1[0].get("total") == str(P6_TOTAL)
+              and p1[0].get("bytes") == str(PAGE_DEF * 328),
+              str(p1[-1]) if p1 else "（没出现 page n=1）")
+        # ---- 串口侧：page --json 里的 icon 字段 ----
+        jp = p6_json_pages(data)
+        check("P6-1g 解析到 2 个 page --json 页（任务文件里有 2 条，各 1 条记录）",
+              len([p for p in jp if p]) == 2
+              and all(len(p) == 1 for p in jp if p),
+              str([[(r.get("name"), r.get("icon")) for r in (p or [])] for p in jp]))
+        hit = None
+        for p in jp:
+            for r in (p or []):
+                if r.get("name") == P6_ICON_PKG:
+                    hit = r
+        check("P6-1h page --json 里 %s 带 \"icon\":\"%s\"" % (P6_ICON_PKG, P6_ICON_PATH),
+              bool(hit) and hit.get("icon") == P6_ICON_PATH,
+              str(hit) if hit else "（JSON 里没找到 %s）" % P6_ICON_PKG)
+        if jp and jp[0]:
+            check("P6-1h2 单条页（第 1 条）的 icon 是空串（没串位、没重复落位）",
+                  all(r.get("icon") == "" for r in jp[0]),
+                  str([(r.get("name"), r.get("icon")) for r in jp[0] if r.get("icon")][:3]))
+    finally:
+        stop_serve(srv)
+
+    # ---------------- P6-B：v1 兼容 ----------------
+    print("\n----- P6-2：手造 v1 库（200 B 记录 / ver=1）-> vpm page 能读 -----")
+    v1 = p6_v1_fixture(work, repo)
+    if BUILD_ONLY or not v1["ok"]:
+        return
+    img2, serial2 = v1["img"], v1["serial"]
+    data2, ok_desk2, ok_task2 = boot_and_run(img2, serial2, "P6B", TIMEOUT)
+    lines2 = data2.splitlines()
+    check("P6-2c 启动并进入桌面", ok_desk2)
+    check("P6-2d 任务跑完（task done）", ok_task2, pick(lines2, "task done"))
+    tl = [tok(l) for l in lines2 if "[VPM] task line=" in l and "cmd=page" in l]
+    check("P6-2e task 行 cmd=page rc=ok（v1 库不报错）",
+          bool(tl) and tl[-1].get("rc") == "ok", str(tl[-1]) if tl else "（没有 page 的 task 行）")
+    pages2 = [tok(l) for l in lines2 if "[VPM] page n=" in l]
+    check("P6-2f [VPM] page n=1 size=24 got=%d total=%d bytes=%d（%d*200）"
+          % (V1_RECS, V1_RECS, V1_RECS * 200, V1_RECS),
+          bool(pages2) and pages2[0].get("got") == str(V1_RECS)
+          and pages2[0].get("total") == str(V1_RECS)
+          and pages2[0].get("bytes") == str(V1_RECS * 200),
+          str(pages2[-1]) if pages2 else "（没出现 page 行）")
+    jp2 = p6_json_pages(data2)
+    flat = [r for p in jp2 if p for r in p]
+    check("P6-2g page --json（--page-size 1）出了 1 条记录（v1 能出数据）",
+          len(flat) == 1, str([r.get("name") for r in flat]))
+    check("P6-2h 那条记录的 \"icon\" 是空串（v1 没有 icon 字段，不许编）",
+          bool(flat) and all("icon" in r and r.get("icon") == "" for r in flat),
+          str([(r.get("name"), r.get("icon")) for r in flat]))
+    check("P6-2i 没有 [VPM] page FAILED（v1 不被当坏库拒掉）",
+          not [l for l in lines2 if "[VPM] page FAILED" in l],
+          str([l for l in lines2 if "[VPM] page FAILED" in l][:2]))
+    check("P6-2j 没有 bad-rec-size / bad-ver",
+          not [l for l in lines2 if "bad-rec-size" in l or "bad-ver" in l])
+
+
+def p6_v1_fixture(work, repo):
+    """P6-B 的夹具：手造一份 **v1 库**（200 B 记录 / ver=1）并预置进卷。
+
+    为什么必须手造：v1 是**旧格式**，本轮写侧已经只写 v2 —— 想验"读侧兼容 v1"，
+    只能由宿主按 `user/vpm/vp_idx.h` 的旧布局写一份（tests/idxdb_parse.py 的 build_db(ver=1)）。
+    这同时把老公式 `64 + i*200` 在本文件里也验了一遍。
+    """
+    recs = [{"name": n, "ver": "1.0.0", "type": "native", "summary": "v1 库夹具 %s" % n,
+             "size": 2048, "state": 0, "src": 0, "flags": 1}
+            for n in ("v1-a", "v1-b", "v1-c")][:V1_RECS]
+    recs.sort(key=lambda r: r["name"].encode("utf-8"))
+    v1db = IDX.build_db(recs, ver=IDX.VPIDX_VER_1)
+    v1path = os.path.join(work, "p6_v1.db")
+    with open(v1path, "wb") as f:
+        f.write(v1db)
+    h1 = IDX.read_header(v1path)
+    check("P6-2 手造的确实是 v1 库（ver=1 rec_size=200 rec_count=%d，无 icon）" % V1_RECS,
+          h1.ver == 1 and h1.rec_size == 200 and h1.rec_count == V1_RECS
+          and IDX.scan(v1path)["with_icon"] == [], "bytes=%d" % len(v1db))
+    img2 = os.path.join(work, "p6b.img")
+    task2 = write_text(os.path.join(work, "task_p6b.txt"),
+                       "# P6-2（tests/vpm64_test.py 生成）：读一份手造的 v1 库\n"
+                       + (CMD_PAGE % (1, PAGE_DEF)) + "\n"      # 串口单行打点：got/total/bytes
+                       + (CMD_PAGE_JSON % (1, 1)) + "\n")       # 单条 JSON：icon 必须是空串
+    sl2 = write_text(os.path.join(work, "sources_p6b.list"),
+                     "# P6-2：只留本地 file://（page 本身不联网，这里只是让 sources 合法）\n"
+                     "type=native name=local url=file:///opt/vpm/repo enabled=1\n")
+    ok = build_fixture(img2, VOL_LEGACY, repo, sources=sl2, task=task2,
+                       srcs=("%s:%s:0644" % (v1path, DB_VOL),), no_compact=True)
+    check("P6-2b 夹具盘构建（把 v1 库预置到 %s）" % DB_VOL,
+          bool(ok) and os.path.isfile(img2),
+          "%d B" % (os.path.getsize(img2) if os.path.isfile(img2) else -1))
+    return {"img": img2, "serial": os.path.join(work, "serial_p6b.log"),
+            "v1path": v1path, "recs": recs, "ok": bool(ok)}
+
+
 PHASE_FUNCS = {"P0": phase_p0, "P1": phase_p1, "P2": phase_p2,
-               "P3": phase_p3, "P4": phase_p4, "P5": phase_p5}
+               "P3": phase_p3, "P4": phase_p4, "P5": phase_p5, "P6": phase_p6}
 
 
 def main():

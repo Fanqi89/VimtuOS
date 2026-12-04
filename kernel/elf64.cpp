@@ -93,7 +93,8 @@ static_assert(ELF64_MAX_FILE_BYTES64 == VFS64_MAX_FILE_BYTES,
 //   * .bss 里只剩 1 个 16 KiB 分块缓冲 + 元数据缓冲（比原来的 2×96 KiB 还小）。
 #define ELF64_READ_CHUNK64  16384u
 // ★ v0.12.12 诊断：分段计时（rdtsc 周期）。装载 2.7 MB 实测 17.9 s，必须量出到底花在哪一段：
-//   元数据/布局 / 逐页映射 / 成批读盘+拷贝。只在"这次真读了盘"的装载里打一行 [ELF64] perf。
+//   元数据/布局 / 逐页映射 / 成批读盘+拷贝 / .bss 清零。只在"这次真读了盘"的装载里打一行 [ELF64] perf。
+// ★ C10：同一行后面追加 *_ms（TSC -> ms，标定见 e64_calib_cyc_per_ms64）；原 *_cyc 字段一个不删。
 static inline uint64_t e64_tsc64() {
     uint32_t lo = 0, hi = 0;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
@@ -103,6 +104,20 @@ static uint64_t g_e64_cyc_map64 = 0;      // 逐页映射（含清页/页表）
 static uint64_t g_e64_cyc_copy64 = 0;     // 读盘 + 拷贝出用户页
 static uint64_t g_e64_pages64 = 0;        // 本次装载映射的页数
 static uint32_t g_e64_cmds64 = 0;         // 下发的大块读次数                                    // 单次读盘/拷贝分块
+static uint64_t g_e64_cyc_bss64 = 0;      // ★ C10：.bss 逐字节清零
+// ★ C10：TSC 周期 -> ms。标定方式 = 用**本次装载自身**的 TSC 增量与 PIT tick 增量
+//   （g_ticks64，TICK_MS_64 = 4 ms/拍）算周期率，不新增定时器、不额外自旋。
+//   第一次装载就能出 ms（收尾时回算），之后沿用/刷新。
+//   标定失败（tick 一拍都没走 / 周期数为 0）就沿用上次；仍没有就如实打 0，绝不编数。
+static uint64_t g_e64_cyc_per_ms64 = 0;
+static inline uint64_t e64_cyc_to_ms64(uint64_t cyc) {
+    return g_e64_cyc_per_ms64 ? (cyc / g_e64_cyc_per_ms64) : 0;
+}
+static void e64_calib_cyc_per_ms64(uint64_t cyc, uint64_t dt_ticks) {
+    if (!cyc || !dt_ticks) return;
+    const uint64_t per = cyc / (dt_ticks * (uint64_t)TICK_MS_64);
+    if (per) g_e64_cyc_per_ms64 = per;
+}
 #define ELF64_PAGE_MAX64    4096u                                     // 权限并集表容量（页）
 #define ELF64_LEGACY_BYTES64 (USER64_STACK_VA64 - USER64_CODE_VA64)    // 老装载区 = 4GiB..4GiB+64KiB
 // 按页收紧权限用的并集表的容量：**这是映像跨度的真实上限**（4096 页 = 16 MiB 跨度 = 64 KiB .bss），
@@ -846,9 +861,13 @@ static int e64_seg_map_union64(const Elf64Image64* img, const char* path,
             done += n;
             g_e64_cyc_copy64 += e64_tsc64() - _tc0;
         }
-        ISO64_STAC64();                                                  // ★ v0.12.0：清用户页
-        for (uint64_t b = s->filesz; b < s->memsz; b++) dst[b] = 0;      // .bss 清零
-        ISO64_CLAC64();
+        {
+            const uint64_t _tb0 = e64_tsc64();                          // ★ C10：.bss 单独计一段
+            ISO64_STAC64();                                              // ★ v0.12.0：清用户页
+            for (uint64_t b = s->filesz; b < s->memsz; b++) dst[b] = 0;  // .bss 清零
+            ISO64_CLAC64();
+            g_e64_cyc_bss64 += e64_tsc64() - _tb0;
+        }
     }
 
     // ---- 2) 权限收紧：按 p_flags 重设各段叶子权限位 ----
@@ -1039,6 +1058,7 @@ static uint64_t g_e64_filelen64 = 0;
 static int elf64_load_image64(const char* path, const uint8_t* blob, uint32_t blob_len,
                               uint64_t* out_entry) {
     const uint64_t _t_all0 = e64_tsc64();
+    const uint64_t _t_tk0 = g_ticks64;                    // ★ C10：TSC->ms 标定用的 PIT tick 起点
     if (g_loaded64.used) return E64_BUSY;                 // 一份镜像都没收尾：先 unload
     uint64_t bad_va = 0;
     int prc = E64_OK;
@@ -1126,6 +1146,8 @@ static int elf64_load_image64(const char* path, const uint8_t* blob, uint32_t bl
 
     if (g_e64_pages64) {
         const uint64_t _tt = e64_tsc64() - _t_all0;
+        const uint64_t _dtk = g_ticks64 - _t_tk0;              // ★ C10：本次装载走过的 PIT tick 数
+        e64_calib_cyc_per_ms64(_tt, _dtk);                     // ★ C10：TSC -> ms 的周期率（本次装载自标定）
         dbg64_line_begin64();
         dbg64_str("[ELF64] perf pages=");
         dbg64_dec(g_e64_pages64);
@@ -1135,14 +1157,25 @@ static int elf64_load_image64(const char* path, const uint8_t* blob, uint32_t bl
         dbg64_dec(g_e64_cyc_map64);
         dbg64_str(" copy_cyc=");
         dbg64_dec(g_e64_cyc_copy64);
+        dbg64_str(" bss_cyc=");                                // ★ C10：.bss 清零（新段）
+        dbg64_dec(g_e64_cyc_bss64);
         dbg64_str(" total_cyc=");
         dbg64_dec(_tt);
         dbg64_str(" filelen=");
         dbg64_dec(g_e64_filelen64);
+        dbg64_str(" map_ms=");                                 // ★ C10：原 *_cyc 之后追加的 ms 字段
+        dbg64_dec(e64_cyc_to_ms64(g_e64_cyc_map64));
+        dbg64_str(" copy_ms=");
+        dbg64_dec(e64_cyc_to_ms64(g_e64_cyc_copy64));
+        dbg64_str(" bss_ms=");
+        dbg64_dec(e64_cyc_to_ms64(g_e64_cyc_bss64));
+        dbg64_str(" total_ms=");
+        dbg64_dec(e64_cyc_to_ms64(_tt));
         dbg64_nl();
         dbg64_line_end64();
         g_e64_cyc_map64 = 0;
         g_e64_cyc_copy64 = 0;
+        g_e64_cyc_bss64 = 0;
         g_e64_pages64 = 0;
         g_e64_cmds64 = 0;
     }

@@ -64,6 +64,7 @@ struct VpiEnt {
     char     ver[VPIDX_VER_S];
     char     summ[VPIDX_SUM];
     char     type[VPIDX_TYPE];
+    char     icon[VPIDX_ICON];  /* ★ v0.14.1：Manifest-Icon（卷内绝对路径或空串，<=127 B） */
     uint32_t size;       /* Size:（索引没给 = 0） */
     uint32_t off;        /* 该 stanza 在 lists/<name>.Packages 里的字节偏移（诊断用） */
     uint16_t seq;        /* 到达序（= 旧实现里的"索引下标"，tie-break 最后一档） */
@@ -78,6 +79,7 @@ struct VpiStz {
     char     arch[VP_MAX_ARCH];
     char     type[VPIDX_TYPE];
     char     summ[VPIDX_SUM];
+    char     mi[VPIDX_ICON];   /* ★ v0.14.1：Manifest-Icon（与 vp_src.c 的 st->mi 同一个键名） */
     uint32_t size;
     int      has_name, has_ver, has_sha;
 };
@@ -89,7 +91,7 @@ struct VpiBuild {
     char*            stz;      /* VPI_STZ_MAX  pass B 窗口 */
     char*            paths;    /* VP_MAX_SOURCES * VP_MAX_PATH：各源 lists 路径 */
     struct VpiEnt*   ent;      /* 去重/排序表（精确条数） */
-    struct VpIdxRec* rec;      /* 一条 200 B 记录的暂存 */
+    struct VpIdxRec* rec;      /* 一条定长记录（VPIDX_REC=328 B）的暂存 */
     unsigned char*   wbuf;     /* VPI_WBUF：记录输出缓冲（攒满再 write，砍掉 5× syscall） */
 };
 
@@ -198,6 +200,7 @@ static uint32_t vpi_u32(const char* v, int n)
 static void vpi_stz_clear(struct VpiStz* st)
 {
     st->name[0] = 0; st->ver[0] = 0; st->arch[0] = 0; st->type[0] = 0; st->summ[0] = 0;
+    st->mi[0] = 0;                       /* ★ v0.14.1：Manifest-Icon 属于"这一条 stanza" */
     st->size = 0; st->has_name = 0; st->has_ver = 0; st->has_sha = 0;
 }
 
@@ -243,10 +246,15 @@ static int vpi_line_key(struct VpiStz* st, const char* line, int len)
     } else if (vpi_key(line, kl, "Size")) {
         st->size = vpi_u32(v, vlen);
     } else if (vpi_key(line, kl, "SHA256")) {
-        st->has_sha = 1;                         /* 只记"有没有"：200 B 记录里没有 SHA256 这一格 */
+        st->has_sha = 1;                         /* 只记"有没有"：记录里没有 SHA256 这一格 */
+    } else if (vpi_key(line, kl, "Manifest-Icon")) {
+        /* ★ v0.14.1：图标路径进索引（vp_src.c:943 已有同名键的解析点，键名不各写一份）。
+         *   这是**构建期**那条路：Packages 的 stanza -> icon[128]。空值 = 没有图标。 */
+        (void)vpi_cap(st->mi, (int)sizeof st->mi, v, vlen);
     }
     return 1;
 }
+
 
 /* ==================== 缓冲区分配 ==================== */
 
@@ -342,10 +350,13 @@ static void vpi_flush_stz(struct VpiParse* p)
         for (i = 0; i < VPIDX_VER_S; i++) e->ver[i] = 0;
         for (i = 0; i < VPIDX_SUM; i++) e->summ[i] = 0;
         for (i = 0; i < VPIDX_TYPE; i++) e->type[i] = 0;
+        for (i = 0; i < VPIDX_ICON; i++) e->icon[i] = 0;
         (void)vp_idx_trunc_utf8(e->name, VPIDX_NAME, p->st->name);
         (void)vp_idx_trunc_utf8(e->ver, VPIDX_VER_S, p->st->ver);
         (void)vp_idx_trunc_utf8(e->summ, VPIDX_SUM, p->st->summ);
         if (p->st->type[0]) (void)vp_idx_trunc_utf8(e->type, VPIDX_TYPE, p->st->type);
+        /* ★ v0.14.1：Manifest-Icon 走同一条 UTF-8 边界截断（<=127 B），空值就留空串 */
+        (void)vp_idx_trunc_utf8(e->icon, VPIDX_ICON, p->st->mi);
         e->size = p->st->size;
         e->off = (p->stz_off >= 0 && p->stz_off < 0x7FFFFFFFL) ? (uint32_t)p->stz_off : 0xFFFFFFFFu;
         e->seq = ((unsigned)p->nent >= 0xFFFDu) ? 0xFFFDu : (uint16_t)p->nent;
@@ -468,12 +479,15 @@ static void vpi_ent_to_rec(const struct VpiEnt* e, struct VpIdxRec* rec)
     for (i = 0; i < VPIDX_VER_S; i++) rec->ver[i] = 0;
     for (i = 0; i < VPIDX_TYPE; i++) rec->type[i] = 0;
     for (i = 0; i < VPIDX_SUM; i++) rec->summary[i] = 0;
+    for (i = 0; i < VPIDX_ICON; i++) rec->icon[i] = 0;
     (void)vp_idx_trunc_utf8(rec->name, VPIDX_NAME, e->name);
     (void)vp_idx_trunc_utf8(rec->ver, VPIDX_VER_S, e->ver);
     if (e->type[0]) (void)vp_idx_trunc_utf8(rec->type, VPIDX_TYPE, e->type);
     else            (void)vp_idx_trunc_utf8(rec->type, VPIDX_TYPE,
                                             vp_pool_str(&g_pool, g_src[e->src].o_type));
     (void)vp_idx_trunc_utf8(rec->summary, VPIDX_SUM, e->summ);
+    /* ★ v0.14.1：图标路径（v2 记录尾部 icon[128]；空串 = 没有图标） */
+    (void)vp_idx_trunc_utf8(rec->icon, VPIDX_ICON, e->icon);
     rec->size  = e->size;
     /* 构建期先写 AVAIL（构建必须是**输入的纯函数** —— 同一份 lists 两次构建逐字节一致），
      * 紧接着由 vp_idx_sync_state() 按已装库把真值写回去。见 vp_idx.h 的声明注释。 */
@@ -574,6 +588,10 @@ static int vpi_diff(const char* oldpath, const char* newpath, struct VpIdxDiff* 
     }
     if (vp_idx_open(oldpath, &ha) != VP_OK) return VP_OK;      /* 旧索引损坏：diff 不可信 */
     d->had_old = 1;
+    /* ★ v0.14.1：两个文件的记录宽度**各按自己的头取**（旧索引可能是 v1=200 B）。
+     *   v1/v2 的前 200 B 逐字段同偏移（vp_idx.h 有编译期断言），所以下面的比较字段都在里面。 */
+    const int sa = (int)ha.rec_size;
+    const int sb = (int)hb.rec_size;
     ab = (unsigned char*)vp_map((long)VPI_RD_RECS * VPIDX_REC);
     bb = (unsigned char*)vp_map((long)VPI_RD_RECS * VPIDX_REC);
     if (!ab || !bb) return VP_E_NOMEM;
@@ -587,8 +605,8 @@ static int vpi_diff(const char* oldpath, const char* newpath, struct VpIdxDiff* 
         if (na == 0 && ca < ha.rec_count) {
             int want = (int)(ha.rec_count - ca);
             if (want > VPI_RD_RECS) want = VPI_RD_RECS;
-            if (vp_pread(fa, ab, (long)want * VPIDX_REC,
-                         (long long)VPIDX_HDR + (long long)ca * VPIDX_REC) != (long)want * VPIDX_REC) {
+            if (vp_pread(fa, ab, (long)want * sa,
+                         (long long)VPIDX_HDR + (long long)ca * sa) != (long)want * sa) {
                 rc = VP_E_IO; goto out;
             }
             ca += (uint32_t)want; na = want; pa = 0;
@@ -596,15 +614,15 @@ static int vpi_diff(const char* oldpath, const char* newpath, struct VpIdxDiff* 
         if (nb == 0 && cb < hb.rec_count) {
             int want = (int)(hb.rec_count - cb);
             if (want > VPI_RD_RECS) want = VPI_RD_RECS;
-            if (vp_pread(fb, bb, (long)want * VPIDX_REC,
-                         (long long)VPIDX_HDR + (long long)cb * VPIDX_REC) != (long)want * VPIDX_REC) {
+            if (vp_pread(fb, bb, (long)want * sb,
+                         (long long)VPIDX_HDR + (long long)cb * sb) != (long)want * sb) {
                 rc = VP_E_IO; goto out;
             }
             cb += (uint32_t)want; nb = want; pb = 0;
         }
         if (na == 0 && nb == 0) break;
-        ra = (na > 0) ? (const struct VpIdxRec*)(const void*)(ab + (long)pa * VPIDX_REC) : 0;
-        rb = (nb > 0) ? (const struct VpIdxRec*)(const void*)(bb + (long)pb * VPIDX_REC) : 0;
+        ra = (na > 0) ? (const struct VpIdxRec*)(const void*)(ab + (long)pa * sa) : 0;
+        rb = (nb > 0) ? (const struct VpIdxRec*)(const void*)(bb + (long)pb * sb) : 0;
         if (!rb) { d->del++; na--; pa++; continue; }
         if (!ra) { d->add++; nb--; pb++; continue; }
         c = vpi_name_cmp(ra->name, rb->name);
@@ -885,6 +903,21 @@ static void vpi_err(const char* reason, long got, long want)
     vp_log(VP_TAG, "index ERR reason=%s got=%ld want=%ld", reason, got, want);
 }
 
+/* ★ v0.14.1 读侧兼容的唯一落地点：把**磁盘上 rec_size 宽**的一条原始记录规整成
+ * `struct VpIdxRec`（v2=328 B）。
+ *   * v2：逐字节等价拷贝（rec_size == sizeof(struct VpIdxRec)）；
+ *   * v1：只拷前 200 B，尾部清零 —— `icon` 因此是**空串**（商店据此回退色块 + reason=old-index）。
+ * 为什么必须规整而不是"直接把缓冲当记录数组用"：调用方拿到的是 `struct VpIdxRec*`，按 328 B
+ * 步进；v1 文件里是 200 B 步进 —— 不规整就是错位读（读到别人的字节，比报错更难查）。 */
+static void vpi_rec_norm(struct VpIdxRec* dst, const void* raw, int rec_size)
+{
+    unsigned char* d = (unsigned char*)dst;
+    const unsigned char* s = (const unsigned char*)raw;
+    int i;
+    for (i = 0; i < (int)sizeof(struct VpIdxRec); i++) d[i] = 0;
+    for (i = 0; i < rec_size && i < (int)sizeof(struct VpIdxRec); i++) d[i] = s[i];
+}
+
 /* 打开 + 校验；成功时 *fd 是打开的句柄（调用方负责 close），*fd_out == 0 则只校验头 */
 static int vpi_open_fd(const char* path, struct VpIdxHdr* h, int* fd_out)
 {
@@ -904,18 +937,26 @@ static int vpi_open_fd(const char* path, struct VpIdxHdr* h, int* fd_out)
     if (h->magic != VPIDX_MAGIC) {
         (void)vp_close(fd); vpi_err("bad-magic", (long)h->magic, (long)VPIDX_MAGIC); return VP_E_FORMAT;
     }
-    if (h->ver != VPIDX_VER) {
-        (void)vp_close(fd); vpi_err("bad-ver", (long)h->ver, (long)VPIDX_VER); return VP_E_FORMAT;
-    }
-    if (h->rec_size != VPIDX_REC) {
-        (void)vp_close(fd); vpi_err("bad-rec-size", (long)h->rec_size, (long)VPIDX_REC); return VP_E_FORMAT;
+    /* ★ v0.14.1：ver 与 rec_size 必须**(ver=1,200) / (ver=2,328)** 之一（判据在 vp_idx.h 的
+     *   vp_idx_rec_w/vp_idx_rec_ok，与商店 st_db.c 共用同一份）。v1 是**合法**旧库：
+     *   记录宽度 200 B、icon 视为空串（读侧按 rec_size 走，不拿 VPIDX_REC 当偏移）。 */
+    {
+        const int rw = vp_idx_rec_w((unsigned)h->ver);
+        if (rw == 0) {
+            (void)vp_close(fd); vpi_err("bad-ver", (long)h->ver, (long)VPIDX_VER); return VP_E_FORMAT;
+        }
+        if (!vp_idx_rec_ok((unsigned)h->ver, (unsigned)h->rec_size)) {
+            (void)vp_close(fd);
+            vpi_err("bad-rec-size", (long)h->rec_size, (long)rw);
+            return VP_E_FORMAT;
+        }
     }
     if (h->rec_count > (uint32_t)VP_MAX_PKGS) {
         (void)vp_close(fd); vpi_err("too-many-recs", (long)h->rec_count, VP_MAX_PKGS); return VP_E_CORRUPT;
     }
-    /* 记录区必须完整（截断 = 损坏，绝不"读多少算多少"）*/
+    /* 记录区必须完整（截断 = 损坏，绝不"读多少算多少"）—— 宽度按头里的 rec_size 算 */
     if (vp_stat(path, &stt) == 0) {
-        const long long need = (long long)VPIDX_HDR + (long long)h->rec_count * VPIDX_REC;
+        const long long need = (long long)VPIDX_HDR + (long long)h->rec_count * (long long)h->rec_size;
         if (stt.size < need) {
             (void)vp_close(fd); vpi_err("truncated", (long)stt.size, (long)need); return VP_E_CORRUPT;
         }
@@ -975,12 +1016,14 @@ static int vpi_open_rw(const char* path, unsigned char* hb, struct VpIdxHdr* h,
         return VP_E_IO;
     }
     vpi_hdr_unpack(hb, h);
-    if (h->magic != VPIDX_MAGIC || h->ver != VPIDX_VER || h->rec_size != VPIDX_REC) {
+    /* ★ v0.14.1：v1（200 B）也是**合法**索引（旧库要能同步 state）。非法配对 -> corrupt。 */
+    if (h->magic != VPIDX_MAGIC ||
+        !vp_idx_rec_ok((unsigned)h->ver, (unsigned)h->rec_size)) {
         (void)vp_close(fdr); (void)vp_close(fdw);
         vp_log(VP_TAG, "index state ERR reason=corrupt rc=%d", VP_E_CORRUPT);
         return VP_E_CORRUPT;
     }
-    need = (long long)VPIDX_HDR + (long long)h->rec_count * VPIDX_REC;
+    need = (long long)VPIDX_HDR + (long long)h->rec_count * (long long)h->rec_size;
     if (vp_stat(path, &stt) == 0 && stt.size < need) {      /* 记录区被截断 */
         (void)vp_close(fdr); (void)vp_close(fdw);
         vp_log(VP_TAG, "index state ERR reason=corrupt rc=%d", VP_E_CORRUPT);
@@ -1032,18 +1075,21 @@ int vp_idx_sync_state(const char* path)
         return VP_E_NOMEM;
     }
     vp_sha256_init(&sh);
-    /* ③ 顺序扫记录区（4 KiB 块 / 一次 ≤128 条），只回写变化的那 200 B */
+    /* ③ 顺序扫记录区（4 KiB 块 / 一次 ≤128 条），只回写变化的那条记录
+     *   ★ v0.14.1：宽度 = 头里的 rec_size（v1 库按 200 B 走，状态照样同步；v1 库不会被"就地升版"，
+     *     这是有意的：读侧兼容就够了，写侧只写 v2，旧库在下次 update 时整份替换）。 */
+    const int rw = (int)h.rec_size;
     for (i0 = 0; i0 < h.rec_count; i0 += VPIDX_PAGE_MAX) {
         uint32_t n = h.rec_count - i0;
         long want, off;
         if (n > (uint32_t)VPIDX_PAGE_MAX) n = (uint32_t)VPIDX_PAGE_MAX;
-        want = (long)n * VPIDX_REC;
+        want = (long)n * rw;
         for (off = 0; off < want; off += VPI_BLK) {
             long chunk = want - off;
             long rd;
             if (chunk > VPI_BLK) chunk = VPI_BLK;
             rd = vp_pread(fdr, buf + off, chunk,
-                          (long long)VPIDX_HDR + (long long)i0 * VPIDX_REC + off);
+                          (long long)VPIDX_HDR + (long long)i0 * rw + off);
             if (rd != chunk) {
                 (void)vp_close(fdr); (void)vp_close(fdw);
                 vp_log(VP_TAG, "index state ERR reason=io rc=%d", VP_E_IO);
@@ -1051,12 +1097,12 @@ int vp_idx_sync_state(const char* path)
             }
         }
         for (uint32_t k = 0; k < n; k++) {
-            struct VpIdxRec* r = (struct VpIdxRec*)(void*)(buf + (long)k * VPIDX_REC);
+            struct VpIdxRec* r = (struct VpIdxRec*)(void*)(buf + (long)k * rw);
             const uint16_t want_state = vpi_state_truth(r->name, r->ver);
             if (r->state != want_state) {
                 r->state = want_state;
-                if (vp_pwrite(fdw, r, VPIDX_REC,
-                              (long long)VPIDX_HDR + (long long)(i0 + k) * VPIDX_REC) != VPIDX_REC) {
+                if (vp_pwrite(fdw, r, rw,
+                              (long long)VPIDX_HDR + (long long)(i0 + k) * rw) != rw) {
                     (void)vp_close(fdr); (void)vp_close(fdw);
                     vp_log(VP_TAG, "index state ERR reason=io rc=%d", VP_E_IO);
                     return VP_E_IO;
@@ -1065,7 +1111,7 @@ int vp_idx_sync_state(const char* path)
             }
             if (want_state == VPIDX_ST_INST) ninst++;
             else if (want_state == VPIDX_ST_UPG) nupg++;
-            vp_sha256_update(&sh, (const unsigned char*)r, VPIDX_REC);   /* 喂**改后**的字节 */
+            vp_sha256_update(&sh, (const unsigned char*)r, rw);   /* 喂**改后**的字节 */
         }
     }
     vp_sha256_final(&sh, sha_hex);
@@ -1126,13 +1172,36 @@ int vp_idx_read_page(const char* path, int page, int page_size,
     }
     n = (int)((long long)h.rec_count - start);
     if (n > page_size) n = page_size;
-    want = (long)n * VPIDX_REC;
-    rd = vp_pread(fd, out, want, (long long)VPIDX_HDR + start * VPIDX_REC);
-    if (rd != want) {
-        (void)vp_close(fd);
-        if (rd < 0) { vpi_err("read-fail", rd, want); return VP_E_IO; }
-        vpi_err("short-read", rd, want);
-        return VP_E_IO;
+    /* ★ v0.14.1：偏移与宽度一律用头里的 rec_size；v1（200 B）需要**规整**成 328 B 步进
+     *   （否则 out[] 里的记录会错位）。v2 走零拷贝直读。 */
+    {
+        const int rw = (int)h.rec_size;
+        want = (long)n * rw;
+        if (rw == VPIDX_REC) {
+            rd = vp_pread(fd, out, want, (long long)VPIDX_HDR + start * rw);
+            if (rd != want) {
+                (void)vp_close(fd);
+                if (rd < 0) { vpi_err("read-fail", rd, want); return VP_E_IO; }
+                vpi_err("short-read", rd, want);
+                return VP_E_IO;
+            }
+        } else {
+            unsigned char* raw = (unsigned char*)vp_map((long)cap * (long)VPIDX_REC);
+            if (!raw) {
+                (void)vp_close(fd);
+                vpi_err("nomem", 0, (long)cap * (long)VPIDX_REC);
+                return VP_E_NOMEM;
+            }
+            rd = vp_pread(fd, raw, want, (long long)VPIDX_HDR + start * rw);
+            if (rd != want) {
+                (void)vp_close(fd);
+                if (rd < 0) { vpi_err("read-fail", rd, want); return VP_E_IO; }
+                vpi_err("short-read", rd, want);
+                return VP_E_IO;
+            }
+            for (int i = 0; i < n; i++)
+                vpi_rec_norm(&out[i], raw + (long)i * rw, rw);
+        }
     }
     (void)vp_close(fd);
     if (got) *got = n;
@@ -1163,7 +1232,8 @@ int vp_idx_search(const char* path, const char* kw, int skip, int limit,
 {
     struct VpIdxHdr h;
     unsigned char* buf;
-    int fd = -1, rc = VP_OK, emitted = 0, nav = 0;
+    struct VpIdxRec rec;                     /* v1 库的规整落点（v2 直接指 buffer） */
+    int fd = -1, rc = VP_OK, emitted = 0, nav = 0, rw = 0;
     long long bytes = 0;
     uint32_t seen = 0;
 
@@ -1180,21 +1250,24 @@ int vp_idx_search(const char* path, const char* kw, int skip, int limit,
         return VP_E_NOMEM;
     }
     rc = VP_OK;
+    /* ★ v0.14.1：块宽按头里的 rec_size 读；v1（200 B）逐条**规整**成 328 B 再交给回调 */
+    rw = (int)h.rec_size;
     while (seen < h.rec_count) {
         int want = (int)(h.rec_count - seen);
         long rd;
         if (want > VPI_RD_RECS) want = VPI_RD_RECS;
-        rd = vp_pread(fd, buf, (long)want * VPIDX_REC,
-                      (long long)VPIDX_HDR + (long long)seen * VPIDX_REC);
-        if (rd != (long)want * VPIDX_REC) {
+        rd = vp_pread(fd, buf, (long)want * rw,
+                      (long long)VPIDX_HDR + (long long)seen * rw);
+        if (rd != (long)want * rw) {
             (void)vp_close(fd);
-            if (rd < 0) { vpi_err("read-fail", rd, (long)want * VPIDX_REC); return VP_E_IO; }
-            vpi_err("short-read", rd, (long)want * VPIDX_REC);
+            if (rd < 0) { vpi_err("read-fail", rd, (long)want * rw); return VP_E_IO; }
+            vpi_err("short-read", rd, (long)want * rw);
             return VP_E_IO;
         }
         bytes += rd;
         for (int i = 0; i < want; i++) {
-            struct VpIdxRec* r = (struct VpIdxRec*)(void*)(buf + (long)i * VPIDX_REC);
+            struct VpIdxRec* r = (struct VpIdxRec*)(void*)(buf + (long)i * rw);
+            if (rw != VPIDX_REC) { vpi_rec_norm(&rec, buf + (long)i * rw, rw); r = &rec; }
             seen++;
             nav++;
             if (!vpi_ifind(r->name, kw) && !vpi_ifind(r->summary, kw)) continue;
@@ -1221,7 +1294,8 @@ int vp_idx_load_all(char* err, int errcap)
     char path[VP_MAX_PATH];
     unsigned char* buf;
     struct VpPkg* tbl;
-    int fd = -1, rc, n = 0;
+    struct VpIdxRec rec;                     /* v1 库的规整落点 */
+    int fd = -1, rc, n = 0, rw = 0;
     long long seen = 0;
 
     if (err && errcap > 0) err[0] = 0;
@@ -1253,18 +1327,20 @@ int vp_idx_load_all(char* err, int errcap)
     g_index = tbl;
     g_index_cap = (int)h.rec_count;
     g_nindex = 0;
+    rw = (int)h.rec_size;
     while (seen < h.rec_count) {
         int want = (int)(h.rec_count - seen);
         long rd;
         if (want > VPI_RD_RECS) want = VPI_RD_RECS;
-        rd = vp_pread(fd, buf, (long)want * VPIDX_REC, (long long)VPIDX_HDR + seen * VPIDX_REC);
-        if (rd != (long)want * VPIDX_REC) {
+        rd = vp_pread(fd, buf, (long)want * rw, (long long)VPIDX_HDR + seen * rw);
+        if (rd != (long)want * rw) {
             (void)vp_close(fd);
-            vpi_err("short-read", rd, (long)want * VPIDX_REC);
+            vpi_err("short-read", rd, (long)want * rw);
             return VP_E_IO;
         }
         for (int i = 0; i < want; i++) {
-            const struct VpIdxRec* r = (const struct VpIdxRec*)(const void*)(buf + (long)i * VPIDX_REC);
+            const struct VpIdxRec* r = (const struct VpIdxRec*)(const void*)(buf + (long)i * rw);
+            if (rw != VPIDX_REC) { vpi_rec_norm(&rec, buf + (long)i * rw, rw); r = &rec; }
             struct VpPkg* p = &g_index[n];
             p->o_name = vp_pool_put(&g_pool, r->name, -1);
             p->o_ver = vp_pool_put(&g_pool, r->ver, -1);
@@ -1276,7 +1352,8 @@ int vp_idx_load_all(char* err, int errcap)
             p->o_desc = vp_pool_put(&g_pool, "", 0);
             p->o_m_display = vp_pool_put(&g_pool, "", 0);
             p->o_m_exec = vp_pool_put(&g_pool, "", 0);
-            p->o_m_icon = vp_pool_put(&g_pool, "", 0);
+            /* ★ v0.14.1：v2 记录带图标路径（v1 库规整后是空串），摘要级装载也一并带出来 */
+            p->o_m_icon = vp_pool_put(&g_pool, r->icon, -1);
             if (p->o_name < 0 || p->o_ver < 0 || p->o_arch < 0 || p->o_type < 0 ||
                 p->o_section < 0 || p->o_file < 0 || p->o_summary < 0 || p->o_desc < 0 ||
                 p->o_m_display < 0 || p->o_m_exec < 0 || p->o_m_icon < 0) {

@@ -806,7 +806,7 @@ static void wl64_free_surface64(Wl64Surface* s, const char* why) {
     int refs_after = 0;
     const int32_t old = s->shm_id;
     if (old) {
-        static uint64_t tmp[WL64_MAX_FRAMES64];   // ★ v0.5.0：512 条 = 4 KiB，栈上放不下 -> 静态（单线程调用，非重入）
+        static uint64_t tmp[WL64_MAX_FRAMES64];   // ★ v0.14.1：1024 条 = 8 KiB，栈上放不下 -> 静态（单线程调用，非重入）
         uint32_t pages = 0, refs = 0;
         (void)proc64_shm_release_id64(old, 0);          // pid=0：组合器（kernel/wl64.cpp）持有的引用
         if (proc64_shm_view64((uint32_t)old, tmp, WL64_MAX_FRAMES64, &pages, &refs) == 0) {
@@ -962,7 +962,7 @@ int64_t wl64_surface_attach64(uint64_t surf, uint64_t shm_id, uint64_t offset) {
         wl64_end64();
         return WL64_ENOENT64;
     }
-    static uint64_t tmp[WL64_MAX_FRAMES64];       // ★ v0.5.0：同上（512 条，栈放不下）
+    static uint64_t tmp[WL64_MAX_FRAMES64];       // ★ v0.14.1：同上（1024 条 = 8 KiB，栈放不下）
     uint32_t pages = 0, refs = 0;
     if (proc64_shm_view64((uint32_t)shm_id, tmp, WL64_MAX_FRAMES64, &pages, &refs) != 0) return WL64_ENOENT64;
     if (offset & 3u) return WL64_EINVAL64;                       // 像素必须 4 字节对齐
@@ -1187,6 +1187,12 @@ int64_t wl64_display_dispatch64(uint64_t timeout_ms, uint64_t out_uptr, uint64_t
         if (is_key) {
             Wl64Surface* ks = wl64_kbd_surface64((int)pid);
             if (ks) { se.surf = ks->id; se.inside = 1; }
+        } else if (e->type >= WL64_EV_CLOSE64) {
+            // ★ v0.14.1（B6）：**控制类事件**（7 = CLOSE / 8 = RESIZE，见 wl64.h 的事件类型段）
+            //   不是指针事件 —— 它们的 x/y 是几何量（CLOSE = 窗口位置、RESIZE = 新宽高），
+            //   拿去命中测试毫无意义，还会顺带改掉键盘焦点（下面的 else 分支会写 focus slot）。
+            //   所以：只把事件本体交还给客户端（surf=0/inside=0/sx=sy=-1），**不做命中测试、
+            //   不碰焦点**（resize 不许抢焦点这条纪律就落在这里）。
         } else {
             // ★ v0.11.2：装饰窗口的**标题带**由合成器（这一层就是内核合成器）接管：
             //   落点在三按钮里 -> 直接执行 30 号动作，**不投给客户端**（否则 PE 的 OK 判定会被弄糊涂）；
@@ -1341,7 +1347,7 @@ int64_t wl64_surface_export64(uint64_t idx, uint64_t out_uptr) {
     info.shm_bytes = s->shm_bytes;
     info.refs = 0;
     if (s->shm_id) {
-        static uint64_t tmp[WL64_MAX_FRAMES64];   // ★ v0.5.0：同上（512 条，栈放不下）
+        static uint64_t tmp[WL64_MAX_FRAMES64];   // ★ v0.14.1：同上（1024 条 = 8 KiB，栈放不下）
         uint32_t pages = 0, refs = 0;
         if (proc64_shm_view64((uint32_t)s->shm_id, tmp, WL64_MAX_FRAMES64, &pages, &refs) == 0) info.refs = refs;
     }
@@ -1382,7 +1388,7 @@ int64_t wl64_surface_export64(uint64_t idx, uint64_t out_uptr) {
 }
 
 // 24 wl_surface_map(surf, out)：把该 surface attach 的缓冲页映射进**合成器**的地址空间。
-// 映射窗 = FB 映射区顶部 16 MiB 里的第 slot 个 2 MiB（见 wl64.h 的 WL64_SURF_WIN_STRIDE64）。
+// 映射窗 = FB 映射区 +72MiB 起、按 slot 索引的第 slot 个 4 MiB（见 wl64.h 的 WL64_SURF_WIN_STRIDE64）。
 // 幂等：同一个 surface 重复调用只重打一行 re=1（页表项写法相同，重写无副作用）。
 int64_t wl64_surface_map64(uint64_t surf, uint64_t out_uptr) {
     const int64_t pid = wl64_pid64();
@@ -1701,6 +1707,113 @@ int64_t wl64_surface_ctl64(uint64_t surf, uint64_t action) {
     return 0;
 }
 
+// 35 wl_surface_resize(surf, w, h)：ring3 自己改窗口尺寸（★ v0.14.1，B6/B7）
+//   语义/校验/打点见 kernel/wl64.h 的 WL64_ABI_SURFACE_RESIZE64 段。这里把**为什么要这么做**写清：
+//   ① 权限与 27/28/30 号一致（拥有者 / 注册合成器），别的进程 EPERM —— 不许改别人的窗口尺寸；
+//   ② 参数：w,h 各 > 0 且各 <= WL64_MAX_PIXELS64（先各自夹住再相乘，避免 w*h 在 64 位里回绕，
+//      把"超大"算成"很小"），乘积再 > WL64_MAX_PIXELS64 -> EINVAL；
+//   ③ **缓冲闸门（绝不允许越界）**：w*h*4 必须 <= 该 surface 当前 attach 的 shm 可用字节
+//      （pages*4KiB - offset）。合成器按 s->w/h 从对象里取像素，缓冲小一寸就会读到对象外的页 ——
+//      所以这里宁可 ENOSPC 也不"先改尺寸再等客户端补缓冲"。没有缓冲（shm_id=0，可用 0 B）同样 ENOSPC。
+//   ④ 尺寸没变 = **幂等**：直接返回 0，不打点不投事件（拖边每帧都调也不会把串口刷爆）；
+//   ⑤ 变更：记 from=旧 WxH -> 写 s->w/h -> 给拥有者投一条 type=WL64_EV_RESIZE64 的事件
+//      （x=新 w、y=新 h，其余 0，t_ms = 当前 tick）-> 打一行 resize 打点；
+//   ⑥ ★ **不碰焦点**（ev64_focus_set64 只在 appload 成功时调，这条不改；本函数里一个焦点相关的
+//      调用都没有），也**不改 x/y/z 序** —— 窗口位置与层级一个像素都不动。
+//   ⑦ damage 清空（旧包围盒是按旧尺寸算的，可能已越界）+ 已 attach 缓冲则重新入队合成一次；
+//      内核合成路还要把旧矩形、新矩形都标脏，否则窗口缩小后屏上会留一圈旧像素。
+int64_t wl64_surface_resize64(uint64_t surf, uint64_t w, uint64_t h) {
+    const int64_t pid = wl64_pid64();
+    if (pid <= 0) return WL64_EPERM64;
+    Wl64Surface* s = wl64_find64((uint32_t)surf);
+    if (!s) return WL64_ENOENT64;
+    const bool owner = (s->pid == (int32_t)pid);
+    if (!owner && !wl64_is_wm64(pid)) return WL64_EPERM64;
+    // ---- 参数（先各自夹住再相乘：不让 w*h 回绕）----
+    if (w == 0 || h == 0 || w > (uint64_t)WL64_MAX_PIXELS64 || h > (uint64_t)WL64_MAX_PIXELS64) {
+        wl64_begin64();
+        wl64_puts64("[WL64] surface resize FAILED id="); wl64_udec64(s->id);
+        wl64_puts64(" reason=bad-arg w=");               wl64_udec64(w);
+        wl64_puts64(" h=");                              wl64_udec64(h);
+        wl64_puts64(" cap_px=");                         wl64_udec64((uint64_t)WL64_MAX_PIXELS64);
+        wl64_puts64(" err=");                            wl64_dec64(-WL64_EINVAL64);
+        wl64_nl64();
+        wl64_end64();
+        return WL64_EINVAL64;
+    }
+    const uint64_t px = w * h;
+    if (px > (uint64_t)WL64_MAX_PIXELS64) {
+        wl64_begin64();
+        wl64_puts64("[WL64] surface resize FAILED id="); wl64_udec64(s->id);
+        wl64_puts64(" reason=bad-arg px=");               wl64_udec64(px);
+        wl64_puts64(" cap_px=");                         wl64_udec64((uint64_t)WL64_MAX_PIXELS64);
+        wl64_puts64(" err=");                            wl64_dec64(-WL64_EINVAL64);
+        wl64_nl64();
+        wl64_end64();
+        return WL64_EINVAL64;
+    }
+    // ---- 幂等：尺寸没变就什么都不做（不打点、不投事件）----
+    if ((uint64_t)s->w == w && (uint64_t)s->h == h) return 0;
+    // ---- 缓冲闸门：绝不允许"尺寸 > 缓冲"----
+    const uint64_t need  = px * 4u;
+    const uint64_t avail = (s->shm_id && s->shm_pages)
+                         ? (uint64_t)s->shm_pages * PAGE_SIZE_64 - (uint64_t)s->shm_off : 0;
+    if (need > avail) {
+        wl64_begin64();
+        wl64_puts64("[WL64] surface resize FAILED id="); wl64_udec64(s->id);
+        wl64_puts64(" reason=no-buffer need=");          wl64_udec64(need);
+        wl64_puts64(" avail=");                          wl64_udec64(avail);
+        wl64_puts64(" err=");                            wl64_dec64(-WL64_ENOSPC64);
+        wl64_nl64();
+        wl64_end64();
+        return WL64_ENOSPC64;
+    }
+    const uint32_t from_w = s->w, from_h = s->h;
+    // 旧矩形（内核合成路要标脏；用旧 w/h 算，改完就算不出来了）
+    int ox = 0, oy = 0, ow = 0, oh = 0;
+    wl64_frame64(s, &ox, &oy, &ow, &oh);
+    s->w = (uint32_t)w;
+    s->h = (uint32_t)h;
+    // 旧 damage 包围盒是按旧尺寸算的（可能已越界）-> 清掉，下一次合成按整面
+    s->have_damage = 0;
+    s->dmg_x = 0; s->dmg_y = 0; s->dmg_w = 0; s->dmg_h = 0;
+    s->ndamage = 0;
+    s->deco_logged = 0;                       // 装饰框尺寸变了：下一次合成重打一行 deco paint
+    if (s->shm_id) s->pending = 1;            // 有缓冲就重新合成一遍（内容按新尺寸重画）
+    // ---- 给拥有者投一条 RESIZE 事件（复用 40 B 结构：x=新 w、y=新 h；与 CLOSE 同一条路径）----
+    void* qv = proc64_evq_of64(s->pid);
+    if (qv) {
+        Ev64Event ev;
+        for (uint32_t i = 0; i < (uint32_t)sizeof(ev); i++) ((uint8_t*)&ev)[i] = 0;
+        ev.type = WL64_EV_RESIZE64;
+        ev.x = (int32_t)w;
+        ev.y = (int32_t)h;
+        ev.t_ms = (uint32_t)(g_ticks64 * (uint64_t)TICK_MS_64);
+        ev64_push64((Ev64Queue*)qv, s->pid, &ev);
+    }
+    // ---- 内核合成路：旧/新矩形都标脏（窗口缩小后要把让出来的那块桌面重绘回来）----
+    if (g_wl64_wm_pid64 == 0) {
+        if (ow > 0 && oh > 0) gui64_dirty(ox, oy, ow, oh);
+        int nx = 0, ny = 0, nw = 0, nh = 0;
+        wl64_frame64(s, &nx, &ny, &nw, &nh);
+        if (nw > 0 && nh > 0) gui64_dirty(nx, ny, nw, nh);
+    }
+    wl64_begin64();
+    wl64_puts64("[WL64] surface resize id="); wl64_udec64(s->id);
+    wl64_puts64(" pid=");                     wl64_dec64((int64_t)s->pid);
+    wl64_puts64(" from=");                    wl64_udec64((uint64_t)from_w);
+    wl64_puts64("x");                         wl64_udec64((uint64_t)from_h);
+    wl64_puts64(" to=");                      wl64_udec64(w);
+    wl64_puts64("x");                         wl64_udec64(h);
+    wl64_puts64(" px=");                      wl64_udec64(px);
+    wl64_puts64(" cap=");                     wl64_udec64((uint64_t)WL64_MAX_PIXELS64);
+    wl64_puts64(" shm=");                     wl64_udec64(avail);
+    wl64_puts64(" notify=");                  wl64_udec64(qv ? 1u : 0u);
+    wl64_nl64();
+    wl64_end64();
+    return 0;
+}
+
 // 29 wl_surface_title(surf, out, cap)：把标题栏文字读给合成器（★ v0.11.2）
 //   为什么需要：装饰归合成器画，标题文字得由合成器渲染 —— 它必须有办法**读到**标题。
 //   （28 号是客户端写给内核，29 号是合成器从内核读回；方向相反，不合并。）
@@ -1946,8 +2059,10 @@ int wl64_selftest64() {
     if (offsetof(Wl64SeatEvent, ev) != 0 || offsetof(Wl64SeatEvent, seat) != 40 ||
         offsetof(Wl64SeatEvent, surf) != 44 || offsetof(Wl64SeatEvent, sx) != 48 ||
         offsetof(Wl64SeatEvent, inside) != 56) fail |= 1;
-    if ((uint64_t)WL64_MAX_PIXELS64 * 4u != SHM64_SLOT_BYTES64) fail |= 1;   // = shm 单对象上限（v0.5.0：2 MiB）
-    if (WL64_MAX_FRAMES64 != SHM64_MAX_PAGES64) fail |= 1;                   // = 512 页
+    // ★ v0.14.1：wl 的单 surface 缓冲上限 == shm 单对象上限（4 MiB = 1024 页 × 4 KiB）——
+    //   这条不变量把"像素上限"和"共享内存上限"钉在一起，改一个必须改另一个。
+    if ((uint64_t)WL64_MAX_PIXELS64 * 4u != (uint64_t)SHM64_MAX_PAGES64 * (uint64_t)PAGE_SIZE_64) fail |= 1;
+    if (WL64_MAX_FRAMES64 != SHM64_MAX_PAGES64) fail |= 1;                   // = 1024 页（4 MiB）
     if (WL64_MAX_SLOTS64 < 2) fail |= 1;                             // 要能演示重叠
     if (wl64_slot_dx64(0) >= wl64_slot_dx64(1)) fail |= 1;            // 槽位 1 在槽位 0 右边（重叠的前提）
     if (wl64_slot_dy64(0) >= wl64_slot_dy64(1)) fail |= 1;
@@ -1992,6 +2107,8 @@ int wl64_selftest64() {
         // ★ v0.11.3：权限模型变了 —— **内核上下文（pid<=0）也允许调 30 号**（Dock 点击那条路没有进程）。
         //   所以这里没有 1 号 surface 时的正确答案是"找不到"（ENOENT），不再是"没权限"。
         if (wl64_surface_ctl64(1, 1) != WL64_ENOENT64) fail |= 4;
+        // ★ v0.14.1：35 号 resize 在没有进程上下文时同样必须是 EPERM（与 15..27 同一条纪律）
+        if (wl64_surface_resize64(1, 16, 16) != WL64_EPERM64) fail |= 4;
     }
 
     // ---- bit3：面板/槽位几何在屏内（放得下才检查）----
@@ -2017,13 +2134,18 @@ int wl64_selftest64() {
         offsetof(Wl64SurfaceInfo, dmg_x) != 40 || offsetof(Wl64SurfaceInfo, flags) != 56) fail |= 16;
     if (offsetof(Wl64SurfaceMap, va) != 0 || offsetof(Wl64SurfaceMap, bytes) != 8 ||
         offsetof(Wl64SurfaceMap, pages) != 12) fail |= 16;
-    if (WL64_SURF_WIN_BYTES64 != (uint64_t)WL64_MAX_SURFACES64 * WL64_SURF_WIN_STRIDE64) fail |= 16;
-    // ★ 不变量：映射窗步长必须装得下单 surface 的最大缓冲（像素上限 * 4B）
+    // ★ v0.14.1：窗总长 = 映射窗个数（= 槽位数）× 步长；映射窗个数必须 == 槽位数（VA 按 slot 索引，
+    //   多留的窗永远用不到，而多留 8 槽 × 4 MiB = 32 MiB 会越出 FB 映射区的白名单）。
+    if (WL64_SURF_WIN_BYTES64 != (uint64_t)WL64_SURF_WIN_SLOTS64 * WL64_SURF_WIN_STRIDE64) fail |= 16;
+    if (WL64_SURF_WIN_SLOTS64 != WL64_MAX_SLOTS64 || WL64_SURF_WIN_SLOTS64 < 1u) fail |= 16;
+    // ★ 不变量：映射窗步长必须装得下单 surface 的最大缓冲（像素上限 * 4B = 4 MiB）
     if (WL64_SURF_WIN_STRIDE64 < (uint64_t)WL64_MAX_PIXELS64 * 4ULL) fail |= 16;
     if (WL64_ABI_SURFACE_MOVE64 != 27) fail |= 16;      // ★ W3 第二批：27 = wl_surface_move
     if (WL64_ABI_SURFACE_DECOR64 != 28) fail |= 16;     // ★ v0.11.1：28 = wl_surface_set_decor
     if (WL64_ABI_SURFACE_CTL64 != 30) fail |= 16;       // ★ v0.11.2：30 = wl_surface_ctl
-    if (WL64_EV_CLOSE64 < 7u) fail |= 16;             // 事件类型不能与 input64 的 1..6 撞
+    if (WL64_ABI_SURFACE_RESIZE64 != 35) fail |= 16;    // ★ v0.14.1：35 = wl_surface_resize
+    // ★ v0.14.1（B6）：事件类型 7/8 都必须 >= 7（不能与 input64 的 1..6 撞），且 8 = RESIZE。
+    if (WL64_EV_CLOSE64 < 7u || WL64_EV_RESIZE64 < 8u || WL64_EV_RESIZE64 <= WL64_EV_CLOSE64) fail |= 16;
     if (WL64_DECOR_H64 != 25) fail |= 16;               // 装饰占高必须 == gui64 的 TITLE_H + BORDER
     if ((uint32_t)gui64_deco_h64() != WL64_DECOR_H64) fail |= 16;   // 同一把尺子（两边不许漂）
     if (WL64_MOVE_KEEP64 < 1 || WL64_MOVE_KEEP64 > 128) fail |= 16;   // 夹取余量必须"小但非零"
@@ -2036,7 +2158,8 @@ int wl64_selftest64() {
         if (wl64_surf_win_base64() < USER64_FB_VA64 + USER64_FB_DRM_END64) fail |= 16;
         if (wl64_surf_win_base64() + WL64_SURF_WIN_BYTES64 > USER64_FB_VA64 + USER64_FB_BYTES64) fail |= 16;
         if (bb_bytes > 0 && (uint64_t)bb_bytes > wl64_surf_win_base64() - USER64_FB_VA64) fail |= 16;
-        if (wl64_surf_win_va64((uint32_t)WL64_MAX_SURFACES64 - 1u) + WL64_SURF_WIN_STRIDE64 >
+        // 最后一扇窗的窗尾也必须留在 FB 映射区内（★ v0.14.1：按**槽位数**算，不是按 surface 表槽数）
+        if (wl64_surf_win_va64((uint32_t)WL64_SURF_WIN_SLOTS64 - 1u) + WL64_SURF_WIN_STRIDE64 >
             USER64_FB_VA64 + USER64_FB_BYTES64) fail |= 16;
     }
     if (g_wl64_wm_pid64 != 0) fail |= 16;        // 自检时不该有合成器（注册只走 22 号）
@@ -2060,7 +2183,7 @@ void wl64_init64() {
     wl64_end64();
     wl64_begin64();
     if (sf == 0) {
-        wl64_puts64("[WL64] selftest PASS (abi 15..21 + composer 22..26 + move 27 + decor 28 + ctl 30 / events 64B / info 64B / rect clip / no-proc EPERM)\n");
+        wl64_puts64("[WL64] selftest PASS (abi 15..21 + composer 22..26 + move 27 + decor 28 + ctl 30 + resize 35 / events 64B (7 close, 8 resize) / info 64B / rect clip / no-proc EPERM)\n");
     } else {
         wl64_puts64("[WL64] selftest FAIL mask=");
         wl64_udec64((uint64_t)sf);

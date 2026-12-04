@@ -233,6 +233,8 @@ int64_t wl64_surface_title64(uint64_t, uint64_t, uint64_t)         __attribute__
 int64_t wl64_surface_title_alpha64(uint64_t, uint64_t, uint64_t)       __attribute__((weak));
 int64_t wl64_surface_set_app64(uint64_t, uint64_t)                     __attribute__((weak));
 int64_t wl64_surface_app_icon64(uint64_t, uint64_t, uint64_t)          __attribute__((weak));
+// ★ v0.14.1：35 = wl_surface_resize(surf, w, h)（ring3 窗口改自己的客户区尺寸）。同一条 weak 纪律。
+int64_t wl64_surface_resize64(uint64_t, uint64_t, uint64_t)            __attribute__((weak));
 // ★ A4-5：信号投递（kernel/sig64.cpp）**两份内核都链**它，所以这里是强引用（不是弱引用）；
 //   它内部对 proc64 的访问才是弱引用（安装内核没有进程表 -> 只做参数校验，如实不投递）。
 static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
@@ -4311,6 +4313,16 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     //   语义/结构/错误码见本文件上方 sc64_text_raster64 的注释块与 kernel/syscall64.h。
     case 34:                                                    // text_raster64(req_uptr)
         ret = sc64_text_raster64(a1);
+        break;
+    // ★ v0.14.1：35 = wl_surface_resize(surf, w, h) —— ring3 窗口改自己的客户区尺寸（像素预算 4 MiB / 1,048,576 px）。
+    //   为什么需要：surface 尺寸原本**只在创建时写一次**，于是"窗口变宽 → 网格列数变化"没有任何入口。
+    //   内核侧只校验（w,h>0、w*h ≤ WL64_MAX_PIXELS64、w*h*4 ≤ 该 surface 的 shm 字节数）并投一条
+    //   WL64_EV_RESIZE64（type=8，x=新w、y=新h），**不碰焦点**（焦点只在 appload 装载成功后由
+    //   ev64_focus_set64 设置 —— 把授焦点放进建窗/改尺寸路径会让合成器抢焦点，v0.14.0 实测过）。
+    //   返回码：0 / -1 EPERM（无 wl64）/ -3 ENOENT / -4 EINVAL / -6 ENOSPC。
+    case 35:                                                    // wl_surface_resize(surf, w, h)
+        ret = wl64_surface_resize64 ? wl64_surface_resize64(a1, a2, a3) : -1;
+        if (!wl64_surface_resize64) syscall64_deny64(nr, a1);
         break;
     // ★ 本批：用户态设备映射（48 pci_map_bar）。语义/权限/错误码：kernel/syscall64.h 的那一段。
     //   第 4 个参数（out_len）在 r10 —— 与 fb_flip(10) 同款（自有 ABI 只有 rdi/rsi/rdx + r10）。

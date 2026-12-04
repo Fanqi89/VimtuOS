@@ -150,7 +150,7 @@ void st_task_tick(struct StApp* a, int dt_ms) {
     } else if (starts_with(line, "open")) {
         (void)st_action_open(a, arg);
     } else if (starts_with(line, "close")) {
-        if (a->detail) { a->detail = 0; st_dirty_add(&a->dirty, ST_LIST_X, ST_LIST_Y, ST_LIST_W, ST_LIST_H); }
+        if (a->detail) { a->detail = 0; st_dirty_add(&a->dirty, ST_LIST_X, ST_LIST_Y, ST_LIST_W(a), ST_LIST_H(a)); }
         printf("[STORE] task close detail=0\n");
     } else if (starts_with(line, "log")) {
         st_ui_layout_log(a);

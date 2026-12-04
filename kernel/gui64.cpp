@@ -254,6 +254,8 @@ static void winlist_draw64(void);
 static int  winlist_press64(int mx, int my);
 static int  dock_anim_tick64(void);
 static void log_win_geom64(const Window* win, const char* tag);
+// ★ C10：装载期可见反馈（"正在启动 …"面板，定义在 appload 一节里；render() 每帧调一次）
+static void appload_busy_draw64(void);
 // ==================== 配置接线状态（config64 读到外壳里的值）====================
 static bool g_text_mirror = false;      // ui.text_mirror：外壳 TrueType 文本水平镜像
 static int  g_mouse_sens = 1700;        // mouse.sens（千分比）：1700 = 驱动基线（默认不变）
@@ -3114,6 +3116,7 @@ static void render(void) {
     // ★ 缺陷 P7a-11：指针必须画在**所有**面板之上（二级菜单/通知/音量/网络弹层原本盖住指针）。
     //   旧顺序是 startmenu -> draw_cursor -> panels，弹层覆盖光标区域时就把指针吞了。
     panels64_draw64();
+    appload_busy_draw64();       // ★ C10：装载期"正在启动 <应用名>…"面板（面板之上、指针之下）
     // ★ v0.11.1：拖拽幽灵（explorer -> 桌面）。画在**所有窗口/面板之上、指针之下**：
     //   用户把文件从资源管理器拖到桌面上时，幽灵必须压过窗口与 Dock 才看得见。
     explorer64_drag_paint64();
@@ -3550,10 +3553,149 @@ static void appload_failed_log64(const char* exec, const char* stage, int rc, ui
     dbg64_line_end64();
 }
 
+// ==================== ★ C10：装载期可见反馈（右下角"正在启动 …"面板 + 转圈指针）====================
+// 缺陷：点开始菜单/Dock 里的应用（尤其 2.89 MB 映像的 /bin/browser）后屏幕上**零反馈**，要等 ~17 s
+//   才出窗口 —— g_aload_pending 有真值但没人画。这里在 appload_push 成功那一刻点亮面板 + 转圈指针，
+//   队列清空（appload_task 看到 pending==0）时收掉。
+// ★ 焦点**一个字都不碰**：仍然只在装载成功后由既有 ev64_focus_set64(pid,"appload") 设置。
+// ★ 不新开定时器（点的相位按 g_ticks64 取模）、不每帧查盘（名字在 push 时拷进 64 B 静态缓冲）。
+#define APPLOAD_BUSY_W64    248
+#define APPLOAD_BUSY_H64    44
+#define APPLOAD_BUSY_DOT64  24                 // 每 24 tick（96 ms）推进一格
+// 补脏区的外扩量：p2ui_popup64 的双层浅阴影（远层 0/12/32）也会画到面板框外，
+// 外扩不够就会在"收面板"时留下阴影残痕，或首次出现时阴影被裁掉一角。
+#define APPLOAD_BUSY_PAD64  36
+static volatile int g_aload_busy = 0;          // 1 = 面板在屏上（= 外壳正在装载）
+static char     g_aload_busy_name[64];         // 面板文字用的程序名（push 时拷贝，绝不每帧查盘）
+static char     g_aload_busy_exec[PROC64_PATH_MAX];   // busy end 打点用的 exec
+static uint32_t g_aload_busy_t0 = 0;           // busy 起点 tick（busy end 的 ms）
+static uint32_t g_aload_busy_dot = 0xFFFFFFFFu;// 上一帧的点相位（变了才补脏区）
+static uint64_t g_appload_last_ms = 0;         // 最近一次成功的 load_ms（busy end 的 lats=）
+
+static void appload_busy_geom64(int* x, int* y, int* w, int* h) {
+    *w = APPLOAD_BUSY_W64;
+    *h = APPLOAD_BUSY_H64;
+    *x = g_screen_w - APPLOAD_BUSY_W64 - 18;                 // 右下角
+    *y = g_screen_h - TASKBAR_H - APPLOAD_BUSY_H64 - 18;     // Dock 保留区（TASKBAR_H）之上
+    if (*x < 0) *x = 0;
+    if (*y < 0) *y = 0;
+}
+
+// ★ C10：四段打点（成功 rc=0 不打印 rc；失败多带 rc=<绝对值>）
+static void appload_stage_log64(const char* stage, uint64_t t0, int rc, const char* exec) {
+    dbg64_line_begin64();
+    dbg64_str("[APPREG64] appload stage=");
+    dbg64_str(stage ? stage : "?");
+    dbg64_str(" ms=");
+    dbg64_dec((uint64_t)(ticks64() - (uint32_t)t0) * (uint64_t)TICK_MS_64);
+    if (rc != 0) {
+        dbg64_str(" rc=");
+        dbg64_dec((uint64_t)(rc < 0 ? -rc : rc));
+    }
+    dbg64_str(" exec=");
+    dbg64_str(exec ? exec : "?");
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+static void appload_busy_begin64(const char* exec) {
+    appload_copy(g_aload_busy_exec, exec, PROC64_PATH_MAX);
+    const char* base = exec ? exec : "?";                    // 面板只显示程序名（exec 的最后一段）
+    if (exec) for (const char* p = exec; *p; p++) if (*p == '/') base = p + 1;
+    appload_copy(g_aload_busy_name, base, (int)sizeof(g_aload_busy_name));
+    g_aload_busy_t0  = ticks64();
+    g_aload_busy_dot = 0xFFFFFFFFu;
+    g_aload_busy     = 1;
+    {   // 让面板这一块立刻重画（不等鼠标动）
+        int x = 0, y = 0, w = 0, h = 0;
+        appload_busy_geom64(&x, &y, &w, &h);
+        dirty_add(x - APPLOAD_BUSY_PAD64, y - APPLOAD_BUSY_PAD64,
+                  w + 2 * APPLOAD_BUSY_PAD64, h + 2 * APPLOAD_BUSY_PAD64);
+    }
+    mouse_set_cursor64(MOUSE_CUR_WAIT);          // ★ 点完立刻看到"转圈"（不只在悬停时）
+    g_cursor_shape = MOUSE_CUR_WAIT;             // 与外壳光标状态机对齐，免得下一帧被 hover 改写
+    dbg64_line_begin64();
+    dbg64_str("[APPREG64] busy begin exec=");
+    dbg64_str(exec ? exec : "?");
+    dbg64_str(" pending=");
+    dbg64_dec((uint64_t)(g_aload_pending > 0 ? g_aload_pending : 0));
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+static void appload_busy_end64(void) {
+    if (!g_aload_busy) return;
+    g_aload_busy = 0;
+    mouse_set_cursor64(MOUSE_CUR_ARROW);         // 恢复默认箭头（input.h 里没有 MOUSE_CUR_DEFAULT）
+    g_cursor_shape = MOUSE_CUR_ARROW;
+    {   // 面板那块交给下一帧重画（窗口/壁纸会把它盖回去）
+        int x = 0, y = 0, w = 0, h = 0;
+        appload_busy_geom64(&x, &y, &w, &h);
+        dirty_add(x - APPLOAD_BUSY_PAD64, y - APPLOAD_BUSY_PAD64,
+                  w + 2 * APPLOAD_BUSY_PAD64, h + 2 * APPLOAD_BUSY_PAD64);
+    }
+    dbg64_line_begin64();
+    dbg64_str("[APPREG64] busy end exec=");
+    dbg64_str(g_aload_busy_exec);
+    dbg64_str(" ms=");
+    dbg64_dec((uint64_t)(ticks64() - g_aload_busy_t0) * (uint64_t)TICK_MS_64);
+    dbg64_str(" lats=");
+    dbg64_dec(g_appload_last_ms);
+    dbg64_nl();
+    dbg64_line_end64();
+}
+
+// 每帧钩子：render() 里 panels64_draw64() 之后、draw_cursor() 之前调用（面板与指针之下、其它面板之上）
+static void appload_busy_draw64(void) {
+    if (!g_aload_busy) return;
+    int x = 0, y = 0, w = 0, h = 0;
+    appload_busy_geom64(&x, &y, &w, &h);
+    const uint32_t ph = (uint32_t)((g_ticks64 / APPLOAD_BUSY_DOT64) & 3u);
+    if (ph != g_aload_busy_dot) {                // 点推进一格 -> 只补这一块脏区（自驱动的动画）
+        g_aload_busy_dot = ph;
+        dirty_add(x - APPLOAD_BUSY_PAD64, y - APPLOAD_BUSY_PAD64,
+                  w + 2 * APPLOAD_BUSY_PAD64, h + 2 * APPLOAD_BUSY_PAD64);
+    }
+    // 与本帧脏区不相交：整段跳过（像素结果不变）。判定用**含阴影**的外扩框。
+    if (!rect_hit64(x - APPLOAD_BUSY_PAD64, y - APPLOAD_BUSY_PAD64,
+                    w + 2 * APPLOAD_BUSY_PAD64, h + 2 * APPLOAD_BUSY_PAD64)) return;
+    const Theme64Tokens* t = theme64_tokens64();
+    p2ui_popup64(x, y, w, h, THEME64_POP_R_SMALL, THEME64_POP_R_SMALL, t, t->dock_bg,
+                 t->dark ? THEME64_A_POP_DARK : THEME64_A_POP);
+    const uint32_t txt = t->dark ? t->text : rgb(24, 26, 32);
+    char buf[96];
+    int n = 0;
+    const char* pre = gui64_tr("Starting ", "正在启动 ");
+    for (int i = 0; pre[i] && n < (int)sizeof(buf) - 8; i++) buf[n++] = pre[i];
+    const int npre = n;
+    for (int i = 0; g_aload_busy_name[i] && n < (int)sizeof(buf) - 8; i++) buf[n++] = g_aload_busy_name[i];
+    int namelen = n - npre;
+    buf[npre + namelen] = 0;
+    // 名字按**像素宽度**截断（右侧要给 4 个推进点留位），否则长程序名会画出面板外
+    const int maxw = w - 28 - 46;
+    while (namelen > 0 && p2ui_text_w64(buf) > maxw) {
+        namelen--;
+        while (namelen > 0 && ((unsigned char)buf[npre + namelen] & 0xC0) == 0x80) namelen--;
+        buf[npre + namelen] = 0;
+    }
+    n = npre + namelen;
+    buf[n++] = '.'; buf[n++] = '.'; buf[n++] = '.'; buf[n] = 0;
+    p2ui_text64(x + 14, y + (h - p2ui_line_h64()) / 2, buf, txt);
+    for (uint32_t i = 0; i < 4u; i++) {          // 推进的点：4 个，当前相位那个亮
+        const int dx = x + w - 18 - (int)(3u - i) * 9;
+        const uint32_t c = (i == ph) ? t->accent : t->text_dim;
+        p2ui_fill_circle64(dx, y + h / 2, 3, c, (i == ph) ? 255 : 110);
+    }
+}
+
 static void appload_task(void* arg) {
     (void)arg;
     for (;;) {
-        if (!g_aload_pending) { task_sleep64(2); continue; }
+        if (!g_aload_pending) {
+            appload_busy_end64();                    // ★ C10：队列清空 -> 收面板 + 恢复指针
+            task_sleep64(2);
+            continue;
+        }
         char exec[PROC64_PATH_MAX];
         char arg1[PROC64_PATH_MAX];
         const int hd = g_aload_head;
@@ -3563,20 +3705,30 @@ static void appload_task(void* arg) {
         g_aload_pending--;
         const uint64_t need = appload_file_bytes64(exec);
         const uint64_t t0 = ticks64();
+        // ★ C10：四段计时（tick 粒度 TICK_MS_64 = 4 ms）。每段一条打点，失败段多带 rc=<绝对值>；
+        //   末尾再来一条 total。**执行顺序**沿用既有语义：isolate 必须在 create 之前（见下），
+        //   所以打点顺序是 isolate -> create -> load -> focus（真实耗时顺序，不为了好看重排）。
+        uint64_t tseg = t0;
         // ★ v0.14.0：**结构上对齐资源管理器那条路**（explorer64.cpp 的 exp_spawn64：
         //   先 proc64_isolate64()，再 create + start_elf_argv64）。为什么装载前要明确判一次：
         //   proc64_start_elf64_argv64 在共享地址空间模式下是**静默返回 -1**
         //   （proc64.cpp 的 `if (!g_isolate64) { p64_shared_note64(); return -1; }`），
         //   以前从 [APPREG64] 这边完全看不出是"没隔离"还是"映像装不上"。
         if (!proc64_isolate64()) {
+            appload_stage_log64("isolate", tseg, 1, exec);
             appload_failed_log64(exec, "isolate", 1, need);
             continue;
         }
+        appload_stage_log64("isolate", tseg, 0, exec);   // ★ C10 段 1：地址空间隔离
+        tseg = ticks64();
         const int pid = proc64_create64("app", 0);
         if (pid <= 0) {
+            appload_stage_log64("create", tseg, 1, exec);
             appload_failed_log64(exec, "create", 1, need);
             continue;
         }
+        appload_stage_log64("create", tseg, 0, exec);    // ★ C10 段 2：进程对象
+        tseg = ticks64();
         int rc;
         if (arg1[0]) {                                  // ★ 带 argv：与资源管理器同一装载口径
             const char* av[2];
@@ -3588,9 +3740,12 @@ static void appload_task(void* arg) {
         }
         if (rc != 0) {
             if (proc64_find64(pid)) proc64_destroy64(pid);
+            appload_stage_log64("load", tseg, rc, exec);
             appload_failed_log64(exec, "load", rc, need);
             continue;
         }
+        appload_stage_log64("load", tseg, 0, exec);      // ★ C10 段 3：ELF 装载（最慢的一段）
+        tseg = ticks64();
         // ★ v0.14.0：**装载成功即把键盘焦点交给这个新应用**。
         //   为什么在这里而不是"每个 surface 创建时"：一开始在 wl64 的 surface create 里设，
         //   结果是**合成器/后台服务**建窗也会抢焦点，焦点来回跳，实测 `version64_test` 直接
@@ -3598,8 +3753,11 @@ static void appload_task(void* arg) {
         //   生效，语义正好是"新开的窗口拿键盘"，也不会碰内核/合成器的窗口。
         //   （对应缺陷：焦点原本只有"鼠标按下命中客户窗口"和"客户端自己 poll(FOCUS)"两条路，
         //     `/bin/browser` 从开始菜单起来后只有 surface create、没有 focus 行，用户打字没反应。）
+        // ★ C10：**不动**这一行——焦点只在这里设置，busy 面板/转圈指针一个字都不碰焦点。
         ev64_focus_set64(pid, "appload");
+        appload_stage_log64("focus", tseg, 0, exec);     // ★ C10 段 4：焦点交接
         const uint64_t dt = (ticks64() - t0) * (uint64_t)TICK_MS_64;
+        g_appload_last_ms = dt;                          // ★ C10：busy end 的 lats=
         dbg64_line_begin64();
         dbg64_str("[APPREG64] appload exec=");
         dbg64_str(exec);
@@ -3609,6 +3767,16 @@ static void appload_task(void* arg) {
         dbg64_dec(dt);
         dbg64_str(" layout=");
         dbg64_dec((uint64_t)(proc64_isolate64() ? 1 : 0));
+        dbg64_str(" size=");
+        dbg64_dec(need);
+        dbg64_nl();
+        dbg64_line_end64();
+        // ★ C10：四段合计（判据：`[APPREG64] appload total ms=` 与上一行 load_ms= 对得上）
+        dbg64_line_begin64();
+        dbg64_str("[APPREG64] appload total ms=");
+        dbg64_dec((ticks64() - t0) * (uint64_t)TICK_MS_64);
+        dbg64_str(" exec=");
+        dbg64_str(exec);
         dbg64_str(" size=");
         dbg64_dec(need);
         dbg64_nl();
@@ -3637,6 +3805,7 @@ static int appload_push(const char* exec, const char* arg1, const char* via) {
     appload_copy(g_aload_via[tl], via ? via : "-", APPLOAD_VIA_MAX);
     g_aload_tail = (tl + 1) % APPLOAD_Q;
     g_aload_pending++;
+    appload_busy_begin64(exec);                 // ★ C10：点完**立刻**有反馈（面板 + 转圈指针）
     if (g_aload_task < 0) g_aload_task = task_create64("appload", appload_task, nullptr);
     return 1;
 }
@@ -4544,6 +4713,9 @@ static bool point_in_text_zone64(Window* w, int mx, int my) {
 static void cursor_shape_update64(int mx, int my) {
     int shape = MOUSE_CUR_ARROW;
     const char* why = "default";
+    // 0) ★ C10：appload 队列非空 = 外壳正在装载（面板也在屏上）-> 指针**始终**转圈，
+    //    与悬停位置无关（用户点完立刻有反馈；队列清空后由 appload_busy_end64 复位）。
+    if (g_aload_busy) { cur_log_set64(MOUSE_CUR_WAIT, "appload-busy"); return; }
     // 1) 程序加载中：窗口已创建但**第一帧还没画完**（且至少持续 ~400ms 让人看得见转圈）-> wait
     if (g_load_w && gui64_window_alive(g_load_w) &&
         (!g_load_done || (int32_t)(ticks64() - g_load_t0) < (int32_t)ms_to_ticks64(400))) {

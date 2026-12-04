@@ -50,6 +50,7 @@ int proc64_finish_pending_exits64(void) __attribute__((weak));
 int proc64_note_exit_pending64(void* proc, uint32_t code) __attribute__((weak));
 #include "vmware64.h"   // ★ v0.9.37：VMware 呈现心跳（kheart 线程按时把整屏标脏）
 #include "futex64.h"    // ★ 本批：任务被回收时摘掉它的 futex 等待槽（否则槽位泄漏）
+#include "kpti64.h"     // ★ v0.14.1：KPTI64_BASE / kpti64_idt_va64 —— frame probe 的共享区白名单
 
 // ==================== ring3 槽位状态清理钩子（批次 B：缺陷根治）====================
 // usermode64.cpp 的 in_ring3 是**按任务槽位**的位图；ring3 进程被 kill 时不会从
@@ -330,6 +331,9 @@ static void tz_strcpy_n(char* dst, const char* src, int max) {
 // 这里做**只读**校验，且**先判地址、后判内容**（顺序不能反：地址不可信时解引用会自己踩 #PF）。
 //   返回 0 = 可以切；非 0 = 原因码。调用方打印报告后 cli;hlt，绝不带病 iretq。
 static uint64_t g_frame_probe_fail = 0;      // 触发次数（压力路径/验收测试读它判定 FAIL）
+// ★ v0.14.1：**被白名单放行**的次数（KPTI 共享入口区里的合法内核帧）。20 次冷启动统计靠它
+//   区分"根本没触发"与"触发了但被正确放行"——只报 FAIL=0 不能证明这条修对了。
+static uint64_t g_frame_probe_kpti_allow = 0;
 
 static uint32_t task_frame_probe64(const Task64* t) {
     const uint64_t f = t->frame;
@@ -349,7 +353,34 @@ static uint32_t task_frame_probe64(const Task64* t) {
         if (r->ss != SEL64_UDATA) return 5;                          // ring3 帧必须带用户 ss
         if (r->rip < 0x10000ull || r->rip >= 0x0000800000000000ull) return 6;  // rip 必须在用户半区
     } else {
-        if (r->rip < 0xFFFFFFFF80000000ull) return 7;                // 内核帧的 rip 必须在内核高半区
+        // ★ v0.14.1：**KPTI 共享入口区是合法的内核 rip**（本机实测 kpti=1、共享区在 6 GiB
+        //   `KPTI64_BASE=0x0000000180000000`，远低于内核高半区 0xFFFFFFFF80000000）。
+        //   旧判据是 KPTI 之前写的，只认高半区 —— 于是任何"在共享区里被时钟中断打断"的内核帧
+        //   都会被判成坏帧并 `cli;hlt` 停机（实测现象：偶发 `frameprobe FAIL code=7 where=sched
+        //   slot=3 name=init`，一启动就 halt；重跑又好了 —— 概率窗口极窄，正是"共享区里
+        //   IF=1 时被抢占"）。
+        //   修法：允许 rip 落在共享区 [KPTI64_BASE, KPTI64_BASE+KPTI64_AREA_MAX) 内，
+        //   并且**第一次命中时打一行 allow 打点**（这样 20 次冷启动统计能直接看出是不是这条）。
+        const uint64_t kbase = KPTI64_BASE;
+        // 上界用真实共享区末尾（IDT 页之后一页）；kpti64 未启用时退化成 4 页的保守上界。
+        const uint64_t kidt  = kpti64_idt_va64();
+        const uint64_t kend  = kidt ? (kidt + 0x1000ull) : (KPTI64_BASE + 0x4000ull);
+        if (r->rip < 0xFFFFFFFF80000000ull) {
+            if (r->rip >= kbase && r->rip < kend) {
+                g_frame_probe_kpti_allow++;
+                if (g_frame_probe_kpti_allow == 1) {
+                    dbg64_line_begin64();
+                    dbg64_str("[TASK64] frameprobe allow=1 reason=kpti-shared-area rip=0x");
+                    dbg64_hex64(r->rip);
+                    dbg64_str(" area=0x");
+                    dbg64_hex64(kbase);
+                    dbg64_nl();
+                    dbg64_line_end64();
+                }
+                return 0;
+            }
+            return 7;                                                // 其它低地址内核 rip：仍然拒绝
+        }
     }
     if ((r->rflags & 0x2ull) == 0) return 8;                         // rflags.bit1 恒为 1（否则 iretq 自己 #GP）
     if ((r->rflags >> 22) != 0) return 9;                            // 保留位必须为 0

@@ -12,6 +12,8 @@
  *   int wl_seat_get(void);                                        -> seat id (>=1) / 负错误码
  *   int wl_display_dispatch(unsigned timeout_ms, struct Wl64SeatEvent* out, unsigned max);
  *         -> 本次投递的 seat 事件条数（>=0）/ 负错误码；同一轮里内核把提交队列合成上屏
+ *   int wl_surface_resize(int surf, int w, int h);                -> 0 / 负错误码（★ v0.14.1：号 35，
+ *         改 surface 尺寸；成功后内核投一条 ev.type = V64_WL_EV_RESIZE（x=w、y=h））
  *
  * 语义要点（详细版在 kernel/wl64.h 的注释里，这里是用户侧要记住的部分）：
  *   * **未提交不显示**：往共享缓冲里写、却不 commit，屏幕上不会有任何变化；
@@ -52,6 +54,11 @@
 #define V64_WL_CTL_MIN2DOCK       4   /* ★ v0.11.3：最小化收容到 Dock（整窗从屏幕摘掉） */
 #define V64_WL_CTL_RESTORE        5   /* ★ v0.11.3：从 Dock 恢复（几何逐像素还原） */
 #define V64_WL_EV_CLOSE           7u
+/* ★ v0.14.1（B6）：8 = resize —— surface 尺寸被改过（客户端自己调 35 号 wl_surface_resize）。
+ *   复用 40 B 事件结构（不扩结构）：ev.x = **新宽**、ev.y = **新高**（这条事件的 x/y 是尺寸，
+ *   不是屏幕坐标 —— 内核 dispatch 也不会拿它做命中测试），其余字段 0，t_ms = 当前 tick。
+ *   客户端拿到它就该按新尺寸重建/重画画布（内核已经改完 s->w/h，缓冲不够时 35 号会返回 -6）。 */
+#define V64_WL_EV_RESIZE          8u
 /* ★ v0.11.4：31/32/33 —— 让"中文标题"和"应用图标"成为内核能力，而不是合成器自己的能力。
  *   为什么：/lib/wm.elf 的 ELF64 装载窗口只有 64 KiB（装不下 stb_truetype），v0.11.3 只能内置
  *   一张构建期预光栅化的 ASCII 字模 -> 中文标题在 wm 路下画不出来。这里改成向内核要字形/图标：
@@ -83,6 +90,14 @@ struct v64_text_req {
     long flags;                  /* 保留，必须 0 */
     char in[V64_TEXT_IN_MAX];
 };
+/* ★ v0.14.1（B6/B7）：35 = wl_surface_resize(surf, w, h) —— ring3 自己改窗口尺寸。
+ *   为什么由客户端调：ring3 窗口的"窗口尺寸"就是 surface 尺寸（内核 Window 的八向缩放是另一条路）。
+ *   返回：0 = 已改（尺寸没变也是 0，幂等、不投事件）；-4 = 参数非法（w/h=0 或 w*h > V64_WL_MAX_PIXELS）；
+ *   -6 = 缓冲不够（w*h*4 > 该 surface 当前 shm 可用字节，**绝不越界**）；-3 = 没有这个 surface；
+ *   -1 = 不是自己的 surface（也不是注册合成器）。
+ *   成功后内核会给拥有者投一条 ev.type == V64_WL_EV_RESIZE 的事件（x=新 w、y=新 h）。 */
+#define V64_NR_WL_SURFACE_RESIZE  35
+
 
 /* 错误码（与 kernel/wl64.h 的 WL64_* 逐值一致） */
 #define V64_WL_EPERM    (-1)   /* 没有进程上下文 / surface 不属于本进程 */
@@ -96,7 +111,10 @@ struct v64_text_req {
 #define V64_WL_FORMAT_XRGB8888  0
 
 /* 上限（与内核常量一致；超了内核用错误码拒绝，用户侧提前判更省事） */
-#define V64_WL_MAX_PIXELS   16384u   /* 单 surface 像素上限 = 64 KiB 缓冲 / 4 字节 */
+/* ★ v0.14.1（B7）：16384 -> **1,048,576**（= 4 MiB 缓冲 / 4 字节，与 kernel/wl64.h 的
+ *   WL64_MAX_PIXELS64 同一个数）。旧值 16384（64 KiB）从 v0.5.0 起就与内核不一致 ——
+ *   那时候内核已经是 524288，这条注释一直写着"64 KiB"，口径漂移了整整两个版本。 */
+#define V64_WL_MAX_PIXELS   1048576u
 #define V64_WL_MAX_EVENTS   32u      /* 一次 dispatch 最多取多少条 seat 事件 */
 
 /* ---------------- seat 事件（ABI：64 字节 POD，与内核 Wl64SeatEvent 逐字节一致）----------------
@@ -122,6 +140,7 @@ int wl_display_dispatch(unsigned timeout_ms, struct Wl64SeatEvent* out, unsigned
 int wl_surface_set_decor(int surf, unsigned flags, const char* title);   /* ★ v0.11.1：28 */
 int wl_surface_ctl(int surf, int action);                                /* ★ v0.11.2：30 */
 int wl_surface_title(int surf, char* out, unsigned cap);                 /* ★ v0.11.2：29 */
+int wl_surface_resize(int surf, int w, int h);                           /* ★ v0.14.1：35 */
 
 /* ★ v0.11.4：标题覆盖率位图 / 应用身份 / 应用图标（语义见上面 V64_NR_WL_SURFACE_TITLE_ALPHA 段） */
 int wl_surface_title_alpha(int surf, unsigned char* out, unsigned cap);   /* 31；返回 (w<<16)|h */

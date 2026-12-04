@@ -32,6 +32,7 @@
 #include "st.h"
 #include <stdarg.h>
 #include <unistd.h>
+#include <errno.h>          /* ★ v0.14.1：submit 失败打点要 errno（pipe 满 -EAGAIN / 读端关 -EPIPE） */
 
 #define ST_VPM_PATH "/bin/vpm"
 
@@ -68,8 +69,18 @@ static void runner_loop(int rfd) {
         /* ★ 一次读一整块（不是一字节一次）：一字节一次会让内核每读一个字符打一行
          *   [FD64] pipe read n=1，而且实测出现过命令行被串成 "pist" 的怪状；
          *   整块读 + 行内切分把这个环节彻底变成纯用户态逻辑。 */
+        /* ★ v0.14.1 修（实测抓到的真缺陷）：这里**不能**把 `r <= 0` 一律当 EOF。
+         *   内核 pipe 的**阻塞读**是"有界等待"（kernel/fd64.h FD64_PIPE_WAIT_MS = 30 s）：
+         *   30 s 没有命令就返回 -EAGAIN（< 0），而不是 0。旧代码写的是 `if (r <= 0) sys_exit(0)`，
+         *   于是"商店安静 30 s"（验收任务里就有 `wait 30000`）→ runner **自己退出** →
+         *   之后任何 submit 都拿到 EOF（父侧 g_dead=1），串口出现
+         *   `[STORE] submit FAILED cmd=search … dead=1` + `[STORE] FAILED stage=submit cmd=search`。
+         *   实测证据（serialA.log）：`[FD64] pipe wait pid=27 fd=3 why=empty ticks=7502` →
+         *   `[PROC64] exit pid=27`（27 = runner，fork 自 store 所以任务名也是 store）→ 下一帧 submit 失败。
+         *   现在：r < 0 = 空等超时 -> **继续等**；r == 0 = 真 EOF（父进程没了）-> 才退。 */
         const long r = (long)read(rfd, chunk, (int)sizeof(chunk));
-        if (r <= 0) sys_exit(0);        /* 父进程没了：跟着退 */
+        if (r < 0) continue;            /* -EAGAIN：这一轮没命令，接着等（不是 EOF） */
+        if (r == 0) sys_exit(0);        /* 父进程没了：跟着退 */
         for (long i = 0; i < r; i++) {
             const char c = chunk[i];
             if (c != '\n') {
@@ -182,15 +193,56 @@ int st_run_init(void) {
     return 0;
 }
 
-int st_run_submit(const char* line) {
-    if (g_cmd_fd < 0 || g_dead) return -1;
+/* ★ v0.14.1：命令在途计数（**取证用**，不改协议）。
+ *   0 = 上一条命令已经收到 runner 的 `##ST-DONE`；1 = 还没收到就又 submit 了（管道竞争）。 */
+static int g_inflight;
+
+int st_run_submit_named(const char* line, const char* cmd) {
+    const char* cn = (cmd && cmd[0]) ? cmd : "-";
     int n = 0;
     while (line[n]) n++;
-    const ssize_t w = write(g_cmd_fd, line, (size_t)n);
-    const ssize_t w2 = write(g_cmd_fd, "\n", 1);
-    if (w != n || w2 != 1) return -1;
+    if (g_cmd_fd < 0 || g_dead) {
+        /* fd 已经不可用（runner 没了）：也得留下**可诊断**的一行，而不是只说 FAILED */
+        printf("[STORE] submit FAILED cmd=%s fd=%d len=%d wrote=%d errno=%d pending=%d dead=%d\n",
+               cn, g_cmd_fd, n + 1, 0, 0, g_inflight, g_dead);
+        (void)fflush(0);
+        return -1;
+    }
+    /* ★ v0.14.1：**一次写完**（line + '\n' 同一个 write）。
+     *   为什么要改：早先分两次写（先 line、再单独的 "\n"），而内核 pipe 的写是"有界等待"
+     *   （kernel/fd64.h 的 FD64_PIPE_WAIT_MS）：第一次写把环形缓冲填到边界时，第二次那 1 字节
+     *   的写会等 reader 排空；reader（runner）此刻正阻塞在 wait4 里等 vpm → 超时返回 0/-EAGAIN
+     *   → `st_run_submit` 判失败 → 串口出现 `[STORE] FAILED stage=submit cmd=search`（偶发 1 次）。
+     *   一次写完就不会有"半个命令 + 一个悬空的换行"这种中间态；短写仍按有界重试补完（协议不变：
+     *   线上字节流依旧是 `<line>\n`）。 */
+    char buf[192];
+    if (n + 1 >= (int)sizeof buf) return -1;
+    for (int i = 0; i < n; i++) buf[i] = line[i];
+    buf[n] = '\n';
+    const int want = n + 1;
+    int off = 0, tries = 0;
+    while (off < want) {
+        const ssize_t w = write(g_cmd_fd, buf + off, (size_t)(want - off));
+        if (w > 0) { off += (int)w; continue; }
+        if (++tries > 3) break;                  /* 连续 EAGAIN：如实放弃并打点（下面那行） */
+    }
+    if (off != want) {
+        printf("[STORE] submit FAILED cmd=%s fd=%d len=%d wrote=%d errno=%d pending=%d"
+               " dead=%d tries=%d\n",
+               cn, g_cmd_fd, want, off, errno, g_inflight, g_dead, tries);
+        (void)fflush(0);
+        return -1;
+    }
+    if (g_inflight) {
+        /* 上一条还没 DONE：**不改协议**，只把它记下来（管道本身能缓冲，runner 处理完上一条就会读到） */
+        printf("[STORE] submit overlap cmd=%s pending=%d\n", cn, g_inflight);
+        (void)fflush(0);
+    }
+    g_inflight = 1;
     return 0;
 }
+
+int st_run_submit(const char* line) { return st_run_submit_named(line, "-"); }
 
 /* 非阻塞读：把 out pipe 里现有的字节全读走，按行切分。
  *   * 内部协议行（##ST-DONE）→ 写 *code_out，不进日志；
@@ -304,6 +356,7 @@ int st_run_poll(struct StApp* a, int* code_out) {
                 }
                 /* ##ST-DONE <code> */
                 if (any && code_out) *code_out = neg ? -v : v;
+                g_inflight = 0;                /* ★ 上一条命令真的收尾了（见 submit 的 pending=） */
                 lines++;
                 continue;
             }

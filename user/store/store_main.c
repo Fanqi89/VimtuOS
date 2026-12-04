@@ -6,19 +6,22 @@
  *   ③ st_run_init()：**预 fork vpm runner**（必须在字体/画布之前，fork 页预算 256 页）
  *   ④ 等合成器注册（实测约 1.5–2 s：它要映射 33 MB 后备缓冲 + 标定 rdtsc）
  *   ⑤ 读四份字库（西文 + 中文 + 等宽 + 兜底；缺了就如实降级）
- *   ⑥ shm_create(2 MB) + wl_surface_create(900x560) + 28 号装饰 + 32 号应用身份
+ *   ⑥ shm_create(4 MiB) + wl_surface_create(900×560) + 28 号装饰 + 32 号应用身份
+ *      ★ v0.14.1（B7）：shm **按上限一次性分配 4 MiB**（= 内核 WL64_MAX_PIXELS64 × 4 B），
+ *        之后 wm 拖边/拖角改窗口尺寸时**不再**重新 shm_create/shm_map —— 只改 cv.w/h 重排。
  *   ⑦ seat 绑定（不调就一条事件也收不到 —— v0.11.3 踩过）
  *   ⑧ 读 /etc/store/task（可选：验收链路写在文件里）
  *   ⑨ 首屏：st_db_open() + 只读索引第 1 页（24 条）→ 画卡片网格 → flush（full=1）
- *   ⑩ 帧循环：dispatch → 输入(含 MOUSE_MOVE 悬停) → poll vpm → 任务 → 局部重绘 flush
+ *   ⑩ 帧循环：dispatch → 输入(含 MOUSE_MOVE 悬停 / V64_WL_EV_RESIZE 重排) → poll vpm → 任务 → 局部重绘 flush
  *
  * 打点（验收脚本按这些串 grep）：
  *   [STORE] ver=1 pid=<n>
  *   [STORE] wm path=/lib/wm.elf pid=<n>
  *   [STORE] fonts latin=<bytes> cjk=<bytes> ok=<0|1>
  *   [STORE] surf id=<n> w=900 h=560 shm=<n> map=<rc>
- *   [STORE] ui cols=<n> rows=<n> card=216x112 gap=12 page=24 listy=<n> listh=<n> px=<n> bytes=<n>
+ *   [STORE] ui cols=<n> rows=<n> card=200x112 gap=12 page=24 listy=<n> listh=<n> px=<n> bytes=<n>
  *   [STORE] seat=<n> warm=<rc>
+ *   [STORE] resize w= h= cols= cards= px= changed=   （★ v0.14.1：见 st_input.c 的 st_action_resize）
  *   [STORE] progress name=<pkg> pct=<p> phase=<ph> distinct=<n>
  *   [STORE] damage …（每次 st_flush 一行，见 st_ui.c）
  *   [STORE] done frames=<n> blit_min=<h> blit_max=<h> full=<n> partial=<n> paints=<n>
@@ -108,7 +111,15 @@ int main(int argc, char** argv) {
     /* ⑤ 字库 */
     load_fonts();
 
-    /* ⑥ 画布 + surface + 装饰 */
+    /* ⑤' 真图标解码器（★ v0.14.1）：arena 512 KiB + 读文件缓冲 1 MiB **都走 mmap**，
+     *   不进 ELF、不进 .bss、不占 16 KiB 用户栈。顺序必须在 st_run_init 的预 fork 之后：
+     *   本内核 fork 是整页物理复制（上限 256 页 ≈ 1 MiB），先映射这 1.5 MiB 再 fork 会如实 -ENOMEM。 */
+    (void)st_img_init();
+
+    /* ⑥ 画布 + surface + 装饰
+     * ★ v0.14.1（B7）：surface 仍按 900×560 创建，但 shm 按**上限** 4 MiB 一次性分配/映射。
+     *   之后 wm 改窗口尺寸（V64_WL_EV_RESIZE）只改 cv.w/h —— 内核那条缓冲闸门
+     *   （w*h*4 <= shm 可用字节）对我们的 4 MiB 恒成立，所以 resize 永远走 rc=0 那条路。 */
     g_app.surf = wl_surface_create(ST_W, ST_H, V64_WL_FORMAT_XRGB8888);
     g_app.shm = shm_create((unsigned)ST_BYTES);
     void* va = 0;
@@ -122,11 +133,12 @@ int main(int argc, char** argv) {
     }
     g_app.px = (uint32_t*)va;
     g_app.cv.px = g_app.px;
-    g_app.cv.w = ST_W;
+    g_app.cv.w = ST_W;                       /* 当前窗口尺寸（唯一真源；resize 时改这两个） */
     g_app.cv.h = ST_H;
+    g_app.cols = st_cols(g_app.cv.w);        /* 运行时列数（900 -> 3） */
     printf("[STORE] ui cols=%d rows=%d card=%dx%d gap=%d page=%d listy=%d listh=%d px=%d bytes=%d\n",
-           ST_GRID_COLS, ST_GRID_ROWS, ST_CARD_W, ST_CARD_H, ST_GAP, ST_PAGE,
-           ST_LIST_Y, ST_LIST_H, ST_PX, ST_BYTES);
+           g_app.cols, ST_ROWS(&g_app), ST_CARD_W, ST_CARD_H, ST_GAP, ST_PAGE,
+           ST_LIST_Y, ST_LIST_H(&g_app), ST_PX, ST_BYTES);
 
     {
         const int drc = wl_surface_set_decor(g_app.surf, V64_WL_DECOR_WINDOW, "应用商店");
@@ -155,7 +167,7 @@ int main(int argc, char** argv) {
      *   列表区画明确空态 —— 不白屏，也不假装有数据。 */
     (void)st_action_reload(&g_app, "boot");
     st_paint_all(&g_app);
-    st_dirty_add(&g_app.dirty, 0, 0, ST_W, ST_H);      /* 首屏：允许 full=1 的两种场合之一 */
+    st_dirty_add(&g_app.dirty, 0, 0, g_app.cv.w, g_app.cv.h);   /* 首屏：允许 full=1 的场合之一 */
     (void)st_flush(&g_app);
     /* 再去拉一次源索引（vpm update 重建 vpm.db）；它的 ##ST-DONE 会走 st_action_reload
      * 重载第 1 页并重绘 —— 304/无变化同样走这一步（任务书硬要求）。 */
@@ -193,7 +205,7 @@ int main(int argc, char** argv) {
             printf("[STORE] progress name=%s pct=%d raw=%d phase=%s distinct=%d\n",
                    g_app.vname[0] ? g_app.vname : "-", g_app.pct, g_app.pct_raw,
                    g_app.phase[0] ? g_app.phase : "-", g_app.nprog);
-            st_dirty_add(&g_app.dirty, 0, ST_H - ST_STATUS_H, ST_W, ST_STATUS_H);
+            st_dirty_add(&g_app.dirty, 0, g_app.cv.h - ST_STATUS_H, g_app.cv.w, ST_STATUS_H);
         }
 
         /* 输入事件 */
@@ -215,6 +227,11 @@ int main(int argc, char** argv) {
                     (void)st_scroll(&g_app, (e->dy > 0) ? -1 : 1);
                 } else if (e->type == V64_EV_KEY_DOWN) {
                     (void)st_key(&g_app, e->code);
+                } else if (e->type == V64_WL_EV_RESIZE) {
+                    /* ★ v0.14.1（B6）：wm 拖边/拖角 -> 35 号 wl_surface_resize -> 内核投这条事件
+                     *   （复用 40 B 结构：ev.x = 新 w、ev.y = 新 h）。重排与打点全在
+                     *   st_action_resize 里（校验 / 列数 / damage 策略都只有那一份）。 */
+                    (void)st_action_resize(&g_app, (int)e->x, (int)e->y);
                 } else if (e->type == V64_WL_EV_CLOSE) {
                     printf("[STORE] event=close\n");
                     g_app.quit = 1;

@@ -94,7 +94,16 @@ CXXFLAGS="-target x86_64-elf -ffreestanding -nostdlib -fno-stack-protector -fno-
 #   ④ 文本文件双击从"只读预览"升级为**内核内记事本**（kernel/notepad64.cpp：caret/UTF-8 边界插入删除/
 #   Ctrl+S 分块保存/新建）；⑤ 开始菜单/Dock/桌面图标补 argv 通道（app_launch_exec_argv64），
 #   /bin/viewer 无文件名时进 /Pictures 浏览模式 —— 修"图片查看器从开始菜单点不开"。
-VIMTUOS_VERSION="0.14.0"   # ★ v0.13.1：底层 FHS 彻底规范化 + Linux 账号体系。① B1：内核 path_resolve_raw 中间段软链接展开（此前只跟最后一级）+ 宿主打包器 type=3（_rec_name 放行，否则 link 会被后置 packer 静默丢弃）+ /bin /sbin /lib /lib64 四条链接；② B2：九个标准目录（/usr/sbin /usr/local/* /var/log /var/cache /var/tmp /opt）+ /mpy /pexcorpus /Pictures /opt/vpm 迁到 /usr/share/vimtu 与 /var/lib/vpm + 别名表收口成单一真源 tools/vol_alias.py（原来手抄两份且已脱节）；③ B2d/B3：/System -> /usr/share/vimtu、/apps -> /usr/share/applications（含 explorer 与 vfs tree 的 symlink->dir 语义修复）；④ B7：sha512crypt($6$) 真实现（openssl 11 组向量逐字节对拍）+ /etc/passwd|shadow|group 只写镜像双写 + XDG 八件套（运行期/构建期/安装期）+ 安装时按真实分区大小扩容（part_volume_grow64 此前只认 v3/v4/v5，v6 被静默跳过导致装完卷停在 25.66 MiB；同时补 type=3 与 t_ind 的块号重定位）
+# ★ v0.14.1：**真实图标 + 窗口自适应网格 + 浏览器装载反馈/启动偶发**（0.14.0 从未发版，这里只是把内部版本
+#   推进一格以便区分产物；**不打 tag、不发 Release**）。① 落盘索引记录升到 v2（200→328 B，尾部 icon[128]），
+#   读侧按头里的 rec_size 取偏移并兼容 v1（icon 视为空）；商店侧新增 stb_image 解码（共享编译单元
+#   user/lib/stb_image_impl64.c）+ 图标缓存 + 位图 blit 原语，卡片显示**软件自带真图标**（取不到才回退色块）；
+#   ② 共享内存/surface 像素上限 2 MiB(524288 px) → 4 MiB(1048576 px)（SHM 单槽仍 2 MiB，4 MiB 对象占连续
+#   2 槽；映射窗 8 MiB），新增 35 号 wl_surface_resize + WL64_EV_RESIZE64(type=8)，商店按窗口宽度动态算
+#   3→4→5 列（网格公式从编译期宏改成运行时）；③ ELF 装载补 map/copy/bss/total 毫秒分段 + appload 四段计时
+#   + 装载期「正在启动 …」面板与转圈指针（点应用后不再零反馈）；④ frame probe 白名单 KPTI 共享入口区
+#   （旧判据只认内核高半区，把 6 GiB 里的合法内核帧判成坏帧直接 cli;hlt —— 这就是偶发启动失败）。
+VIMTUOS_VERSION="0.14.1"   # ★ 本行**只认值**（0.14.1 = 唯一真源，说明块见下）；下面是 v0.13.1 的**历史摘要**，勿按注释取值 —— 历史摘要（v0.13.1）：底层 FHS 彻底规范化 + Linux 账号体系。① B1：内核 path_resolve_raw 中间段软链接展开（此前只跟最后一级）+ 宿主打包器 type=3（_rec_name 放行，否则 link 会被后置 packer 静默丢弃）+ /bin /sbin /lib /lib64 四条链接；② B2：九个标准目录（/usr/sbin /usr/local/* /var/log /var/cache /var/tmp /opt）+ /mpy /pexcorpus /Pictures /opt/vpm 迁到 /usr/share/vimtu 与 /var/lib/vpm + 别名表收口成单一真源 tools/vol_alias.py（原来手抄两份且已脱节）；③ B2d/B3：/System -> /usr/share/vimtu、/apps -> /usr/share/applications（含 explorer 与 vfs tree 的 symlink->dir 语义修复）；④ B7：sha512crypt($6$) 真实现（openssl 11 组向量逐字节对拍）+ /etc/passwd|shadow|group 只写镜像双写 + XDG 八件套（运行期/构建期/安装期）+ 安装时按真实分区大小扩容（part_volume_grow64 此前只认 v3/v4/v5，v6 被静默跳过导致装完卷停在 25.66 MiB；同时补 type=3 与 t_ind 的块号重定位）
 #   沿用自 v0.10.2 的启动加固（仅作说明）：真机加固（UEFI 载荷按真实大小读 + 屏幕报错 + MMIO BAR>=4GiB 闸门） + 桌面帧预算（热路径打点预算 + 2 MiB 大页映射 / shm 与帧缓冲 + 60 Hz 帧节拍）
 #   根因：同一块盘上的两条命令会重叠（命令列表 slot0 / 命令表 / DMA 暂存页池 g_dma[16] 全驱动共享），
 #   后果是**静默坏读**（ELF 魔数坏读、VFS BAD block、/etc/r3drv.conf 读错）与端口互相重启，

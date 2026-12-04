@@ -277,17 +277,25 @@ ASCII 大小写折叠，中文按字节子串）→ 结果同样用卡片网格�
 1. **公网自家生态源（GitHub raw / Releases）不可用**：那是 https，`vp_src.c` 明确 `VP_E_UNSUP https not supported`，
    `vp_http.c` 也没有 302 跟随。"三源在本地 http 夹具跑通" **≠** "公网自家生态源已可用"。
    待工程三：先补 TLS（可复用 `user/browser/fetchers/vimtu.c` 的 mbedTLS 非阻塞 fetcher）+ 302 跟随。
-2. **真实图标未实现**（无图片解码链路），卡片仍是色块 + 首字母。
-3. **窗口放大自动增列未实现**（内核无 resize 事件）；要动 `kernel/wl64.cpp` 或 `user/wm/**` 属跨边界，需另行批准。
+2. ~~**真实图标未实现**（无图片解码链路），卡片仍是色块 + 首字母。~~
+   → **已收（v0.14.1）**：索引 v2 带 `icon[128]` + 商店 stb_image 解码 + 40×40 缓存，`appstore_icon_test` 59/59；
+   只剩"系统图标名（非 `/` 开头）不解码"这一条（`reason=sysname` 回退）。
+3. ~~**窗口放大自动增列未实现**（内核无 resize 事件）~~
+   → **已收（v0.14.1）**：像素上限 4 MiB + syscall 35 + `WL64_EV_RESIZE64` + wm 拖边/拖角 + 商店运行时列数，
+   `store_resize64_test` 36/36（3→4→5→3 列，像素左边缘序列为证）；卡片宽 216→200（216 时 5 列在 1280 屏上不可达）。
 4. ~~浏览器从开始菜单打不开的根因未确证~~ → **已定案并修复**（§6.3：焦点从未给到新应用）。
-   仍剩体验债：浏览器 `load_ms≈16.7 s`，这 17 秒内界面无反馈（§6.4）。
+   体验债也已收一半（v0.14.1）：装载期新增「正在启动 …」面板 + 转圈指针（`[APPREG64] busy begin/end`）；
+   16.3 s 的**真因**用分段打点定案为"ELF 装载的读盘+拷贝 ≈160 KB/s（157 次 16 KiB 读）"（`[ELF64] perf copy_ms=16125`），
+   优化留待下一批。
 5. **`vpm install <已装包名>`（就地升级）有既有缺陷**：会在 `/var/lib/vpm/installed` 追加同名 stanza，
    `vp_db_load` 判 `duplicate Package` 后所有 vpm 命令 `fatal stage=db`。**非本轮引入**
    （`git show HEAD` 证明 HEAD 的 install 路径也不删旧条目）。因此"就地升级后回到 INST"未用真实升级路径验证，
    改用"索引更高→UPG"与"干净根装同版本→INST"两个场景覆盖同一口径。
-6. **已知偶发（本轮实测出现 2 次）**：串口偶现 `[TASK64] frameprobe FAIL code=7 where=sched slot=3 name=init -> halt`
-   （崩在 init 退出、vpm/商店还没 exec；重跑即好）。本轮表现为 `version64` 一次"起桌面超时"、
-   `appstore64` 一次 `R1 进桌面` 失败，两次复跑均全绿。**未定位**，登记为内核侧待查（§12.4）。
+6. **已知偶发（v0.14.0 出现 2 次）**：串口偶现 `[TASK64] frameprobe FAIL code=7 where=sched slot=3 name=init -> halt`
+   （崩在 init 退出、vpm/商店还没 exec；重跑即好）。
+   → **v0.14.1 定案为"判据误杀 KPTI 共享区"，已改并加 allow 计数，但 6 次冷启动未复现**
+   （`frameprobe64_test --runs 6` = fails=0；**没有命中过 `allow=1` 就不能写"已修"**），
+   需 20 次同版本统计（要同时看到 allow 计数 > 0 才算确证）。
 7. **`st_hit_card()` 不考虑日志面板**：日志面板（`ST_LOGP_Y=330` 起）开着时点列表下半部仍会选中其下卡片（视觉冲突，未改）。
 8. `.deb` 仍只支持 gzip/无压缩；索引签名未做；dpkg 的 preinst/postinst 未执行（都是既有欠账，本版未碰）。
 9. 记事本的实机交互（鼠标定位 caret、CJK 折行像素、256 KiB 满文时的绘制耗时）**未逐项验证**。

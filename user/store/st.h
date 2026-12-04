@@ -44,44 +44,61 @@
 #include "vimtu64.h"
 #include "wl.h"
 #include "font64.h"
-/* ★ 索引磁盘格式的唯一真源（64 B 头 + 定长 200 B 记录，第 i 条偏移 = VPIDX_HDR + i*VPIDX_REC）。
- *   商店**不许**再抄一份 64/200 之类的常量，否则写侧改格式时读侧必然脱节。 */
+/* ★ 索引磁盘格式的唯一真源（64 B 头 + **定长记录**，第 i 条偏移 = VPIDX_HDR + i*头里的 rec_size）。
+ *   v0.14.1 起记录有 v1=200 B / v2=328 B 两种（v2 尾部是 icon[128]），读侧两种都要能读；
+ *   商店**不许**再抄一份 64/200/328 之类的常量，否则写侧改格式时读侧必然脱节。 */
 #include "../vpm/vp_idx.h"
 
 /* ==================== 窗口几何（客户区；标题栏由合成器画在画布之外）====================
- * ★ 单 surface 像素上限 = kernel/wl64.h 的 WL64_MAX_PIXELS64 = 524288 px（2 MiB 缓冲）。
- *   900*560 = 504000 px = 2,016,000 B <= 2 MiB —— 逐值算过，不是"差不多"。
- *   本轮改成卡片网格**没有放大 surface**：ST_PX 仍是 504000（余量 524288-504000 = 20288 px）。 */
-#define ST_W            900
-#define ST_H            560
-#define ST_PX           (ST_W * ST_H)              /* 504000 <= 524288 */
-#define ST_BYTES        (ST_PX * 4)                /* 2016000 <= 2 MiB */
+ * ★ v0.14.1（方案 §B7/§B8）：窗口尺寸**运行时可变** —— wm 拖边/拖角 -> 35 号 wl_surface_resize
+ *   -> 内核给拥有者投一条 V64_WL_EV_RESIZE(x=新w, y=新h) -> 商店走 st_action_resize 重排。
+ *   所以：
+ *     · shm 按**上限**一次性分配 ST_CAP_BYTES = 4 MiB（= 内核 WL64_MAX_PIXELS64 1,048,576 px * 4 B，
+ *       kernel/wl64.h 的 WL64_MAX_PIXELS64*4 == proc64.h 的 SHM64_MAX_PAGES64*4KiB，逐值钉死）；
+ *     · 实际用多少像素由当前 a->cv.w/h 决定（开机 = ST_W × ST_H = 900×560 = 504,000 px）；
+ *     · **所有布局量都不再是常量**：见下面「运行时几何」那组宏（一律带参数 a = struct StApp*）。
+ *   ST_W/ST_H 从"窗口尺寸"降级成"**开机尺寸**"：只用于 surface 创建、首屏 dirty 与打点。 */
+#define ST_W            900                        /* 开机客户区宽（wl_surface_create 用它） */
+#define ST_H            560                        /* 开机客户区高 */
+#define ST_PX           (ST_W * ST_H)              /* 504000：**开机**像素数（不是上限） */
+#define ST_CAP_PX       1048576                    /* 单 surface 像素上限（= WL64_MAX_PIXELS64） */
+#define ST_CAP_BYTES    (ST_CAP_PX * 4)            /* 4194304 = 4 MiB（= shm 单对象上限） */
+#define ST_BYTES        ST_CAP_BYTES               /* shm_create/shm_map 一次要这么多 */
 
-/* 分区（像素，客户区坐标；y 向下） */
+/* 分区（像素，客户区坐标；y 向下）。这几个**不随窗口变**：顶栏高、侧栏宽、状态栏高。 */
 #define ST_TOP_H        52                         /* 顶栏：搜索框 + 两个按钮 */
 #define ST_SIDE_W       176                        /* 侧栏：分类 */
 #define ST_STATUS_H     30                         /* 状态栏：仓库计数 + 进度条 */
-#define ST_LIST_X       ST_SIDE_W
-#define ST_LIST_Y       ST_TOP_H
-#define ST_LIST_W       (ST_W - ST_SIDE_W)         /* 724 */
-#define ST_LIST_H       (ST_H - ST_TOP_H - ST_STATUS_H)   /* 478 */
+#define ST_LIST_X       ST_SIDE_W                  /* 176 */
+#define ST_LIST_Y       ST_TOP_H                   /* 52 */
+/* ★ 列表区宽/高**不再是常量**：ST_LIST_W(a) / ST_LIST_H(a) 见「运行时几何」段。 */
 
-/* ==================== Win10 风格卡片网格（docs/商店重构方案_v0140.md §3 的公式，逐字落地）====
- * 客户区固定 900×560；内核**不发尺寸变化通知**（wl64.cpp 无 configure 事件，最大化是按比例
- * 缩放），所以列数按"固定列表区宽 724"算死。窗口放大自动增列是下一批的事。
+/* ==================== Win10 风格卡片网格（★ v0.14.1：列数改成**运行时**，§B8）====
+ * 公式（w = **当前**客户区宽，不是 900）： 
  *
- *   cols     = (ST_LIST_W - 2*ST_PAD + ST_GAP) / (ST_CARD_W + ST_GAP)
- *            = (724 - 24 + 12) / 228 = 712 / 228 = 3
- *   row_h    = ST_CARD_H + ST_GAP = 112 + 12 = 124
- *   vis_rows = (ST_LIST_H - 2*ST_PAD + ST_GAP) / row_h
- *            = (478 - 24 + 12) / 124 = 466 / 124 = 3
+ *   cols(w)  = clamp((w - ST_SIDE_W - 2*ST_PAD + ST_GAP) / (ST_CARD_W + ST_GAP), 1, ST_COLS_MAX)
+ *            = clamp((w - 188) / 212, 1, 5)            ← ST_CARD_W 200 / GAP 12 / PAD 12 / SIDE_W 176
+ *     阈值（逐值算过）：3 列 w>=824（900 -> 712/212=3.35 -> 3）
+ *                       4 列 w>=1036（1100 -> 912/212=4.30 -> 4）
+ *                       5 列 w>=1248（1280 -> 1092/212=5.15 -> 5）
+ *                       2 列 w>=612；更窄 -> 1 列
+ *   ★ 实现在 st_input.c 的 st_cols(w)（纯函数，唯一的列数真源）；a->cols 存当前值。
+ *   ★ 为什么 ST_CARD_W 从 216 降到 200：QEMU 帧缓冲 1280×800 -> 窗口最宽 1280，
+ *     5 列在 216 下要 1332 宽（物理不可达），200 下 1248 就够（§B7 的算术）。
  *
- *   第 i 张卡片（i = **可见序**，0 起）：
+ *   row_h    = ST_CARD_H + ST_GAP = 124（**不随宽度/高度变**）
+ *   vis_rows = (list_h - 2*ST_PAD + ST_GAP) / row_h       ← list_h = ST_LIST_H(a)（见 ST_ROWS(a)）
+ *            = (478 - 24 + 12) / 124 = 3（900×560）
+ *
+ *   第 i 张卡片（i = **可见序**，0 起）： 
  *     x(i) = ST_LIST_X + ST_PAD + (i % cols) * (ST_CARD_W + ST_GAP)
  *     y(i) = ST_LIST_Y + ST_PAD + (i / cols) * row_h - scroll_y      scroll_y = top * row_h
  *
+ *   ★ 列数**变化**了才整体重排（top=0、整窗 damage 一次）；没变化只按新 w/h 重排
+ *     （见 st_input.c 的 st_action_resize 与 §B8 的"唯一允许的整窗 damage"）。
+ *
  *   rows_all  = ceil(nview / cols)
- *   max_scroll(方案原式, 像素) = max(0, rows_all*row_h - ST_GAP + 2*ST_PAD - ST_LIST_H)
+ *   max_scroll(方案原式, 像素) = max(0, rows_all*row_h - ST_GAP + 2*ST_PAD - list_h)
  *   ★ 本实现把滚动**量化为整行**（dy = row_h，滚动条带才能 memmove），所以代码里用
  *     max_top = max(0, rows_all - vis_rows)；它与原式在"整行边界"上一致，
  *     差异只是最后可能少滚 (max_scroll % row_h) 个像素 —— 如实登记在交接单里。
@@ -89,36 +106,70 @@
  *   命中测试（反解）：col = (mx - ST_LIST_X - ST_PAD) / (ST_CARD_W + ST_GAP)，
  *     行号同理用 scroll_y 还原，越界不算命中（见 st_input.c 的 st_hit_card）。
  * ============================================================================= */
-#define ST_CARD_W       216
+#define ST_CARD_W       200
 #define ST_CARD_H       112
 #define ST_GAP          12
 #define ST_PAD          12
-#define ST_GRID_COLS    ((ST_LIST_W - 2 * ST_PAD + ST_GAP) / (ST_CARD_W + ST_GAP))  /* 3 */
+#define ST_COLS_MAX     5                                        /* 列数上限（§B8：1280 宽最多 5 列） */
 /* 行距 = 卡片高 + 间隙。**唯一**的行高常量：56px 单列时代那个 ST_ROW_H 已随旧几何删除，
  * 这里沿用方案 §3 的名字 row_h（不再有 "H2" 这种过渡名，也绝不并存第二套行高）。 */
-#define ST_ROW_H        (ST_CARD_H + ST_GAP)                                        /* 124 */
-#define ST_GRID_ROWS    ((ST_LIST_H - 2 * ST_PAD + ST_GAP) / ST_ROW_H)               /* 3 */
-#define ST_CARDS_VIS    (ST_GRID_COLS * ST_GRID_ROWS)                                /* 3×3 = 9 张一屏 */
-#define ST_GRID_STEP    (ST_CARD_W + ST_GAP)                                         /* 228 */
-#define ST_CARD_ICON    40                                                           /* 卡片左上圆角色块 */
+#define ST_ROW_H        (ST_CARD_H + ST_GAP)                     /* 124 */
+#define ST_GRID_STEP    (ST_CARD_W + ST_GAP)                     /* 212 */
+#define ST_CARD_ICON    40                                       /* 卡片左上圆角色块 / 真图标目标区 */
+
+/* 可见行数（纯函数：只吃列表区高，不碰窗口状态）—— 900×560 下 (478-24+12)/124 = 3。
+ * 夹到 >= 1：窗口缩到 wm 的最小尺寸时也绝不出现 0 行（否则滚动/翻页会除出 0）。 */
+static inline int st_rows_vis(int list_h) {
+    const int n = (list_h - 2 * ST_PAD + ST_GAP) / ST_ROW_H;
+    return (n < 1) ? 1 : n;
+}
+/* 覆盖型面板（详情 / 日志）的高度：取 min(设计高度, 列表区高)，再夹 >= 40（按钮行放得下）。
+ * 900×560 下 372 / 200 —— 与改动前的常量**逐值相同**。 */
+static inline int st_panel_h(int cap_h, int list_h) {
+    int h = (list_h < cap_h) ? list_h : cap_h;
+    return (h < 40) ? 40 : h;
+}
+
+/* ==================== 真图标缓存（★ v0.14.1：方案 §A5）====================
+ * 一张卡片图标 = **一次**解码 + 之后每帧只 blit。key = **卷内绝对路径字符串**
+ * （同一路径多张卡片只解一次）。
+ * ★ v0.14.1 修（测试实测的真缺陷）：缓存**不能**保存 stb 竞技场里的指针 ——
+ *   bump 分配器没有 free，第 2/3 次解码就把前一张的像素覆盖掉（解码 ok 与 cache hit 照打 =
+ *   假绿，卡片却退成色块）。现在**解码成功后立刻**把图像缩成 ST_CARD_ICON×ST_CARD_ICON 的 RGBA
+ *   写进该槽自己的固定缓冲，然后 stbi64_arena_reset() 把 arena 整片回收：
+ *     · 槽里的像素与 arena 无关，后续解码永远覆盖不到它；
+ *     · 绘制时是 40×40 -> 40×40 的直拷 + alpha 混合（每帧零缩放、零解码）。
+ *   48 槽 × 6400 B ≈ 307 KB 静态缓冲：注意本目录用 `-fno-zero-initialized-in-bss`，
+ *   所以它进 `.data`（**文件字节**也会涨，实测值见 build_store.sh 注释/交接单），
+ *   不是只涨 memsz —— 这在 1 MiB 上限内是划算的（换来"缓存永不失效"的确定性）。 */
+#define ST_ICON_CACHE   48
+#define ST_ICON_MAX_PX  256                                /* 单边像素上限（超过就回退，不解超大图） */
+#define ST_ICON_EXT_MAX 5                                  /* ".jpeg" 这种 4 字符扩展名 + NUL */
+struct StIcon {
+    char     path[VPIDX_ICON];      /* 缓存 key（与索引记录的 icon 同一上限 128 B） */
+    int      w, h;                  /* **源图**尺寸（打点 src=<w>x<h> 用；画的时候是 40×40） */
+    uint8_t  px[ST_CARD_ICON * ST_CARD_ICON * 4];   /* 40×40 RGBA（解码后立刻缩好，与 arena 无关） */
+    uint32_t sha1;                  /* 解码时算的 sha256 前 4 字节（诊断/身份，不是完整哈希） */
+    uint32_t last;                  /* 最近命中的帧号（LRU 依据） */
+    uint8_t  used;
+};
 
 /* ==================== 分页（绝不整文件读进内存）====================
- * 一页 = 24 条 = 24 × 200 B = 4800 B（方案 §2.5 的读侧口径）。
+ * 一页 = 24 条（v2 记录 328 B → 7872 B；v1 旧库 200 B → 4800 B，两种都按头里的 rec_size 读）。
  * 屏上 3×3 = 9 张卡片，一页 8 行，滚到最后一行前自动拉下一页。
  * ST_PAGE_CAP = 96 = 4 页；满了以后**丢最早一页**再接（见 st_model 的追加逻辑），
- * 所以 5000 条也能一路滚下去，内存恒定 96 × 200 B = 19200 B。 */
+ * 所以 5000 条也能一路滚下去，内存恒定 96 × sizeof(VpIdxRec) = 31488 B。 */
 #define ST_PAGE         VPIDX_PAGE_DEF    /* 24（vp_idx.h 的默认页长，不另抄一份） */
 #define ST_PAGE_CAP     96                /* >= 24*4 */
 #define ST_DB_PATH      VP_FILE_INDEX     /* "/var/lib/vpm/index/vpm.db" */
 
-/* 顶栏控件矩形 */
+/* 顶栏控件矩形。★ 右锚控件（两个按钮）与搜索框宽度**随窗口宽变**：见 ST_BTN_LOG_X(a) /
+ * ST_BTN_REF_X(a) / ST_SEARCH_W(a)（「运行时几何」段）。x/y/h/宽高常量不变。 */
 #define ST_SEARCH_X     16
 #define ST_SEARCH_Y     11
-#define ST_SEARCH_W     496
+#define ST_SEARCH_W_MAX 496                        /* 搜索框最大宽（900 宽时的原值） */
 #define ST_SEARCH_H     30
-#define ST_BTN_LOG_X    (ST_W - 16 - 88 - 8 - 72)  /* 716 */
 #define ST_BTN_LOG_W    72
-#define ST_BTN_REF_X    (ST_W - 16 - 88)           /* 796 */
 #define ST_BTN_REF_W    88
 #define ST_BTN_Y        11
 #define ST_BTN_H        30
@@ -130,15 +181,15 @@
 #define ST_NAV_X        8
 #define ST_NAV_W        (ST_SIDE_W - 16)           /* 160 */
 
-/* 详情面板（覆盖列表区；damage 高度 <= ST_LIST_H < ST_H —— 局部重绘的判据靠它） */
-#define ST_DET_X         (ST_LIST_X + 36)          /* 212 */
-#define ST_DET_Y         (ST_LIST_Y + 22)          /* 74 */
-#define ST_DET_W         (ST_LIST_W - 72)          /* 652 */
-#define ST_DET_H         372
+/* 详情面板（覆盖列表区；damage 高度 <= list_h < win_h —— 局部重绘的判据靠它）
+ * ★ 宽度/高度随窗口变：ST_DET_X(a)/ST_DET_W(a)/ST_DET_H(a)（「运行时几何」段）。
+ *   下面三个是**设计值**（900×560 时的原值），运行时由 st_panel_h 夹住。 */
+#define ST_DET_INSET    36                         /* 面板离列表区左/右各内缩这么多 -> x=212, w=652 */
+#define ST_DET_Y        (ST_LIST_Y + 22)           /* 74（不随窗口变） */
+#define ST_DET_H_MAX    372
 
-/* 日志面板（覆盖列表区下半） */
-#define ST_LOGP_H        200
-#define ST_LOGP_Y        (ST_LIST_Y + ST_LIST_H - ST_LOGP_H)   /* 330 */
+/* 日志面板（覆盖列表区下半）。★ y/高随窗口变：ST_LOGP_Y(a)/ST_LOGP_H(a)。 */
+#define ST_LOGP_H_MAX   200
 
 /* ==================== 颜色（现代扁平深色：一层底 + 一层卡 + 一根线 + 一个强调色）==================== */
 #define CO_BG        0xFF14161Bu
@@ -207,7 +258,7 @@ struct StModel {
 #define ST_DB_E_BADMAGIC (-2)  /* magic 不符（reason=bad-magic） */
 #define ST_DB_E_BADVER  (-3)   /* ver 不符（reason=bad-ver） */
 #define ST_DB_E_BADREC  (-4)   /* rec_size 不符（reason=bad-rec-size） */
-#define ST_DB_E_TRUNC   (-5)   /* 记录区被截断（头说的条数 × 200 + 64 > 文件长度）（reason=truncated）*/
+#define ST_DB_E_TRUNC   (-5)   /* 记录区被截断（头说的条数 × rec_size + 64 > 文件长度）（reason=truncated）*/
 #define ST_DB_E_OOB     (-6)   /* 页起点越界 / cap 不足（reason=page-oob） */
 #define ST_DB_E_IO      (-7)   /* 打开/短读失败 */
 
@@ -233,13 +284,17 @@ struct StDirty {
 #define ST_CMD_UPDATE   4     /* vpm update：重建落盘索引（vpm.db），收尾后商店重载第 1 页 */
 
 struct StApp {
-    /* 合成器 / 画布 */
+    /* 合成器 / 画布
+     * ★ v0.14.1：cv.w/h 是**当前窗口尺寸**（初值 ST_W×ST_H=900×560），shm 缓冲按上限 4 MiB 一次分配
+     *   —— 所以改窗口尺寸**不需要**重新 shm_create/shm_map，只改 cv.w/h（st_action_resize）。
+     *   cols 是当前列数（st_cols(cv.w)），列数变了才整体重排。 */
     int surf, shm, seat, wm_pid;
     uint32_t* px;
     struct F64Canvas cv;
     struct Font64* font;
     int fl_latin, fl_cjk;                 /* 两个面的字节数（0 = 没装上，如实） */
     char app_title[64];
+    int cols;                             /* ★ 运行时列数（1..ST_COLS_MAX）；reload/resize 时算 */
 
     /* 数据 */
     struct StModel m;
@@ -294,6 +349,34 @@ struct StApp {
     int task_on, task_line, task_wait_ms, task_done;
 };
 
+/* ==================== 运行时几何（★ v0.14.1：唯一真源 = a->cv.w/h + a->cols）====================
+ * 纪律：布局里**不许**再出现"按 900×560 写死的量"。下面每一条都从 a->cv.w/h 派生，
+ *   并且对下限做过夹取（wm 的最小窗口 = 320×240 外框 -> 客户区约 318×213 也不会算出负宽）。
+ * ★ **900×560 下逐值等于改动前的常量**（每条都在行尾标了原值），所以派生化本身
+ *   **不产生任何像素差**；本轮唯一的视觉变化是 ST_CARD_W 216 -> 200（§B7/B8 授权的常量改动）。
+ *   用法一律是 ST_XXX(a)（a = struct StApp*），函数式宏 -> 漏改的裸用会直接编译失败。 */
+#define ST_WIN_W(a)     ((a)->cv.w)                              /* 当前客户区宽 */
+#define ST_WIN_H(a)     ((a)->cv.h)                              /* 当前客户区高 */
+#define ST_LIST_W(a)    (ST_WIN_W(a) - ST_SIDE_W)                /* 900 时 724 */
+#define ST_LIST_H(a)    (ST_WIN_H(a) - ST_TOP_H - ST_STATUS_H)   /* 560 时 478 */
+#define ST_ROWS(a)      st_rows_vis(ST_LIST_H(a))                /* 560 时 3（见 st_rows_vis） */
+#define ST_CARDS_VIS(a) ((a)->cols * ST_ROWS(a))                 /* 900×560 / 3 列时 9 */
+#define ST_DET_X(a)     (ST_LIST_X + ST_DET_INSET)               /* 900 时 212 */
+#define ST_DET_W(a)     (ST_LIST_W(a) - 2 * ST_DET_INSET)        /* 900 时 652 */
+#define ST_DET_H(a)     st_panel_h(ST_DET_H_MAX, ST_LIST_H(a))   /* 900 时 372 */
+#define ST_LOGP_H(a)    st_panel_h(ST_LOGP_H_MAX, ST_LIST_H(a))  /* 900 时 200 */
+#define ST_LOGP_Y(a)    (ST_LIST_Y + ST_LIST_H(a) - ST_LOGP_H(a))/* 900 时 330 */
+#define ST_BTN_LOG_X(a) (ST_WIN_W(a) - 16 - 88 - 8 - 72)         /* 900 时 716 */
+#define ST_BTN_REF_X(a) (ST_WIN_W(a) - 16 - 88)                  /* 900 时 796 */
+/* 搜索框：最大 496；窗口窄到两个右锚按钮要贴上来时按剩余宽度收（下限 120，仍能看清一个字）。
+ * 900 宽：900 - (16+88+8+72) - 16 - 8 = 692 -> 取 496（与原常量逐值相同）。 */
+#define ST_SEARCH_W(a)  st_search_w(ST_WIN_W(a))                 /* 900 时 496 */
+static inline int st_search_w(int win_w) {
+    int w = win_w - (16 + 88 + 8 + 72) - 16 - 8;
+    if (w > ST_SEARCH_W_MAX) w = ST_SEARCH_W_MAX;
+    return (w < 120) ? 120 : w;
+}
+
 /* ==================== 模块 API ==================== */
 
 /* --- st_draw.c --- */
@@ -311,6 +394,21 @@ void st_vgrad(struct StApp* a, int x, int y, int w, int h, uint32_t c0, uint32_t
 void st_text(struct StApp* a, int x, int y, const char* s, int px, uint32_t color);
 /* 带宽度裁剪：超宽就在末尾画 "..."（按 font64 的逐码点推进裁剪，绝不越界画出本行） */
 void st_text_fit(struct StApp* a, int x, int y, int maxw, const char* s, int px, uint32_t color);
+/* ★ v0.14.1：位图原语（**不引入浮点、不用 SSE**）——
+ *   最近邻缩放 + 整数 alpha 混合，把 px（comp=3 的 RGB 或 comp=4 的 RGBA）画进目标矩形。
+ *   裁剪到画布：越界像素一个都不写。目标区就是 ST_CARD_ICON(40×40)。
+ *   为什么是最近邻而不是双线性：卡片图标 40×40，源图 ≤256×256；双线性要权重表/浮点，
+ *   而本文件的纪律是纯整数（见 st_fill/st_vgrad 的环形渐变也是逐行整数 lerp）。 */
+void st_blit_fit(struct StApp* a, int dx, int dy, int dw, int dh,
+                 const uint8_t* px, int sw, int sh, int comp);
+/* 圆角遮罩：把 (x,y,w,h,r) 圆角矩形**之外**的四个角填成 color（真图标贴完后盖回卡片底色用）。
+ *   复用本文件的 round_inset，与 st_round 同一套整数公式（几何完全一致）。 */
+void st_round_cut(struct StApp* a, int x, int y, int w, int h, int r, uint32_t color);
+/* ★ v0.14.1：最近邻缩放（**纯函数**，不碰画布、不引入浮点）——
+ *   把 src(sw×sh, comp=3 RGB 或 4 RGBA) 缩成 dst(dw×dh) 的 **RGBA**（alpha 缺失补 255）。
+ *   st_blit_fit 与 st_img.c 的"解码后立刻缩进缓存槽"共用这**一份**逻辑（不许两套缩放口径）。 */
+void st_scale_nn_rgba(uint8_t* dst, int dw, int dh,
+                      const uint8_t* src, int sw, int sh, int comp);
 int  st_text_w(struct StApp* a, const char* s, int px);
 int  st_wrap_lines(struct StApp* a, const char* s, int px, int maxw);   /* 估算行数（给高度用） */
 void st_digits(char* out, int cap, int v, const char* suffix);
@@ -328,28 +426,57 @@ int st_json_objects(const char* text, const char** starts, int cap);
 /* --- st_db.c：落盘索引的**只读分页**（绝不整文件进内存）--- */
 int st_db_open(void);                  /* 读头校验 magic/ver/rec_size，回填总数；返回 ST_DB_* */
 int st_db_total(void);                 /* 已打开索引的总条数（未打开 = 0） */
-/* 按偏移只读一页（1 起）：第 i 条在 VPIDX_HDR + i*VPIDX_REC，读 n*VPIDX_REC 字节。 */
+/* ★ v0.14.1：头里的 ver（1 = 旧库 200 B 记录、2 = 328 B）与记录宽度（字节）。
+ *   st_img.c 用它区分 `reason=old-index`（v1 库的 icon 一律是空串）与 `reason=no-path`。 */
+int st_db_ver(void);
+int st_db_rec(void);
+/* 按偏移只读一页（1 起）：第 i 条在 VPIDX_HDR + i*头里的 rec_size，读 n*rec_size 字节。
+ * ★ v1 旧库（200 B）也在内部**规整**成 struct VpIdxRec（icon 是空串），调用方不用关心版本。 */
 int st_db_page(int page, struct VpIdxRec* out, int cap, int* got);
+
+/* --- st_img.c：真图标解码 + 缓存（★ v0.14.1，唯一编译 stb_image 的商店 TU）--- */
+/* 竞技场就绪（mmap 512 KiB）。返回 1 = ok；0 = mmap 失败（之后 st_img_icon 一律回退）。幂等。 */
+int  st_img_init(void);
+/* 每帧开头调一次：记下帧号（decode count 打点要它）+ 复位"每帧只打一次"的闸门。 */
+void st_img_frame(int frame);
+/* 解析一条索引记录的 icon 并拿到像素：1 = 有真图（st_img_pixels/size/comp 同步可读）；
+ * 0 = 回退（调用方画色块 + 首字母）。**内部缓存**：同一路径第二次起只命中缓存、不再解码。
+ * 所有回退分支都打 `[STORE] icon fallback name=<pkg> icon=<原文> reason=<…>`。 */
+int  st_img_icon(const char* name, const char* icon);
+int  st_img_size(int* w, int* h);      /* 成功时可画的尺寸（= ST_CARD_ICON×ST_CARD_ICON，槽里已缩好） */
+int  st_img_comp(void);                /* 恒为 4（槽里统一 RGBA） */
+const uint8_t* st_img_pixels(void);    /* 40×40 RGBA（按 st_img_comp 解释）；失败时 NULL */
+/* ★ v0.14.1：**按包精确清缓存**（不是整片清）。
+ *   pkg 非空 -> 只丢掉 path 里含 "/<pkg>/" 的槽（icon 约定是 /usr/share/<pkg>/icon.png），
+ *              清不到就打 evict=none；pkg 为空 -> 整片清（索引被 update 整份重建时才用）。
+ *   打点：`[STORE] icon clear scope=<pkg|all> n=<n>`（清不到时再加 `evict=none`）。
+ *   返回清掉的槽数。 */
+int  st_img_cache_clear(const char* pkg);
 
 /* --- st_model.c：一页记录 + 六个分类 + 可见序 --- */
 void st_model_init(struct StModel* m);
 void st_model_clear(struct StModel* m);                              /* 清空已加载页（保留 kw/cat） */
-void st_model_counts(struct StModel* m);                             /* 重算 cnt[]/sources/view[]/nview */
+/* ★ v0.14.1：列数与可见行数都**运行时**，所以这几个函数的 cols / rows_vis 由调用方传
+ *   （= a->cols 与 ST_ROWS(a)，唯一真源在 StApp）。不在 StModel 里另存一份 —— 两份状态必然漂移。 */
+void st_model_counts(struct StModel* m, int cols, int rows_vis);     /* 重算 cnt[]/sources/view[]/nview */
 int  st_model_match(const struct StModel* m, int i);                 /* 记录 i 是否属于当前分类+搜索 */
 int  st_model_view(const struct StModel* m, int* out, int cap);      /* 可见 pg 下标数组（= view） */
 int  st_model_find(const struct StModel* m, const char* name);       /* 已加载页里按包名找（返回 pg 下标） */
 const char* st_cat_name(int cat);
-void st_model_set_cat(struct StModel* m, int cat);
+void st_model_set_cat(struct StModel* m, int cat, int cols, int rows_vis);
 /* 追加一页记录（cap 由 ST_PAGE_CAP 兜住；满了丢最早一页，返回实际追加条数） */
-int  st_model_append(struct StModel* m, const struct VpIdxRec* recs, int n, int* dropped);
+int  st_model_append(struct StModel* m, const struct VpIdxRec* recs, int n, int* dropped, int cols);
 int  st_model_state(const struct VpIdxRec* r);                       /* VPIDX_ST_* -> ST_* */
-int  st_model_rows(const struct StModel* m);                         /* 可见总行数 = ceil(nview/cols) */
-int  st_model_max_top(const struct StModel* m);                      /* 最大首行号（行量化） */
+int  st_model_rows(const struct StModel* m, int cols);                /* 可见总行数 = ceil(nview/cols) */
+int  st_model_max_top(const struct StModel* m, int cols, int rows_vis);  /* 最大首行号（行量化） */
 
 /* --- st_vpm.c --- */
 /* ★ 预 fork 的 runner：**必须在 font_load/shm_map 之前**调用一次（fork 页预算 256 页）。 */
 int  st_run_init(void);
 int  st_run_submit(const char* line);
+/* ★ v0.14.1：带命令名的同一入口（失败/重叠时的打点要 `cmd=<name>`，见 st_vpm.c）。
+ *   **协议不变**：写给 runner 的字节流仍然是 `<line>\n`（一次写完，不再"先 line 再单独换行"）。 */
+int  st_run_submit_named(const char* line, const char* cmd);
 /* 非阻塞读 runner 的输出并按行切分：内部协议行（##ST-DONE）截走写 *code_out，
  * 其余行进日志（[STORE] vpm line "…"），search 命令同时进 a->vjson。返回处理的行数。 */
 int  st_run_poll(struct StApp* a, int* code_out);
@@ -378,6 +505,11 @@ void st_paint_log(struct StApp* a);
 int  st_flush(struct StApp* a);
 
 /* --- st_input.c --- */
+/* ★ v0.14.1（B8）：列数的**唯一**真源（纯函数，不读任何全局状态）：
+ *     cols(w) = clamp((w - ST_SIDE_W - 2*ST_PAD + ST_GAP) / (ST_CARD_W + ST_GAP), 1, ST_COLS_MAX)
+ *            = clamp((w - 188) / 212, 1, 5)
+ *   900 -> 3（与旧的编译期 ST_GRID_COLS 逐值相同）、1100 -> 4、1280 -> 5、612 -> 2、更窄 -> 1。 */
+int  st_cols(int w);
 int  st_click(struct StApp* a, int x, int y);
 int  st_scroll(struct StApp* a, int n);
 int  st_key(struct StApp* a, uint32_t code);
@@ -391,6 +523,12 @@ int  st_hover(struct StApp* a, int mx, int my);         /* 悬停切换：只脏
 /* --- 共用动作（输入与任务文件都走这里 —— 验收脚本的证据就是这条路的打点）--- */
 /* ★ 重载第 1 页并重绘（update / refresh 的 ##ST-DONE 必走一步，304/无变化也一样） */
 int  st_action_reload(struct StApp* a, const char* why);
+/* ★ v0.14.1（B6/B8）：窗口尺寸变了（内核 V64_WL_EV_RESIZE 带过来的新 w/h）。
+ *   校验（w/h>0、w*h<=ST_CAP_PX、35 号返回 -6 -> enospc 且**不改本地尺寸**）
+ *   -> 通过则改 a->cv.w/h、重算 a->cols；**列数变了**才 st_model_counts + top=0 + hot_card=-1
+ *   + 整窗 damage 一次（本轮唯一允许的整窗 damage），列数没变只重排（changed=0）。
+ *   返回 0 = 接受（尺寸已改）；<0 = 拒绝（画布尺寸一个像素都没动）。 */
+int  st_action_resize(struct StApp* a, int w, int h);
 int  st_action_update(struct StApp* a);           /* vpm update（重建落盘索引）-> 收尾自动 reload */
 int  st_action_refresh(struct StApp* a);          /* 顶栏「刷新索引」：同样走 update + reload */
 int  st_action_install(struct StApp* a, const char* name);

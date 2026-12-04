@@ -90,6 +90,30 @@ $LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/store/vpkg64.ld \
 #   ★ font64.c **必须开 SSE**（stb_truetype 是浮点代码，其余文件一律 -mno-sse*）。
 $CC $CFLAGS_COMMON -msse -msse2 -Os -c user/lib/font64.c -o "$OBJ/font64.c.o"
 $CC $CFLAGS_COMMON $CFLAGS_NOSSE -Os -c user/lib/wl.c -o "$OBJ/wl.o"
+# ---- ★ v0.14.1 真图标解码器（方案 §A1）：**商店里唯一编译 stb_image 的 TU**
+#   实现体是 user/lib/stb_image_impl64.c（与 /bin/viewer 同一个真源，薄壳 include）。
+#   上限用 -D 压到商店口径：arena 512 KiB / 单文件 1 MiB / 像素 256*256（超过就回退 reason=too-big）。
+#   arena 走 mmap(9)：**不进 ELF、不进 .bss、不占用户栈**。
+#   flags 口径（★ 全部为**实测**，本轮两种都真编过）：
+#     * `-I third_party/stb`（stb_image.h 在这里）；
+#     * `-w`：里面是上游 stb 代码，风格告警不属于本仓库（与 viewer / vpkg 的第三方 TU 同一条）。
+#       实测：本 TU 去掉 -w 也**零告警**（-Wall -Wextra + 上面的 flags，-fsyntax-only 通过）；
+#       保留 -w 是为了跟 viewer 一致，且上游 stb 升级时不至于把构建卡住。
+#     * **SSE 结论：`-mno-sse*` 编得过，所以就用 `-mno-sse*`**（方案 §A1 的"优先 -mno-sse"）。
+#       实测对照（**本版源码**、同一批 flags，只换 SSE 开关；两次整脚本 exit 0 且 check_elf PASS）：
+#         $CFLAGS_NOSSE  -> store.elf **514,864 B**
+#         -msse -msse2   -> store.elf **515,616 B**（多 752 B）
+#       ★ 体积说明：store.elf 从 v0.14.0 的 127,976 B 涨到 514,864 B，其中约 300 KB 是
+#         `struct StIcon.px[40*40*4] × 48` 的图标像素缓冲 —— 本目录用 `-fno-zero-initialized-in-bss`，
+#         零初始化的静态数组进 `.data`，所以**文件字节**也涨了（不是只涨 memsz）。仍在 1 MiB 内。
+#       STBI_NO_SIMD 照旧打开（不走 SSE intrinsic）；-mno-sse 只是不许编译器用 xmm，
+#       stb 里那点 float 路径（JPEG 重采样/IDCT 的标量部分）由编译器自行安排，编译与链接都过。
+$CC $CFLAGS_COMMON -I third_party/stb $CFLAGS_NOSSE -w -Os \
+    -DSTBI64_ARENA_BYTES='(512u*1024u)' \
+    -DSTBI64_MAX_FILE='(1u*1024u*1024u)' \
+    -DSTBI64_MAX_PIXELS='(256u*256u)' \
+    -c user/store/st_img.c -o "$OBJ/st-img.c.o"
+IMG_OBJS="$OBJ/st-img.c.o"
 STORE_SRC="user/store/st_draw.c user/store/st_json.c user/store/st_db.c user/store/st_model.c \
  user/store/st_vpm.c user/store/st_ui.c user/store/st_input.c user/store/st_task.c \
  user/store/store_main.c"
@@ -100,7 +124,7 @@ for f in $STORE_SRC; do
     STORE_OBJS="$STORE_OBJS $o"
 done
 $LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/store/store_gui64.ld \
-    -o "$BUILD/store.elf" $STORE_OBJS $OBJ/wl.o $OBJ/font64.c.o $LIB_OBJS
+    -o "$BUILD/store.elf" $STORE_OBJS $IMG_OBJS $OBJ/wl.o $OBJ/font64.c.o $LIB_OBJS
 # 构建期硬断言：大映像窗口 / 静态 ET_EXEC / 无 PT_DYNAMIC / 没有任何一页同时 W 与 X / 文件上限 8 MiB
 #   （判据真源 = tools/vpm_check_elf.py；build_store.sh:144 那条"96 KiB"是旧装载器时代的过期断言，
 #    只对 64 KiB 装载区的小程序成立，这里不套用到 store.elf 上）

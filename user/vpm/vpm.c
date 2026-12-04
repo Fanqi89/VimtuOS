@@ -925,19 +925,28 @@ static const char* state_str(int st)
 }
 
 /* 一条记录 -> list --json 的**同一个**对象（字段与顺序都不许变，商店/测试按它解析）：
- * {"name":..,"version":..,"arch":..,"type":..,"summary":..,"state":..,"installed_version":..}
- * ★ arch：200 B 落盘记录里**没有** Architecture 这一格（格式真源就是这么定的），
- *   所以这里如实给空串，而不是编一个 "vimtu64" 出来。 */
+ * {"name":..,"version":..,"arch":..,"type":..,"summary":..,"state":..,"installed_version":..,
+ *  "icon":".."}
+ * ★ arch：落盘记录里**没有** Architecture 这一格（格式真源就是这么定的），
+ *   所以这里如实给空串，而不是编一个 "vimtu64" 出来。
+ * ★ v0.14.1：尾部补 "icon"（v2 记录的卷内绝对路径；v1 旧库读出来是空串）。
+ *   icon 走 json_esc_put 转义（路径里理论上可以有 " 或 \），其余字段保持原样不动的
+ *   —— 那是 v0.14.0 就存在的口径，本轮不顺手改（改了会让既有测试的期望串变化）。 */
 static void emit_rec_json(const struct VpIdxRec* r)
 {
-    char b[512];
+    char b[768];
+    char ic[VPIDX_ICON * 2 + 8];
+    int ico = 0;
     char iv[VP_MAX_VER];
+    json_esc_put(ic, (int)sizeof ic, &ico, r->icon);
+    ic[ico] = 0;
     const int isinst = installed_version_of(r->name, iv, (int)sizeof iv);
     const int o = vp_fmt(b, (int)sizeof b,
                          "{\"name\":\"%s\",\"version\":\"%s\",\"arch\":\"\",\"type\":\"%s\","
-                         "\"summary\":\"%s\",\"state\":\"%s\",\"installed_version\":\"%s\"}",
+                         "\"summary\":\"%s\",\"state\":\"%s\",\"installed_version\":\"%s\","
+                         "\"icon\":\"%s\"}",
                          r->name, r->ver, r->type, r->summary,
-                         state_str(r->state), isinst ? iv : "");
+                         state_str(r->state), isinst ? iv : "", ic);
     out_raw(b, o);
 }
 
@@ -964,6 +973,14 @@ static int cmd_page(void)
         return VP_E_USAGE;
     }
     if (idx_path(path, (int)sizeof path) != 0) return VP_E_PATH;
+    /* ★ v0.14.1：`bytes=` 必须按**头里的 rec_size** 算（v1 库 200 B / v2 库 328 B）。
+     *   早先写死 `got * VPIDX_REC`，读 v1 旧库会把 3 条打成 3×328 —— 那是**假的**字节数
+     *   （tests/vpm64_test.py 的 P6-2f 就是这条判据，读侧不能一边兼容 v1、一边拿 v2 宽度记账）。 */
+    int recw = VPIDX_REC;
+    {
+        struct VpIdxHdr h;
+        if (vp_idx_open(path, &h) == VP_OK && h.rec_size > 0) recw = (int)h.rec_size;
+    }
     buf = (struct VpIdxRec*)vp_map((long)VPIDX_PAGE_MAX * (long)sizeof(struct VpIdxRec));
     if (!buf) {
         vp_log(VP_TAG, "page FAILED reason=nomem bytes=%d",
@@ -988,7 +1005,7 @@ static int cmd_page(void)
     }
     if (g_opts.json) out_line("]}");
     vp_log(VP_TAG, "page n=%d size=%d got=%d total=%d bytes=%d",
-           g_page, size, got, total, got * VPIDX_REC);
+           g_page, size, got, total, got * recw);
     return VP_OK;
 }
 
@@ -1002,11 +1019,17 @@ static int search_emit(const struct VpIdxRec* r, void* ud)
 {
     struct SearchCtx* cx = (struct SearchCtx*)ud;
     if (cx->json) {
-        char b[512];
-        /* 与旧 `vpm search --json` 的对象**字段与顺序完全一致**（name/version/summary/state） */
+        char b[768];
+        char ic[VPIDX_ICON * 2 + 8];
+        int ico = 0;
+        json_esc_put(ic, (int)sizeof ic, &ico, r->icon);
+        ic[ico] = 0;
+        /* 与旧 `vpm search --json` 的对象**字段与顺序完全一致**（name/version/summary/state），
+         * ★ v0.14.1 尾部补 "icon"（与 list/page 同一个字段名与语义）。 */
         const int o = vp_fmt(b, (int)sizeof b,
-                             "{\"name\":\"%s\",\"version\":\"%s\",\"summary\":\"%s\",\"state\":\"%s\"}",
-                             r->name, r->ver, r->summary, state_str(r->state));
+                             "{\"name\":\"%s\",\"version\":\"%s\",\"summary\":\"%s\","
+                             "\"state\":\"%s\",\"icon\":\"%s\"}",
+                             r->name, r->ver, r->summary, state_str(r->state), ic);
         if (!cx->first) out_raw(",", 1);
         out_raw(b, o);
         cx->first = 0;

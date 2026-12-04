@@ -578,10 +578,12 @@ int64_t proc64_shm_create64(uint64_t size) {
         void* hb = page_alloc_2mb_64();
         if (hb) {
             const uint64_t base = (uint64_t)(uintptr_t)hb;
-            p64_zero(hb, PAGE_SIZE_64 * 512);                 // 512 页全部清零（不给下一个进程看旧内容）
-            // ★ 整块 512 项都填满（frames[] 就是 512 项）：这样"连续性"对整块成立，
+            p64_zero(hb, PAGE_SIZE_64 * SHM64_HUGE_PAGES64);   // 一整块 2 MiB 全部清零（不给下一个进程看旧内容）
+            // ★ 整块 SHM64_HUGE_PAGES64 项都填满：这样"连续性"对整块成立，
             //   1,998,848 B（488 页）这种"不足 2 MiB"的对象也能整块走大页映射。
-            for (uint32_t i = 0; i < 512u; i++) o->frames[i] = base + (uint64_t)i * PAGE_SIZE_64;
+            //   ★ v0.14.1：这里的 512 是"一块 2 MiB 有多少页"（SHM64_HUGE_PAGES64），**不是**对象
+            //   上限 SHM64_MAX_PAGES64（已抬到 1024）—— 大页块就只有 2 MiB，多填就是越界写 frames[]。
+            for (uint32_t i = 0; i < SHM64_HUGE_PAGES64; i++) o->frames[i] = base + (uint64_t)i * PAGE_SIZE_64;
             g_shm64_live64++;
             p->shm[shm64_free_handle64(p)] = (int32_t)o->id;
             dbg64_line_begin64();
@@ -673,17 +675,28 @@ int64_t proc64_shm_map64(uint64_t id, uint64_t offset, uint64_t len, uint64_t ou
     const uint32_t page_off = (uint32_t)(offset / PAGE_SIZE_64);
     const uint32_t npages   = (uint32_t)((len + PAGE_SIZE_64 - 1) / PAGE_SIZE_64);
     if (page_off + npages > o->pages) return SHM64_EINVAL64;
-    // 找一个还没被映射的窗（整槽空），把同一批**物理页**挂进当前地址空间
+    // 找一段**连续的、还没被映射的**槽（每个槽 = SHM64_SLOT_BYTES64 = 2 MiB），把同一批**物理页**
+    // 挂进当前地址空间。★ v0.14.1：单对象上限抬到 4 MiB（SHM64_MAX_PAGES64 = 1024 页）而映射窗
+    // 仍是 4 槽 × 2 MiB，所以 **> 2 MiB 的对象占连续多个槽** —— 槽在窗里是首尾相接的，客户端
+    // 拿到的 VA 仍然是一段连续可写区域（这是"4 MiB 缓冲"能被 shm_map 出来的前提）。
+    // 槽占用判据与原来一致：该槽基址的第一页已经是用户页 = 被占用（没有别的地方记这张表）。
+    const uint64_t need_bytes = (uint64_t)npages * PAGE_SIZE_64;
+    const uint32_t need_slots = (uint32_t)((need_bytes + SHM64_SLOT_BYTES64 - 1) / SHM64_SLOT_BYTES64);
     int slot = -1;
-    for (uint32_t s = 0; s < SHM64_SLOTS64; s++) {
-        const uint64_t base = SHM64_WINDOW_VA64 + (uint64_t)s * SHM64_SLOT_BYTES64;
-        if (!user64_page_is_user_ok64(base)) { slot = (int)s; break; }
+    for (uint32_t s = 0; s + need_slots <= SHM64_SLOTS64; s++) {
+        uint32_t free_run = 1;
+        for (uint32_t k = 0; k < need_slots; k++) {
+            const uint64_t base = SHM64_WINDOW_VA64 + (uint64_t)(s + k) * SHM64_SLOT_BYTES64;
+            if (user64_page_is_user_ok64(base)) { free_run = 0; break; }
+        }
+        if (free_run) { slot = (int)s; break; }
     }
     if (slot < 0) {
         dbg64_line_begin64();
         dbg64_str("[SHM64] map FAILED pid="); dbg64_dec((uint64_t)pid);
         dbg64_str(" id="); dbg64_dec(id);
         dbg64_str(" reason=window-full slots="); dbg64_dec((uint64_t)SHM64_SLOTS64);
+        dbg64_str(" need_slots="); dbg64_dec((uint64_t)need_slots);
         dbg64_str(" err="); dbg64_dec((uint64_t)(-SHM64_ENOMEM64));
         dbg64_nl(); dbg64_line_end64();
         return SHM64_ENOMEM64;
@@ -691,11 +704,13 @@ int64_t proc64_shm_map64(uint64_t id, uint64_t offset, uint64_t len, uint64_t ou
     const uint64_t va = SHM64_WINDOW_VA64 + (uint64_t)slot * SHM64_SLOT_BYTES64;
     // ★ v0.10.2（帧预算）：对象是"2 MiB 对齐 + 连续"、且这次要映射的正是整块（起点 0、512 页）
     //   时，用一整块 2 MiB 大页 —— 把"一帧跨几百个页"变成 1 个页表项。
+    //   ★ v0.14.1：块大小 = SHM64_HUGE_PAGES64（512 页 = 2 MiB），与对象上限 SHM64_MAX_PAGES64
+    //   （1024 页 = 4 MiB）无关；4 MiB 对象就是 2 个这样的块（nblk = 2），一块一块建大页。
     {
-        const uint64_t PAGES2M = 2ull * 1024ull * 1024ull / PAGE_SIZE_64;   // 512
+        const uint64_t PAGES2M = (uint64_t)SHM64_HUGE_PAGES64;                          // 512 = 2 MiB / 4 KiB
         const uint32_t nblk = (uint32_t)(((uint64_t)npages + PAGES2M - 1) / PAGES2M);   // 向上取整
         int contig = ((page_off % PAGES2M) == 0) && (nblk >= 1) &&
-                     ((uint64_t)nblk * PAGES2M <= 512u) &&                       // 不超过一块 2 MiB
+                     ((uint64_t)nblk * PAGES2M + page_off <= (uint64_t)SHM64_MAX_PAGES64) &&  // 不越过对象上限
                      ((o->frames[page_off] & (2ull * 1024 * 1024 - 1)) == 0) &&
                      ((va & (2ull * 1024 * 1024 - 1)) == 0);
         if (contig) {
