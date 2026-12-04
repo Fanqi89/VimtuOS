@@ -152,6 +152,18 @@ def main():
         else:
             print("WARN 缺 tools/nsgenbind_patch_win.py —— nsgenbind 补丁未重放")
 
+    # ★ v0.14.2：JS 观测性补丁（dukky 报错/超时直接落 stderr + 宿主全局注入钩子）
+    if not fails:
+        jp = os.path.join(ROOT, "tools", "netsurf_patch_js.py")
+        if os.path.isfile(jp):
+            rc = subprocess.call([sys.executable, jp])
+            print("[fetch] netsurf_patch_js.py rc=%d" % rc)
+            if rc != 0:
+                fails.append("js-patch")
+                print("FAIL js-patch：JS 报错会静默（无法定位\"引擎活着但页面不动\"）")
+        else:
+            print("WARN 缺 tools/netsurf_patch_js.py —— JS 观测性补丁未重放")
+
     # ★ v0.13：拉取之后**必须**把我们对 layout_flex.c 的修复重放回去。
     #   third_party/ 被 .gitignore 忽略，重拉会静默丢掉排版修复（v0.12.22 的教训）。
     if not fails:

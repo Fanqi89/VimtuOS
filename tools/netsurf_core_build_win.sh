@@ -36,6 +36,14 @@ if [ -f "$ROOT/tools/netsurf_patch_flex.py" ] && [ -f "$NS/content/handlers/html
   $PYPATCH "$ROOT/tools/netsurf_patch_flex.py" || { echo "ERROR: layout_flex.c 补丁打不上（排版会退回单列）" >&2; exit 2; }
 fi
 
+# ★ v0.14.2（M2/M3）：JS 观测性补丁 —— dukky 的报错/超时默认被日志门禁吞掉（本构建没有
+#   WITH_NSLOG，nslog 的 verbose_log 默认 0），"引擎活着但页面不动"会完全无法定位。
+#   补丁把它们直接写 stderr（前端已 dup2(1,2) → 落串口），并加宿主全局注入钩子（M2 的 XHR/存储要用）。
+if [ -f "$ROOT/tools/netsurf_patch_js.py" ] && [ -f "$NS/content/handlers/javascript/duktape/dukky.c" ]; then
+  if command -v py >/dev/null 2>&1; then PYJS="py -3"; else PYJS="${PYTHON:-python}"; fi
+  $PYJS "$ROOT/tools/netsurf_patch_js.py" || { echo "ERROR: JS 观测性补丁打不上（JS 报错会静默）" >&2; exit 2; }
+fi
+
 
 if [ ! -d "$NS/libwapcaplet" ]; then
   echo "找不到 NetSurf 源码树：$NS（先跑 py -3 tools/fetch_port_sources.py）" >&2

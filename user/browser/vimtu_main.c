@@ -1392,6 +1392,16 @@ static int vimtu_main(int argc, char **argv, char **envp)
     nsoption_set_bool(enable_javascript, true);
     vimtu_log("[BROWSER] js option enable_javascript=%d\n",
               nsoption_bool(enable_javascript) ? 1 : 0);
+    /* ★ v0.14.2（M2）：宿主 JS 扩展桥。必须在任何 browsing context 建起来(读页面)之前注册：
+     *   钩子在每个 JS 线程的 polyfill 求值**之前**被调用一次，用来把
+     *   XMLHttpRequest / fetch / localStorage / console / history.pushState / IntersectionObserver
+     *   挂到 Window 上（这些上游绑定里没有，详见 user/browser/vimtu_js_bridge.c 头注释）。
+     *   失败不致命：没有桥 = 回到"只有 DOM 没有网络 API"，但要留一行痕迹。 */
+    {
+        extern nserror vimtu_js_bridge_init(void);
+        nserror jberr = vimtu_js_bridge_init();
+        vimtu_log("[BROWSER] js bridge init rc=%d\n", (int) jberr);
+    }
     /* ★ v0.12.15：取页并发压到 4 / 单主机 2。
      *   现场：真实页面的图片（ts1.tc.mm.bing.net）拿得到 200，但正文永远收不完
      *   —— 本系统是自研 socket 栈 + 轮询式网卡（没有收包中断），十几路 TLS 同时挂着时

@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""tests/js_m1_test.py —— M1「DOM 可编程」的**零键盘**验收（v0.14.2）
+
+判定思路（为什么不逐条开机）
+--------------------------
+M1 的 7 条要求最终都要落到同一件事上：**脚本能改 DOM，改完屏幕真的变**。
+所以每个特性负责把一块 **100x50 的色块**从灰改成自己的饱和色（通过 `className` + CSS，
+不依赖 `style.xxx` 这些可能未实现的 setter）。判据 = 该颜色在截图里出现够多像素。
+
+- 页 `/m1a`（不需要点击）：classList / setTimeout / document.write / querySelectorAll+forEach
+- 页 `/m1b`（需要点击 20 次 + 动态脚本 + 200 KB JSON）
+- 页 `/m1ctrl`：`/m1a` **逐字节删掉全部 <script>** —— 反向对照：7 种颜色**一个都不许出现**
+
+坐标是写死的（绝对定位），但**屏幕坐标不是猜的**：用 `[BROWSER] page rect x0 y0 w h`
+（窗口在屏幕上的原点，`user/browser/vimtu_main.c` 的契约行）换算 `screen = page_origin + doc`，
+并且按 `browsertab64_test` 的纪律：**读 page rect 之前先把指针移进浏览器窗口**。
+
+用法：
+  py -3 tests/js_m1_test.py                 # 跑 m1a + m1b + m1ctrl
+  py -3 tests/js_m1_test.py --case m1a      # 只跑一个
+  py -3 tests/js_m1_test.py --build-only    # 离线自检（无 QEMU）
+退出码：0 = 全绿；1 = 有红线；2 = 环境问题（缺 sysdisk / page rect 拿不到 / 超时）
+"""
+import argparse
+import http.server
+import io
+import json
+import os
+import re
+import shutil
+import socketserver
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:                                   # noqa: BLE001
+        pass
+
+import dragdrop64_test as dd          # noqa: E402  Vm / Mon / login
+import proc64_test as p64             # noqa: E402  find_qemu
+import inject_home as IH              # noqa: E402  零键盘入口
+import browsertab64_test as bt        # noqa: E402  page rect 正则 + 鼠标移动/点击
+
+SYSDISK = os.path.join(ROOT, "build64", "sysdisk.img")
+RESULTS = []
+
+# ---- 判据颜色（特性 -> 颜色 -> 色块 doc 坐标）--------------------------------
+# 每条都带 (x, y, w, h)；色块一律 position:absolute + body margin:0，所以 doc 坐标 = 上面的值。
+FEATURES = [
+    # (判据 id, 说明, 颜色, 页面, (x, y, w, h))
+    ("M1-1", "classList.add 生效（DOMTokenList + CSS 类）", (255, 0, 0), "/m1a", (10, 10, 100, 50)),
+    ("M1-2", "setTimeout(300ms) 之后改 className（定时器）", (0, 204, 0), "/m1a", (10, 70, 100, 50)),
+    ("M1-3", "document.write 插入元素（解析期写入）", (0, 0, 255), "/m1a", (10, 130, 100, 50)),
+    ("M1-4", "querySelectorAll('.q') + forEach 全部命中", (255, 0, 255), "/m1a", (10, 190, 100, 50)),
+    ("M1-5", "动态 <script src> 插入并执行", (255, 128, 0), "/m1b", (10, 10, 100, 50)),
+    ("M1-6", "真实鼠标点击 20 次，计数器 == 20", (0, 255, 255), "/m1b", (10, 70, 100, 50)),
+    ("M1-7", "200 KB JSON 解析后建表（行数 == N）", (128, 0, 0), "/m1b", (10, 130, 100, 50)),
+]
+
+INK_MIN = 400        # 100x50 = 5000 px，隔点采样 -> 1250；要求 >=400 才算"整块被涂上"
+
+CSS = """
+body{margin:0;background:#ffffff;font:16px sans-serif}
+.sw{position:absolute;width:100px;height:50px;background:#dddddd}
+.ok1{background:#ff0000}.ok2{background:#00cc00}.ok3{background:#0000ff}
+.ok4{background:#ff00ff}.ok5{background:#ff8000}.ok6{background:#00ffff}
+.ok7{background:#800000}
+.q{position:absolute;width:10px;height:10px;background:#dddddd}
+#btn{position:absolute;left:10px;top:250px;width:200px;height:60px;background:#dddddd}
+"""
+
+# --- 页 m1a：四条不需要点击的特性 ---------------------------------------------
+M1A_JS = """<script type="text/javascript">
+var T = {};
+/* M1-1 classList */
+try {
+  var e1 = document.getElementById('s1');
+  e1.classList.add('ok1');
+  T.cl = e1.classList.contains('ok1');
+} catch (err) { T.cl = false; }
+/* M1-4 querySelectorAll + forEach（先做，和 M1-2 的定时器无关） */
+try {
+  var list = document.querySelectorAll('.q');
+  T.qn = list ? list.length : -1;
+  if (list && list.forEach) {
+    list.forEach(function (el) { el.classList.add('ok4'); });
+    T.forE = true;
+  } else if (list && list.length === 3) {
+    for (var i = 0; i < list.length; i++) { list[i].classList.add('ok4'); }
+    T.forE = false;
+  }
+} catch (err) { T.qn = -2; }
+/* M1-3 document.write：解析期写入一个带 ok3 类的块 */
+try { document.write('<div class="sw ok3" style="left:10px;top:130px"></div>'); T.dw = true; }
+catch (err) { T.dw = false; }
+/* M1-2 setTimeout：300 ms 后改 className */
+setTimeout(function () {
+  try { document.getElementById('s2').classList.add('ok2'); } catch (err) { }
+}, 300);
+</script>"""
+
+M1A = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1a</title><style>%s</style></head><body>
+<div id="s1" class="sw" style="left:10px;top:10px"></div>
+<div id="s2" class="sw" style="left:10px;top:70px"></div>
+<i class="q" style="left:10px;top:190px"></i>
+<i class="q" style="left:25px;top:190px"></i>
+<i class="q" style="left:40px;top:190px"></i>
+%s
+</body></html>""" % (CSS, M1A_JS)).encode("utf-8")
+
+# 反向对照：**逐字节删掉** <script> 段
+M1CTRL = M1A.replace(M1A_JS.encode("utf-8"), b"")
+
+# --- 页 m1b：点击计数 + 动态脚本 + 200 KB JSON --------------------------------
+N_JSON = 1180        # 每条约 170 B -> 约 200 KB（--build-only 的 B4 会核对）
+JSON_ITEMS = [{"i": i, "name": ("item-%04d-" % i) + "X" * 140} for i in range(N_JSON)]
+JSON_TEXT = json.dumps(JSON_ITEMS, separators=(",", ":"))
+N_EXPECT = len(JSON_TEXT.encode("utf-8"))
+assert 190000 <= N_EXPECT <= 260000, "JSON 夹具应为 200 KB 量级，实际 %d" % N_EXPECT
+
+M1B_JS = """<script type="text/javascript">
+/* M1-5 动态 <script src>：插入的脚本会执行 /dyn.js，由它把 s5 涂成 ok5 */
+var ds = document.createElement('script');
+ds.type = 'text/javascript';
+ds.src = '/dyn.js';
+document.head.appendChild(ds);
+/* M1-6 点击计数：20 次后给 s6 上 ok6 */
+var n = 0;
+var btn = document.getElementById('btn');
+btn.addEventListener('click', function () {
+  n++;
+  if (n >= 20) { document.getElementById('s6').classList.add('ok6'); }
+}, false);
+/* M1-7 200 KB JSON -> 表格 */
+var raw = document.getElementById('payload').textContent;
+try {
+  var arr = JSON.parse(raw);
+  var host = document.getElementById('tbl');
+  for (var i = 0; i < arr.length; i++) {
+    var row = document.createElement('div');
+    row.appendChild(document.createTextNode(arr[i].name));
+    host.appendChild(row);
+  }
+  if (arr.length === %d) { document.getElementById('s7').classList.add('ok7'); }
+} catch (err) { }
+</script>""" % N_JSON
+
+M1B = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1b</title><style>%s</style></head><body>
+<div id="s5" class="sw" style="left:10px;top:10px"></div>
+<div id="s6" class="sw" style="left:10px;top:70px"></div>
+<div id="s7" class="sw" style="left:10px;top:130px"></div>
+<div id="btn"></div>
+<div id="tbl" style="position:absolute;left:220px;top:250px;width:700px;font:10px monospace"></div>
+<script type="text/plain" id="payload">%s</script>
+%s
+</body></html>""" % (CSS, JSON_TEXT, M1B_JS)).encode("utf-8")
+
+DYN_JS = b"""document.getElementById('s5').classList.add('ok5');"""
+
+PAGES = {
+    "/m1a": (M1A, "text/html; charset=utf-8"),
+    "/m1b": (M1B, "text/html; charset=utf-8"),
+    "/m1ctrl": (M1CTRL, "text/html; charset=utf-8"),
+    "/dyn.js": (DYN_JS, "text/javascript"),
+}
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, bool(ok), detail))
+    print("  %s %s%s" % ("PASS" if ok else "FAIL", name, ("  [" + detail + "]") if detail else ""))
+    return bool(ok)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):                                   # noqa: N802
+        body, ctype = PAGES.get(self.path.split("?")[0], (None, None))
+        if body is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def serve(port):
+    socketserver.TCPServer.allow_reuse_address = True
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+# ---------------------------------------------------------------------------
+def shot(mon, path, wait=2.5):
+    if os.path.exists(path):
+        os.remove(path)
+    mon.send("screendump %s" % path.replace("\\", "/"), wait=wait)
+    for _ in range(30):
+        if os.path.exists(path) and os.path.getsize(path) > 1024:
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def count_color(path, rgb, tol=26, step=2):
+    """数某个饱和色在整屏出现的像素数（隔点采样）。"""
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    w, h = im.size
+    px = im.load()
+    n = 0
+    for y in range(0, h, step):
+        for x in range(0, w, step):
+            r, g, b = px[x, y]
+            if abs(r - rgb[0]) <= tol and abs(g - rgb[1]) <= tol and abs(b - rgb[2]) <= tol:
+                n += 1
+    return n
+
+
+def page_rect(vm, mon, timeout=40):
+    """按 browsertab64 的纪律：先把指针移进浏览器窗口，再读 [BROWSER] page rect。"""
+    since = len(vm.log())
+    for _ in range(6):
+        bt.mouse_goto(mon, 500, 300)                     # 只移动、不点击
+        time.sleep(1.0)
+        m = None
+        for m in re.finditer(bt.RE_PAGE_RECT, vm.log()[since:]):
+            pass
+        if m is not None:
+            r = tuple(int(m.group(i)) for i in range(1, 5))
+            if r[0] >= 0 and r[1] >= 0 and r[2] > 0:
+                return r
+        time.sleep(1.0)
+    return None
+
+
+def boot(url, tag, tmp_root):
+    ctx = {"ok": False, "log": "", "shot": None, "vm": None, "mon": None, "tmp": None}
+    qemu = p64.find_qemu(None)
+    tmp = tempfile.mkdtemp(prefix="vimtu64_m1%s_" % tag, dir=tmp_root)
+    ctx["tmp"] = tmp
+    disk = os.path.join(tmp, "disk.img")
+    shutil.copyfile(SYSDISK, disk)
+    with io.open(disk, "rb") as f:
+        img = f.read()
+    data, note = IH.inject(img, url)
+    if IH.readback(data, url) != (url.strip() + "\n").encode("utf-8"):
+        print("  FAIL 注入读回不一致")
+        return ctx
+    with io.open(disk, "wb") as f:
+        f.write(data)
+    serial = os.path.join(tmp, "serial.log")
+    vm = dd.Vm(qemu, disk, serial, "Vimtu64-m1" + tag)
+    mon = dd.Mon(vm.port)
+    ctx["vm"], ctx["mon"] = vm, mon
+    if not dd.login(vm, mon):
+        print("  FAIL login")
+        return ctx
+    launched = False
+    for _ in range(3):
+        mon.key("meta_l", wait=1.2)
+        time.sleep(0.4)
+        mon.key("b", wait=1.0)
+        mon.key("ret", wait=2.0)
+        if re.search(r"\[APPREG64\] launch exec=/bin/browser", vm.log()):
+            launched = True
+            break
+    if not launched:
+        print("  FAIL 浏览器没被拉起")
+        return ctx
+    body_len = len(PAGES[re.search(r"10\.0\.2\.2:\d+(/.*)$", url).group(1)][0])
+    t0 = time.time()
+    while time.time() - t0 < 240:
+        if re.search(r"\[VIMTU\] fin body=%d content_len=" % body_len, vm.log()):
+            break
+        time.sleep(1.0)
+    ctx["ok"] = True
+    return ctx
+
+
+def finish(ctx, tag):
+    """关机 + 落盘日志（先取日志再关，vm.close() 会停进程）。"""
+    vm, tmp = ctx["vm"], ctx["tmp"]
+    try:
+        ctx["log"] = vm.log()
+        keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", tmp), "js_m1_%s.log" % tag)
+        with io.open(keep, "w", encoding="utf-8", newline="") as f:
+            f.write(ctx["log"])
+        print("  [log] %s" % keep)
+    finally:
+        if vm is not None:
+            vm.close()
+
+
+# ---------------------------------------------------------------------------
+def case_m1a(base, tmp_root):
+    print("\n[case] m1a  %s/m1a" % base)
+    ctx = boot(base + "/m1a", "a", tmp_root)
+    try:
+        if not ctx["ok"]:
+            return None
+        time.sleep(6)                                    # 等 setTimeout(300ms) 与首绘稳定
+        pr = page_rect(ctx["vm"], ctx["mon"])
+        p = os.path.join(ctx["tmp"], "m1a.ppm")
+        got = shot(ctx["mon"], p)
+        counts = {}
+        if got:
+            keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_a.ppm")
+            shutil.copyfile(p, keep)
+            for fid, _d, rgb, page, _r in FEATURES:
+                if page == "/m1a":
+                    counts[fid] = count_color(p, rgb)
+            print("  [shot] %s page_rect=%s" % (keep, pr))
+            print("  [ink] %s" % {k: counts[k] for k in sorted(counts)})
+        ctx["counts"] = counts
+        return ctx
+    finally:
+        finish(ctx, "a")
+
+
+def case_m1b(base, tmp_root):
+    print("\n[case] m1b  %s/m1b" % base)
+    ctx = boot(base + "/m1b", "b", tmp_root)
+    try:
+        if not ctx["ok"]:
+            return None
+        pr = page_rect(ctx["vm"], ctx["mon"])
+        if pr is None:
+            print("  FAIL 拿不到 [BROWSER] page rect（点击坐标不许猜）")
+            return ctx
+        x0, y0, w, h = pr
+        # 点 #btn 中心：doc(10..210, 250..310) -> 中心 (110, 280)
+        tx, ty = x0 + 110, y0 + 280
+        print("  [click] 目标 screen=(%d,%d)（page_rect=%s + doc(110,280)）" % (tx, ty, pr))
+        # ★ 只**移动一次**，然后原地点 20 下。browsertab64 的 mouse_click 每次都走
+        #   mouse_goto（最多 260 步 × 0.08 s ≈ 20 s），点 20 次就是 6 分钟 —— 所以这里拆开。
+        bt.mouse_goto(ctx["mon"], tx, ty)
+        time.sleep(0.4)
+        for i in range(20):
+            ctx["mon"].send("mouse_button 1", wait=0.10)
+            ctx["mon"].send("mouse_button 0", wait=0.18)
+            if (i + 1) % 5 == 0:
+                print("  [click] %d/20" % (i + 1))
+        time.sleep(3)
+        p = os.path.join(ctx["tmp"], "m1b.ppm")
+        got = shot(ctx["mon"], p)
+        counts = {}
+        if got:
+            keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_b.ppm")
+            shutil.copyfile(p, keep)
+            for fid, _d, rgb, page, _r in FEATURES:
+                if page == "/m1b":
+                    counts[fid] = count_color(p, rgb)
+            print("  [shot] %s" % keep)
+            print("  [ink] %s" % {k: counts[k] for k in sorted(counts)})
+        ctx["counts"] = counts
+        return ctx
+    finally:
+        finish(ctx, "b")
+
+
+def case_ctrl(base, tmp_root):
+    print("\n[case] ctrl  %s/m1ctrl（反向对照：脚本全删）" % base)
+    ctx = boot(base + "/m1ctrl", "c", tmp_root)
+    try:
+        if not ctx["ok"]:
+            return None
+        time.sleep(6)
+        p = os.path.join(ctx["tmp"], "m1ctrl.ppm")
+        got = shot(ctx["mon"], p)
+        counts = {}
+        if got:
+            keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_ctrl.ppm")
+            shutil.copyfile(p, keep)
+            for fid, _d, rgb, _page, _r in FEATURES:
+                counts[fid] = count_color(p, rgb)
+            print("  [shot] %s" % keep)
+            print("  [ink] %s" % {k: counts[k] for k in sorted(counts)})
+        ctx["counts"] = counts
+        return ctx
+    finally:
+        finish(ctx, "c")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8773)
+    ap.add_argument("--case", default="", help="只跑 m1a / m1b / m1ctrl")
+    ap.add_argument("--build-only", action="store_true")
+    args = ap.parse_args()
+    if args.build_only:
+        return build_only()
+    if not os.path.isfile(SYSDISK):
+        print("缺 %s（先 bash build64.sh）" % SYSDISK)
+        return 2
+
+    srv = serve(args.port)
+    base = "http://10.0.2.2:%d" % args.port
+    tmp_root = os.environ.get("PI_SCRATCH_DIR") or tempfile.mkdtemp(prefix="m1root_")
+    print("[fixture] %s  pages=%s  json_bytes=%d" % (base, sorted(PAGES), N_EXPECT))
+    want = args.case.strip().lower()
+    try:
+        a = case_m1a(base, tmp_root) if want in ("", "m1a") else None
+        b = case_m1b(base, tmp_root) if want in ("", "m1b") else None
+        c = case_ctrl(base, tmp_root) if want in ("", "m1ctrl") else None
+
+        if a and a.get("counts"):
+            for fid, desc, rgb, page, _r in FEATURES:
+                if page != "/m1a":
+                    continue
+                check("%s %s" % (fid, desc), a["counts"].get(fid, 0) >= INK_MIN,
+                      "%s 像素=%d 门限=%d" % (str(rgb), a["counts"].get(fid, 0), INK_MIN))
+        if b:
+            if b.get("counts"):
+                for fid, desc, rgb, page, _r in FEATURES:
+                    if page != "/m1b":
+                        continue
+                    check("%s %s" % (fid, desc), b["counts"].get(fid, 0) >= INK_MIN,
+                          "%s 像素=%d 门限=%d" % (str(rgb), b["counts"].get(fid, 0), INK_MIN))
+            else:
+                check("M1-5/6/7（m1b 三条）", False, "没有拿到截图或页面没加载")
+        if c and c.get("counts"):
+            bad = {k: v for k, v in c["counts"].items() if v >= INK_MIN}
+            check("M1-CTRL 反向对照：删掉 <script> 后 7 种颜色一个都不许出现",
+                  not bad, "出现= %r" % (bad,) if bad else "全部 0/极少")
+
+        npass = sum(1 for _, ok, _ in RESULTS if ok)
+        print("\njs_m1_test: %d/%d PASS" % (npass, len(RESULTS)))
+        return 0 if npass == len(RESULTS) and RESULTS else 1
+    finally:
+        srv.shutdown()
+
+
+# ---------------------------------------------------------------------------
+def build_only():
+    """离线自检：夹具结构 + 颜色判据算法（会绿也会红）。"""
+    print("[build-only] 夹具自检")
+    ok = True
+    ok &= check("B1 m1a 含 4 条特性的 <script> 与 3 个 .q 元素",
+                b"classList.add('ok1')" in M1A and b"setTimeout" in M1A
+                and b"document.write" in M1A and b"querySelectorAll" in M1A
+                and M1A.count(b'class="q"') == 3)
+    ok &= check("B2 m1ctrl == m1a **逐字节删掉** <script> 段（反向对照只差脚本）",
+                M1CTRL == M1A.replace(M1A_JS.encode("utf-8"), b"") and b"<script" not in M1CTRL)
+    ok &= check("B3 m1b 含动态脚本/点击计数/JSON 三件", b"ds.src = '/dyn.js'" in M1B
+                and b"addEventListener('click'" in M1B and b"JSON.parse" in M1B)
+    ok &= check("B4 JSON 夹具是 200 KB 量级", 190000 <= N_EXPECT <= 260000, "N=%d bytes=%d" % (N_JSON, N_EXPECT))
+    ok &= check("B5 dyn.js 只涂 ok5", b"ok5" in DYN_JS and len(DYN_JS) < 200)
+
+    # 颜色判据：会绿（画满 100x50）也会红（空白）
+    from PIL import Image, ImageDraw
+    tmp = tempfile.mkdtemp(prefix="m1_offline_")
+    im = Image.new("RGB", (1024, 768), (255, 255, 255))
+    ImageDraw.Draw(im).rectangle([10, 10, 109, 59], fill=(255, 0, 0))
+    p_hit = os.path.join(tmp, "hit.ppm")
+    im.save(p_hit)
+    p_blank = os.path.join(tmp, "blank.ppm")
+    Image.new("RGB", (1024, 768), (255, 255, 255)).save(p_blank)
+    n_hit = count_color(p_hit, (255, 0, 0))
+    n_blank = count_color(p_blank, (255, 0, 0))
+    ok &= check("B6 颜色判据：画满 100x50 必须 >= 门限", n_hit >= INK_MIN, "hit=%d 门限=%d" % (n_hit, INK_MIN))
+    ok &= check("B7 颜色判据会红：白底必须为 0", n_blank == 0, "blank=%d" % n_blank)
+    # 反向：把同一块涂成近色（红 vs 橙）必须判不中（证明 tol 不会串色）
+    im2 = Image.new("RGB", (1024, 768), (255, 255, 255))
+    ImageDraw.Draw(im2).rectangle([10, 10, 109, 59], fill=(255, 128, 0))
+    p_or = os.path.join(tmp, "orange.ppm")
+    im2.save(p_or)
+    n_or = count_color(p_or, (255, 0, 0))
+    ok &= check("B8 颜色判据不串色：橙块不能算红块", n_or == 0, "orange_as_red=%d" % n_or)
+
+    npass = sum(1 for _, k, _ in RESULTS if k)
+    print("\njs_m1_test --build-only: %d/%d PASS" % (npass, len(RESULTS)))
+    return 0 if npass == len(RESULTS) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

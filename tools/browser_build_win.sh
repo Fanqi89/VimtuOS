@@ -47,6 +47,9 @@ $PY "$ROOT/tools/browser_res_css.py" --ns "$NS" --out "$ROOT/user/browser/vimtu_
 
 MUSLINC="-isystem $MUSL/include -isystem $MUSL/arch/x86_64 -isystem $MUSL/arch/generic -isystem $MUSL/obj/include"
 INCS="-I$ROOT/user/browser -I$NS -I$NS/include -I$NS/content/handlers -I$GEN -I$MBED/include"
+# ★ v0.14.2（M2）：宿主 JS 扩展桥需要 duktape.h（duk_context / duk_push_*），
+#   它在 content/handlers/javascript/duktape/ 下（和 js.h 不在同一层）。
+INCS="$INCS -I$NS/content/handlers/javascript/duktape"
 for p in libwapcaplet libparserutils libhubbub libcss libdom libnsgif libnsbmp \
          libnsutils libnspsl libnslog libsvgtiny librosprite; do
   INCS="$INCS -I$NS/$p/include"
