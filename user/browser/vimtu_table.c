@@ -27,6 +27,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdio.h>                       /* [SCHED] 打点用 snprintf */
+#include <unistd.h>                      /* [SCHED] 打点用 write(1) */
 
 /* utils/errors.h 必须先来：netsurf 系列头 里用了 nserror 却不自带这个头 */
 #include "utils/errors.h"
@@ -102,6 +104,45 @@ static uint64_t mono_ms(void)
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
+/* ---------------------------------------------------------------- 诊断记账
+ * [SCHED] 只为一件事：证明「第二趟盒树转换的续跑定时器被 (cb,p) 去重静默摘掉」。
+ * 判据按这几行计数（URL 带 sched=1 才打，产品环境默认静音、一字不刷）：
+ *   [SCHED] add    ms=<t> cb=<p> p=<p> hit=0    入队
+ *   [SCHED] dedup  ms=<t> cb=<p> p=<p> hit=1    入队前摘掉了同键的已有项（去重契约）
+ *   [SCHED] cancel ms=-1 cb=<p> p=<p> hit=<0|1> schedule(-1)：hit=0 说明"取消"是假象
+ *   [SCHED] fire   ms=0  cb=<p> p=<p> hit=0     到期取出执行
+ * 条数上限 320：超了停打（防刷屏），判据只认前若干条。
+ * ★ 纪律：日志停了不等于进程死了（见交接单 §3）—— 存活只看 [VIMTU] fin / 像素。
+ */
+#define VIMTU_SCHED_LOG_MAX 320u
+static bool g_sched_verbose;
+static unsigned g_sched_logged;
+
+void vimtu_sched_set_verbose(const char *url)
+{
+    g_sched_verbose = (url != NULL) && (strstr(url, "sched=1") != NULL);
+}
+
+static void vimtu_sched_log(const char *tag, int ms,
+                            void (*callback)(void *p), void *p, int hit)
+{
+    union { void (*cb)(void *p); void *vp; } u;
+    char vtb[128];
+    int vn;
+
+    if (!g_sched_verbose || g_sched_logged >= VIMTU_SCHED_LOG_MAX) {
+        return;
+    }
+    g_sched_logged++;
+    u.cb = callback;
+    vn = snprintf(vtb, sizeof(vtb), "[SCHED] %s ms=%d cb=%p p=%p hit=%d\n",
+                  tag, ms, u.vp, p, hit);
+    if (vn > 0) {
+        (void) write(1, vtb,
+                     (size_t)((vn < (int)sizeof(vtb)) ? vn : (int)sizeof(vtb) - 1));
+    }
+}
+
 /* 摘掉 (callback,p) 对应的定时器；返回是否摘掉了 */
 static bool timer_remove(void (*callback)(void *p), void *p)
 {
@@ -122,6 +163,7 @@ static bool timer_remove(void (*callback)(void *p), void *p)
 static nserror vimtu_misc_schedule(int t, void (*callback)(void *p), void *p)
 {
     struct vimtu_timer *nt;
+    bool dumped;
 
     if (callback == NULL) {
         return NSERROR_BAD_PARAMETER;
@@ -130,10 +172,19 @@ static nserror vimtu_misc_schedule(int t, void (*callback)(void *p), void *p)
     /* 同 (callback,p) 只允许一份挂着的：先摘再挂（NetSurf 的契约：
      * "Additional calls with the same callback and user parameter will reset
      *  the callback time"） */
-    (void)timer_remove(callback, p);
+    dumped = timer_remove(callback, p);
 
     if (t < 0) {
+        /* ★ 语义缺口（交接单 §2.3）：摘不到也返回 NSERROR_OK —— 上游
+         *   html.c:1214 的 cancel_dom_to_box() 因此把"取消成功"当真。
+         *   这里只记录事实（hit=0 就是假象），不改契约。 */
+        vimtu_sched_log("cancel", -1, callback, p, dumped ? 1 : 0);
         return NSERROR_OK;               /* 负值 = 取消 */
+    }
+
+    if (dumped) {
+        /* 这条就是头号嫌疑的证据：谁的续跑被当成"同键的另一项"摘掉了 */
+        vimtu_sched_log("dedup", t, callback, p, 1);
     }
 
     nt = (struct vimtu_timer *)calloc(1, sizeof(*nt));
@@ -148,6 +199,7 @@ static nserror vimtu_misc_schedule(int t, void (*callback)(void *p), void *p)
      * 这样回调里再 schedule/取消 都不会踩到正在遍历的链表 */
     nt->next = g_timers;
     g_timers = nt;
+    vimtu_sched_log("add", t, callback, p, 0);
     return NSERROR_OK;
 }
 
@@ -177,6 +229,7 @@ int vimtu_schedule_run(void)
     /* ② 逐个执行（执行期间链表已经独立） */
     while (run != NULL) {
         next = run->next;
+        vimtu_sched_log("fire", 0, run->callback, run->p, 0);
         run->callback(run->p);
         g_sched_runs++;
         free(run);

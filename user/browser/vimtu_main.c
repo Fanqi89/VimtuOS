@@ -1403,6 +1403,10 @@ static int vimtu_main(int argc, char **argv, char **envp)
         nserror jberr = vimtu_js_bridge_init(start_url);
         vimtu_log("[BROWSER] js bridge init rc=%d\n", (int) jberr);
     }
+    /* ★ v0.14.2 诊断：调度器记账（[SCHED] add/dedup/cancel/fire）。
+     * 为什么要在启动时交给它 URL：这条链的证据是"谁的续跑被按 (cb,p) 去重摘掉"，
+     * 只有在带 sched=1 的那次开机才需要，产品环境一个字节都不打。 */
+    vimtu_sched_set_verbose(start_url);
     /* ★ v0.12.15：取页并发压到 4 / 单主机 2。
      *   现场：真实页面的图片（ts1.tc.mm.bing.net）拿得到 200，但正文永远收不完
      *   —— 本系统是自研 socket 栈 + 轮询式网卡（没有收包中断），十几路 TLS 同时挂着时

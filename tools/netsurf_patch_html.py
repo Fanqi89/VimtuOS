@@ -450,13 +450,17 @@ def build_patches(path, which="dom"):
              "before": H5A_BEFORE, "after": H5A_AFTER},
             {"id": "hunk 5b html.c html_close 打点", "path": path,
              "before": H5B_BEFORE, "after": H5B_AFTER},
-            # hunk 6（重建盒树）两版都失败，按纪律停用、常量与原因保留：
-            #   v1（原地释放+重建，无闸门）：解析期就重建 → done 永不到、整页空白。
-            #   v2（bctx/layout 复位 + 有界重试 + 完成回调重排）：rebuild 起来了，但
-            #      [BROWSER] tick 归零、只剩 talloc 4K mmap/munmap，done 依旧不到。
-            #   下一轮改「影子 content」：新 bctx 建好再交换，失败保留旧树。
-            # {"id": "hunk 6 html.c DOM 变更后重建盒树（v2 带闸门）", "path": path,
-            #  "before": H6_BEFORE, "after": H6_AFTER},
+            {"id": "hunk 8 html.c 第二趟盒树转换机制（诊断，URL 门控）", "path": path,
+             "before": H8A_BEFORE, "after": H8A_AFTER},
+            {"id": "hunk 8b html.c 第一趟转换收尾挂诊断重建", "path": path,
+             "before": H8B_BEFORE, "after": H8B_AFTER},
+            # hunk 6（重建盒树 v1/v2/v3）三次实机全失败，按纪律停用：
+            #   v1（原地释放+重建）：解析期就重建 → done 永不到、整页空白。
+            #   v2（bctx/layout 复位 + 有界重试）：rebuild 起来了，done 依旧不到。
+            #   v3（影子 content：新 bctx 建好再交换）：done 依旧不到。
+            #   ⇒ 机制改由 hunk 8（新 bctx + 旧树留活 + 失败回滚）+ 前端 [SCHED]
+            #     记账接管；影子副本的常量本身未入库（third_party 被 .gitignore
+            #     忽略，源码随回退丢失），本轮不重造影子。
         ]
     return [
         {"id": "hunk 1 dom_event.c 补 include", "path": path,
@@ -525,6 +529,245 @@ H5B_AFTER = (
     "\t\t(void) write(1, vtb, sizeof(vtb) - 1);\n"
     "\t}\n"
     "\thtmlc->bw = NULL;\n"
+)
+
+# ---------------------------------------------------------------------------
+# hunk 8 · html.c：第二趟盒树转换（诊断，URL 门控）
+# ---------------------------------------------------------------------------
+# 现场（v0.14.2 第六轮）：JS 改完 DOM 之后 box->style 是建树时算好的、永不重算，
+# html_reformat() 只做几何 ⇒ 屏幕上永远不变（M1-2 = 0 px）。
+# 前三次尝试（v1 原地释放+重建 / v2 bctx 复位+有界重试 / v3 影子 content）全部
+# 「done 永不到」。交接单钉死的头号嫌疑：dom_to_box 的续跑定时器以
+# (convert_xml_to_box, ctx) 为键，而前端 vimtu_misc_schedule() 按 (cb,p) 去重、
+# 入队前先 timer_remove() 同键项 —— ctx 地址一旦被复用，第二趟的起跑就会把
+# 第一趟还挂着的续跑静默摘掉，于是它停在「每批 ≤10 个节点」、done 永不到。
+# 于是本轮把三件事分开做：
+#   ① box_construct.c 的 ctx 环形退役（hunk 7f，**默认关**，retire=1 才开）——
+#      实机两次开机已排除该假设，保留开关只为下一轮复跑 A/B；
+#   ② 本 hunk：一趟可观察、可回滚的第二趟转换（每跳一行串口）；
+#   ③ 前端 [SCHED] 记账（user/browser/vimtu_table.c，URL sched=1 才打）。
+# 门控：?box2=once[&box2ms=<ms>][&box2f=1]；不带 box2= ⇒ 一条都不装。
+H8A_BEFORE = (
+    "static void html_box_convert_done(html_content *c, bool success)\n"
+    "{\n"
+    "\tnserror err;\n"
+)
+
+H8A_AFTER = "\n".join([
+    "/* ===== vimtu-patch hunk 8：第二趟盒树转换（诊断，URL 门控） =====",
+    " * 背景：NetSurf 的布局是静态的（html_finish_conversion 开头显式拒绝动态文档），",
+    " * 于是 JS 改完 DOM 屏上永远不变（M1-2）。这里打通「重建盒树 → 重排 → 上屏」，",
+    " * 并把每一跳打到串口；判据只认这几行：",
+    " *   [HTML] box2 armed ms=<n> forcefail=<0|1>",
+    " *   [HTML] box2 start n=<k> ret=<r> old_bctx=<p> new_bctx=<p>",
+    " *   [HTML] box2 done ok=<0|1> n=<k> layout=<p>",
+    " *   [HTML] box2 rollback layout=<p> new_bctx_kept=<p>",
+    " *   [HTML] box2 reformat via=bw|local",
+    " *   [HTML] box2 giveup …",
+    " * 门控：?box2=once[&box2ms=<ms>][&box2f=1][&retire=1]",
+    " *   不带 box2= ⇒ 一条都不装（产品行为与上游逐字节一致）。",
+    " *   box2f=1  ⇒ 强制失败，做「失败必须回滚、页面不许白」的反向对照。",
+    " *   retire=1 ⇒ 打开 box_construct.c 的 ctx 环形退役（默认关；该假设已被实机排除，",
+    " *              开关留着只为下一轮复跑 A/B：见 box_construct.c hunk 7f 的证据块）。",
+    " */",
+    "#include <stdarg.h>",
+    "#include \"utils/nsurl.h\"",
+    "",
+    "static void html_reformat(struct content *c, int width, int height);",
+    "",
+    "static unsigned vimtu_box2_n;",
+    "static bool vimtu_box2_armed;",
+    "static bool vimtu_box2_forcefail;",
+    "static struct box *vimtu_box2_old_layout;",
+    "static int *vimtu_box2_old_bctx;",
+    "",
+    "static void vimtu_box2_log(const char *fmt, ...)",
+    "{",
+    "\tchar vtb[192];",
+    "\tva_list ap;",
+    "\tint vn;",
+    "",
+    "\tva_start(ap, fmt);",
+    "\tvn = vsnprintf(vtb, sizeof(vtb), fmt, ap);",
+    "\tva_end(ap);",
+    "\tif (vn > 0) {",
+    "\t\t(void) write(1, vtb,",
+    "\t\t\t(size_t) ((vn < (int) sizeof(vtb)) ? vn : (int) sizeof(vtb) - 1));",
+    "\t}",
+    "}",
+    "",
+    "static const char *vimtu_box2_url(html_content *c)",
+    "{",
+    "\tif (c->base_url == NULL)",
+    "\t\treturn NULL;",
+    "\treturn nsurl_access(c->base_url);",
+    "}",
+    "",
+    "static bool vimtu_box2_wanted(html_content *c)",
+    "{",
+    "\tconst char *u = vimtu_box2_url(c);",
+    "",
+    "\treturn (u != NULL) && (strstr(u, \"box2=\") != NULL);",
+    "}",
+    "",
+    "static unsigned vimtu_box2_delay(html_content *c)",
+    "{",
+    "\tconst char *u = vimtu_box2_url(c);",
+    "\tconst char *p;",
+    "\tint ms = 0;",
+    "",
+    "\tif (u == NULL)",
+    "\t\treturn 1200u;",
+    "\tp = strstr(u, \"box2ms=\");",
+    "\tif (p == NULL)",
+    "\t\treturn 1200u;",
+    "\tp += 7;",
+    "\twhile ((*p >= '0') && (*p <= '9')) {",
+    "\t\tms = ms * 10 + (int) (*p - '0');",
+    "\t\tif (ms > 30000)",
+    "\t\t\treturn 30000u;",
+    "\t\tp++;",
+    "\t}",
+    "\treturn (ms > 0) ? (unsigned) ms : 1200u;",
+    "}",
+    "",
+    "static void vimtu_box2_done(html_content *c, bool success);",
+    "static void vimtu_box2_go(void *p);",
+    "",
+    "/* 第一趟转换完成时由 html_box_convert_done() 调用（门控不过就什么都不做） */",
+    "static void vimtu_box2_arm(html_content *c)",
+    "{",
+    "\tconst char *u;",
+    "\tunsigned ms;",
+    "",
+    "\tif (vimtu_box2_armed || (vimtu_box2_wanted(c) == false))",
+    "\t\treturn;",
+    "",
+    "\tvimtu_box2_armed = true;",
+    "\tu = vimtu_box2_url(c);",
+    "\tif ((u != NULL) && (strstr(u, \"box2f=1\") != NULL))",
+    "\t\tvimtu_box2_forcefail = true;",
+    "",
+    "\tms = vimtu_box2_delay(c);",
+    "\tvimtu_box2_log(\"[HTML] box2 armed ms=%u forcefail=%d\\n\",",
+    "\t\t       ms, vimtu_box2_forcefail ? 1 : 0);",
+    "\t(void) guit->misc->schedule((int) ms, vimtu_box2_go, c);",
+    "}",
+    "",
+    "static void vimtu_box2_go(void *p)",
+    "{",
+    "\thtml_content *c = p;",
+    "\tdom_node *html = NULL;",
+    "\tdom_exception exc;",
+    "\tnserror err;",
+    "\tint *newbctx;",
+    "",
+    "\tif ((c->aborted) || (c->document == NULL) || (c->layout == NULL)) {",
+    "\t\tvimtu_box2_log(\"[HTML] box2 giveup aborted=%d dom=%d layout=%d\\n\",",
+    "\t\t\t       c->aborted ? 1 : 0,",
+    "\t\t\t       (c->document != NULL) ? 1 : 0,",
+    "\t\t\t       (c->layout != NULL) ? 1 : 0);",
+    "\t\treturn;",
+    "\t}",
+    "",
+    "\texc = dom_document_get_document_element(c->document, (void *) &html);",
+    "\tif ((exc != DOM_NO_ERR) || (html == NULL)) {",
+    "\t\tvimtu_box2_log(\"[HTML] box2 giveup dom exc=%d\\n\", (int) exc);",
+    "\t\treturn;",
+    "\t}",
+    "",
+    "\t/* 新 bctx：旧树的内存留在旧 bctx 里（既不复用也不释放），",
+    "\t * 失败时把 layout/bctx 一起换回去 ⇒ 回滚无损。",
+    "\t * ★ 直接复用旧 bctx 是 v1 的崩因（talloc 上下文先被 free 又被用）。 */",
+    "\tnewbctx = talloc_zero(0, int);",
+    "\tif (newbctx == NULL) {",
+    "\t\tvimtu_box2_log(\"[HTML] box2 giveup nomem\\n\");",
+    "\t\tdom_node_unref(html);",
+    "\t\treturn;",
+    "\t}",
+    "\tvimtu_box2_old_bctx = c->bctx;",
+    "\tvimtu_box2_old_layout = c->layout;",
+    "\tc->bctx = newbctx;",
+    "",
+    "\tvimtu_box2_n++;",
+    "\terr = dom_to_box(html, c, vimtu_box2_done, &c->box_conversion_context);",
+    "\tvimtu_box2_log(\"[HTML] box2 start n=%u ret=%d old_bctx=%p new_bctx=%p\\n\",",
+    "\t\t       vimtu_box2_n, (int) err,",
+    "\t\t       (void *) vimtu_box2_old_bctx, (void *) newbctx);",
+    "\tif (err != NSERROR_OK) {",
+    "\t\tc->bctx = vimtu_box2_old_bctx;",
+    "\t\tvimtu_box2_old_bctx = NULL;",
+    "\t\tvimtu_box2_old_layout = NULL;",
+    "\t}",
+    "\tdom_node_unref(html);",
+    "}",
+    "",
+    "static void vimtu_box2_done(html_content *c, bool success)",
+    "{",
+    "\tint *newbctx = c->bctx;",
+    "",
+    "\tc->box_conversion_context = NULL;",
+    "",
+    "\tif (success && vimtu_box2_forcefail) {",
+    "\t\tvimtu_box2_log(\"[HTML] box2 forcefail\\n\");",
+    "\t\tsuccess = false;",
+    "\t}",
+    "",
+    "\tvimtu_box2_log(\"[HTML] box2 done ok=%d n=%u layout=%p\\n\",",
+    "\t\t       success ? 1 : 0, vimtu_box2_n, (void *) c->layout);",
+    "",
+    "\tif (success == false) {",
+    "\t\t/* 回滚：旧树与旧 bctx 都还在 → 页面按原样继续画（不许白） */",
+    "\t\tif (vimtu_box2_old_layout != NULL)",
+    "\t\t\tc->layout = vimtu_box2_old_layout;",
+    "\t\tif (vimtu_box2_old_bctx != NULL)",
+    "\t\t\tc->bctx = vimtu_box2_old_bctx;",
+    "\t\tvimtu_box2_log(\"[HTML] box2 rollback layout=%p new_bctx_kept=%p\\n\",",
+    "\t\t\t       (void *) c->layout, (void *) newbctx);",
+    "\t\tvimtu_box2_old_layout = NULL;",
+    "\t\tvimtu_box2_old_bctx = NULL;",
+    "\t\treturn;",
+    "\t}",
+    "",
+    "\tvimtu_box2_old_layout = NULL;",
+    "\tvimtu_box2_old_bctx = NULL;",
+    "",
+    "\t/* 重建之后必须重排一次：box_construct 只建树，几何是 layout_document 算的。",
+    "\t * 走 browser_window_schedule_reformat() 才拿得到浏览器真实视口尺寸。 */",
+    "\tif ((c->bw != NULL) &&",
+    "\t    (browser_window_schedule_reformat(c->bw) == NSERROR_OK)) {",
+    "\t\tvimtu_box2_log(\"[HTML] box2 reformat via=bw\\n\");",
+    "\t} else {",
+    "\t\thtml_reformat(&c->base, c->base.width, c->base.height);",
+    "\t\tvimtu_box2_log(\"[HTML] box2 reformat via=local w=%d h=%d\\n\",",
+    "\t\t\t       c->base.width, c->base.height);",
+    "\t}",
+    "}",
+    "",
+    "static void html_box_convert_done(html_content *c, bool success)",
+    "{",
+    "\t/* vimtu-patch hunk 8 标记行：让 before 在 after 里不再出现（幂等自检要求） */",
+    "\tnserror err;",
+]) + "\n"
+
+# 8b：第一趟转换收尾处挂上诊断重建（只有 URL 带 box2= 才会真的挂）
+H8B_BEFORE = (
+    "\tcontent_set_ready(&c->base);\n"
+    "\n"
+    "\thtml_proceed_to_done(c);\n"
+    "\n"
+    "\tdom_node_unref(html);\n"
+)
+
+H8B_AFTER = (
+    "\tcontent_set_ready(&c->base);\n"
+    "\n"
+    "\thtml_proceed_to_done(c);\n"
+    "\n"
+    "\t/* vimtu-patch hunk 8：第一趟转换完成 ⇒ 若 URL 门控开着，挂一趟诊断重建 */\n"
+    "\tvimtu_box2_arm(c);\n"
+    "\n"
+    "\tdom_node_unref(html);\n"
 )
 
 

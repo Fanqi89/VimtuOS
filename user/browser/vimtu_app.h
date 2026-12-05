@@ -161,6 +161,8 @@ void vimtu_window_mark_dirty(void);        /* 核心 invalidate -> 本帧结束�
 int vimtu_schedule_run(void);              /* 跑一轮到期回调；返回距下一到期 ms（-1 = 无） */
 unsigned vimtu_schedule_pending(void);     /* 诊断：还挂着的定时器个数 */
 unsigned vimtu_schedule_runs(void);        /* 诊断：累计执行过的回调数 */
+/* 诊断：URL 带 sched=1 才打 [SCHED] 记账（不加参数 = 一个字节都不打） */
+void vimtu_sched_set_verbose(const char *url);
 void vimtu_window_back(void);
 void vimtu_window_forward(void);
 void vimtu_window_reload(void);
