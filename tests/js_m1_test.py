@@ -145,21 +145,38 @@ setTimeout(function () {
   var el = null;
   try { el = document.getElementById('L2'); } catch (e0) { el = null; }
   var b4 = el ? String(el.className) : 'NOEL';
-  try { if (el) { el.classList.add('ok2'); } } catch (e1) {}
-  var af = el ? String(el.className) : 'NOEL';
-  try { __vimtu_log('log', 'late before=' + b4 + ' after=' + af); } catch (e2) {}
-}, 1500);
+  /* ★ 不用 classList.add：实测「classList 改完之后 libcss 侧的类名不刷新」是另一个
+   * 独立缺陷（/m1a 的 s1/s2 因此永远灰，见交接单 §5）。这里改成写内联 style，
+   * 仍然是一次真实的、上屏之后发生的 DOM 变更，用来判「重建 → 重排 → 重绘」这条链。 */
+  var sb = el ? String(el.getAttribute('style')) : 'NOEL';
+  try { if (el) { el.setAttribute('style', 'left:10px;top:70px;background:#00cc00'); } } catch (e1) {}
+  var af = el ? String(el.getAttribute('style')) : 'NOEL';
+  try { __vimtu_log('log', 'late before=[' + b4 + '] style_before=[' + sb + '] style_after=[' + af + ']'); } catch (e2) {}
+}, 4000);
 </script>"""
 
 # --- 页 m1css：**零 JS** 的静态 class —— 只问"CSS 规则本身生效吗" ---------------
 # 为什么要这一页：/m1a 的 M1-2 里 `.ok2` 一直不出色，而 `.ok1` 出。
 # 两者差别只有"类是在解析期加的还是在定时器里加的"。这一页把类直接写死在 HTML 上，
 # 于是：C2 绿 ⇒ 规则没问题、锅在 JS/属性路径；C2 灰 ⇒ 规则/匹配本身有问题。
+# 零 JS 静态 class 页。三块只差 class，位置固定：sw / sw ok1 / sw ok2。
+# 判据（见 case_css_probe）：ok2 那块必须画成 #00CC00；反向对照页（规则删掉）必须还灰。
+M1CSS_BODY = ("""<div id="C1" class="sw" style="left:10px;top:10px"></div>
+<div id="C2" class="sw ok1" style="left:10px;top:70px"></div>
+<div id="C3" class="sw ok2" style="left:10px;top:130px"></div>""")
+
 M1CSS = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1css</title><style>%s</style></head><body>
-<div id="C1" class="sw" style="left:10px;top:10px"></div>
-<div id="C2" class="sw ok2" style="left:10px;top:70px"></div>
-<div id="C3" class="sw ok5" style="left:10px;top:130px"></div>
-</body></html>""" % (CSS,)).encode("utf-8")
+%s
+</body></html>""" % (CSS, M1CSS_BODY)).encode("utf-8")
+
+# 反向对照：把 .ok1/.ok2 这些"类规则"整条删掉（只留 .sw），三块必须都还是灰。
+CSS_NO_CLASS_RULES = re.sub(r"\.ok\d\{[^}]*\}", "", CSS)
+assert ".ok1" not in CSS_NO_CLASS_RULES and ".ok2" not in CSS_NO_CLASS_RULES, "反向对照样式没删干净"
+assert ".sw{" in CSS_NO_CLASS_RULES, "反向对照把 .sw 也删了"
+
+M1CSS0 = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1css0</title><style>%s</style></head><body>
+%s
+</body></html>""" % (CSS_NO_CLASS_RULES, M1CSS_BODY)).encode("utf-8")
 
 M1LATE = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1late</title><style>%s</style></head><body>
 <div id="L1" class="sw" style="left:10px;top:10px"></div>
@@ -219,6 +236,7 @@ PAGES = {
     "/m1ctrl": (M1CTRL, "text/html; charset=utf-8"),
     "/m1late": (M1LATE, "text/html; charset=utf-8"),
     "/m1css": (M1CSS, "text/html; charset=utf-8"),
+    "/m1css0": (M1CSS0, "text/html; charset=utf-8"),
     "/dyn.js": (DYN_JS, "text/javascript"),
 }
 
@@ -448,60 +466,192 @@ def case_ctrl(base, tmp_root, q=""):
 
 
 def case_late(base, tmp_root, q=""):
-    """late 页：1500 ms 之后才改 DOM —— 一定晚于第一趟盒树转换。
+    """判据③：**上屏之后**改 DOM → 重建盒树 → 重排 → 重绘，像素上真的变了。
 
-    为什么需要它：/m1a 的 setTimeout(300ms) 实测**早于**第一趟转换
-    （串口顺序：`[JS] timer fire` → `m12 …` → `[BOX] start run=1`），
-    所以它的 class 变更一开始就在第一棵树里，重建对它只能是"同一份 DOM 再建一遍"，
-    像素上不可能有差别 —— 拿它判"重建能不能重绘"是判据本身错位。
-    这一页把变更推到 1500 ms，配合 `?box2=once&box2ms=2500` 才是
-    "上屏 → 改 DOM → 重建盒树 → 重排 → 重绘" 的完整链路；
-    不带 `box2` 时必须全 0（反向对照）。
+    为什么需要独立一页：`/m1a` 的 setTimeout(300ms) 实测**早于**第一趟盒树转换
+    （串口顺序 `[JS] timer fire` → `m12 …` → `[BOX] start run=1`），
+    所以它的变更一开始就在第一棵树里，重建对它是空操作、像素不可能有差别。
+
+    本页把变更推到 1500 ms，并配 `?box2=once&box2ms=2500`。
+    判据分两段，都必须成立：
+      A. **时序**：`[BOX] done run=1` < `late style_after=` < `[HTML] box2 start n=1`
+         < `[BOX] done run=2` < `[HTML] box2 reformat`（逐条比对日志出现次序）；
+      B. **像素**：L2 那块（doc 10,70）实测必须是 00CC00，且整屏 #00CC00 ≥ 门限。
+    反向对照：同一页不带 `box2` ⇒ L2 必须还是灰 DDDDDD。
     """
     print("\n[case] late  %s/m1late%s（1500ms 后改 DOM）" % (base, q))
     ctx = boot(base + "/m1late" + q, "L", tmp_root)
     try:
         if not ctx["ok"]:
             return None
-        time.sleep(8)          # 覆盖 1500ms 改 DOM + box2ms=2500 重建 + 重绘
+        # 等到出现绿色（或超时）—— 首绘在进程启动 6.7 s 之后，固定 sleep 不可靠
+        t0 = time.time()
+        got_plot = False
+        while time.time() - t0 < 45:
+            if re.search(r"\[PLOT\] rect .*c=00CC00", ctx["vm"].log()):
+                got_plot = True
+                break
+            time.sleep(1.5)
+        time.sleep(1.5)
+        bt.mouse_goto(ctx["mon"], 500, 300)
+        time.sleep(1.0)
+
+        log = ctx["vm"].log()
+        def idx(pat):
+            m = re.search(pat, log)
+            return m.start() if m else None
+        seq = {
+            "done_run1": idx(r"\[BOX\] done run=1"),
+            "late_mut": idx(r"\[JS\] console lvl=log msg=late .*style_after="),
+            "box2_start": idx(r"\[HTML\] box2 start n=1"),
+            "done_run2": idx(r"\[BOX\] done run=2"),
+            "reformat": idx(r"\[HTML\] box2 reformat"),
+        }
+        print("  [seq] %r" % (seq,))
+        order = [k for k, v in sorted(seq.items(), key=lambda kv: (kv[1] is None, kv[1] or 0))]
+        print("  [seq] 日志出现次序 = %s" % (order,))
+
+        pr = last_page_rect(ctx["vm"])
+        plates = plot_colors(ctx["vm"])
+        print("  [plot] %s" % [(x, y, c) for (x, y, _x1, _y1, c) in plates])
         p = os.path.join(ctx["tmp"], "m1late.ppm")
         got = shot(ctx["mon"], p)
+        keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_late.ppm")
+        if got:
+            shutil.copyfile(p, keep)
+        print("  [shot] %s page_rect=%s" % (keep, pr))
+
         counts = {}
         if got:
-            keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_late.ppm")
-            shutil.copyfile(p, keep)
             counts["M1-LATE"] = count_color(p, (0, 204, 0))
-            counts["M1-LATE-GREY"] = count_color(p, (221, 221, 221))
-            print("  [shot] %s" % keep)
-            print("  [ink] %s" % counts)
+            l2 = None
+            if pr:
+                l2, _n = block_color(keep, pr, 10, 70)
+            print("  [ink] 整屏00CC00=%d  L2-block=%s  page_rect=%s"
+                  % (counts["M1-LATE"], l2, pr))
+            counts["L2"] = l2
         ctx["counts"] = counts
+        ctx["seq"] = seq
         return ctx
     finally:
         finish(ctx, "L")
 
 
+def block_color(ppm_path, rect, dx, dy, dw=100, dh=50):
+    """按 page_rect + 文档偏移量出某一块的**主色**（块是纯色填充，取众数即可）。"""
+    from PIL import Image
+    from collections import Counter
+    x0, y0, _w, _h = rect
+    im = Image.open(ppm_path).convert("RGB")
+    px = im.load()
+    W, H = im.size
+    c = Counter()
+    for y in range(y0 + dy, y0 + dy + dh, 2):
+        for x in range(x0 + dx, x0 + dx + dw, 2):
+            if 0 <= x < W and 0 <= y < H:
+                c[px[x, y]] += 1
+    if not c:
+        return None, 0
+    top, n = c.most_common(1)[0]
+    return top, n
+
+
+def plot_colors(vm):
+    """读绘制器自己打的 [PLOT] rect … c=RRGGBB（比截图精确，且不受合成影响）。"""
+    out = []
+    for m in re.finditer(r"\[PLOT\] rect n=(\d+) (-?\d+),(-?\d+)\.\.(-?\d+),(-?\d+) fill=(\d+) c=([0-9A-Fa-f]{6})",
+                         vm.log()):
+        out.append((int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)),
+                    m.group(7).upper()))
+    return out
+
+
+def wait_painted(vm, timeout=45):
+    """等到绘制器真的画出一块**非白**的矩形（或超时），返回该帧的 [PLOT] 条数。
+
+    为什么要等：`[BROWSER] load stage=firstpaint ms=6712` —— 实测首绘在进程启动 6.7 s 后，
+    比 boot() 返回（等的是 [VIMTU] fin）晚得多。固定 sleep 会在"还没画"的帧上截图。
+    """
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        txt = vm.log()
+        if re.search(r"\[PLOT\] rect .*c=(?!FFFFFF)[0-9A-Fa-f]{6}", txt):
+            return len(re.findall(r"\[PLOT\] rect n=", txt))
+        time.sleep(1.5)
+    return len(re.findall(r"\[PLOT\] rect n=", vm.log()))
+
+
+def last_page_rect(vm):
+    """整份日志里最后一条**合法**的 [BROWSER] page rect。
+
+    为什么不用 page_rect()：它是"从调用时刻起往后找"，而合法行常常在调用之前就打过了
+    （鼠标先移进窗口就会触发一次）—— 之前两次测量都栽在这里，取到 x0=-1 或 None，
+    量的其实是桌面。
+    """
+    rect = None
+    for m in re.finditer(r"\[BROWSER\] page rect x0=(-?\d+) y0=(-?\d+) w=(\d+) h=(\d+)",
+                         vm.log()):
+        g = [int(m.group(i)) for i in range(1, 5)]
+        if g[0] >= 0 and g[1] >= 0 and g[2] > 0 and g[3] > 0:
+            rect = tuple(g)
+    return rect
+
+
 def case_css_probe(base, tmp_root):
-    """纯诊断：零 JS 的静态 class 页，打印三种颜色的像素数。不做 PASS/FAIL。"""
-    print("\n[case] css   %s/m1css（零 JS 静态 class）" % base)
-    ctx = boot(base + "/m1css", "X", tmp_root)
-    try:
-        if not ctx["ok"]:
-            return
-        time.sleep(3)
-        p = os.path.join(ctx["tmp"], "m1css.ppm")
-        if not shot(ctx["mon"], p):
-            print("  [css] 截图失败")
-            return
-        keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_css.ppm")
-        shutil.copyfile(p, keep)
-        print("  [shot] %s" % keep)
-        print("  [css] ok1红=%d ok2绿=%d ok5橙=%d 灰=%d"
-              % (count_color(p, (255, 0, 0)),
-                 count_color(p, (0, 204, 0)),
-                 count_color(p, (255, 128, 0)),
-                 count_color(p, (221, 221, 221))))
-    finally:
-        finish(ctx, "X")
+    """判据：零 JS 静态 class 必须上色；删掉规则必须还灰。
+
+    两道证据：① 绘制器的 [PLOT] rect c=RRGGBB（精确、不受合成影响）；
+              ② 截图逐块取主色（必须先等到首绘、并把指针移进窗口）。
+    """
+    ok = True
+    for url, tag in ((base + "/m1css", "P"), (base + "/m1css0", "Q")):
+        print("\n[case] css   %s（%s）"
+              % (url, "静态 class 应上色 00CC00" if tag == "P" else "反向对照：规则删掉应全灰"))
+        ctx = boot(url, tag, tmp_root)
+        try:
+            if not ctx["ok"]:
+                ok &= check("css %s 页面加载" % tag, False, "boot 失败")
+                continue
+            nr = wait_painted(ctx["vm"])
+            print("  [wait] 等到非白 PLOT 块，共 %d 条 [PLOT] rect" % nr)
+            bt.mouse_goto(ctx["mon"], 500, 300)
+            time.sleep(1.5)
+            pr = last_page_rect(ctx["vm"])
+            plates = plot_colors(ctx["vm"])
+            print("  [plot] %s" % [(x, y, c) for (x, y, _x1, _y1, c) in plates])
+            p = os.path.join(ctx["tmp"], "css%s.ppm" % tag)
+            got = shot(ctx["mon"], p)
+            keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_css%s.ppm" % tag)
+            if got:
+                shutil.copyfile(p, keep)
+            print("  [shot] %s page_rect=%s" % (keep, pr))
+            if got and pr and block_color(keep, pr, 10, 130)[0] == (255, 255, 255):
+                time.sleep(3.5)
+                if shot(ctx["mon"], p):
+                    shutil.copyfile(p, keep)
+                    print("  [shot] retry（首帧全白）")
+
+            h = []
+            for name, dy in (("C1", 10), ("C2", 70), ("C3", 130)):
+                c = block_color(keep, pr, 10, dy)[0] if (got and pr) else None
+                h.append(None if c is None else "%02X%02X%02X" % c)
+                print("    %s doc_y=%-4d 主色=%r" % (name, dy, h[-1]))
+
+            if tag == "P":
+                ok &= check("css 静态页 C1(sw) 是灰 DDDDDD", h[0] == "DDDDDD",
+                            "实测 %r（plot=%r）" % (h[0], [x[4] for x in plates]))
+                ok &= check("css 静态页 C3(sw ok2) **上色 00CC00**", h[2] == "00CC00",
+                            "实测 %r（plot=%r）" % (h[2], [x[4] for x in plates]))
+                print("  [note] C2(sw ok1) 实测 %r，CSS 声明 FF0000 —— 若为 0000FF 说明"
+                      "填充色 R/B 互换了（独立缺陷，见交接单）" % (h[1],))
+            else:
+                ok &= check("css 反向对照：C3(sw ok2) 规则删掉后**必须还灰**", h[2] == "DDDDDD",
+                            "实测 %r（plot=%r）" % (h[2], [x[4] for x in plates]))
+                ok &= check("css 反向对照：三块都灰", len(set(h)) == 1 and h[0] == "DDDDDD",
+                            "实测 %r" % (h,))
+        finally:
+            finish(ctx, tag)
+    return ok
 
 
 def main():
@@ -537,7 +687,9 @@ def main():
         d = case_late(base, tmp_root, q) if want == "late" else None
         if want == "css":
             case_css_probe(base, tmp_root)
-            return 0
+            npass = sum(1 for _, o, _ in RESULTS if o)
+            print("\njs_m1_test: %d/%d PASS" % (npass, len(RESULTS)))
+            return 0 if npass == len(RESULTS) and RESULTS else 1
 
         if a and a.get("counts"):
             for fid, desc, rgb, page, _r in FEATURES:
@@ -558,12 +710,25 @@ def main():
             bad = {k: v for k, v in c["counts"].items() if v >= INK_MIN}
             check("M1-CTRL 反向对照：删掉 <script> 后 7 种颜色一个都不许出现",
                   not bad, "出现= %r" % (bad,) if bad else "全部 0/极少")
-        if d and d.get("counts"):
-            nlate = d["counts"].get("M1-LATE", 0)
-            check("M1-LATE 上屏后改 class → 重建盒树 → 真的重绘（像素判据）",
-                  nlate >= INK_MIN,
-                  "(0,204,0) 像素=%d 门限=%d（**不带 box2 时必须为 0** = 反向对照）"
-                  % (nlate, INK_MIN))
+        if d:
+            seq = d.get("seq") or {}
+            want_order = ["done_run1", "late_mut", "box2_start", "done_run2", "reformat"]
+            have = [k for k, v in sorted(seq.items(), key=lambda kv: (kv[1] is None, kv[1] or 0))]
+            if "box2=" in (q or ""):
+                check("M1-LATE-A 时序：DOM 变更晚于第一趟转换，且重建在其后",
+                      have == want_order,
+                      "期望次序 %r，实测 %r（seq=%r）" % (want_order, have, seq))
+                nlate = (d.get("counts") or {}).get("M1-LATE", 0)
+                l2 = (d.get("counts") or {}).get("L2")
+                check("M1-LATE-B 重建后 L2 那块真的变成 00CC00（像素）",
+                      (l2 is not None and "%02X%02X%02X" % l2 == "00CC00" and nlate >= INK_MIN),
+                      "L2 主色=%r 整屏00CC00=%d 门限=%d"
+                      % (l2, nlate, INK_MIN))
+            else:
+                l2 = (d.get("counts") or {}).get("L2")
+                check("M1-LATE 反向对照：不带 box2 时 L2 必须还是灰 DDDDDD",
+                      (l2 is not None and "%02X%02X%02X" % l2 == "DDDDDD"),
+                      "L2 主色=%r" % (l2,))
         elif want == "late":
             check("M1-LATE", False, "没有拿到截图或页面没加载")
 
