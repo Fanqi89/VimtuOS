@@ -157,3 +157,21 @@ tests/js_m1_test.py              m1a 定时器回调改成可观测（__vimtu_lo
 `bctx`/`layout`/`select_ctx`），在副本上跑 `dom_to_box`；成功后只交换这三个字段，
 失败则整份丢弃、旧树原封不动（勘察已确认 `box_construct` 只从 `htmlc` 取
 `select_ctx`/`media`/`unit_len_ctx`，所以副本可行）。
+
+## §9 影子 content（hunk 6 v3）实机三步判据结果
+
+实现：`html_content` 浅拷贝 → 副本上 `dom_to_box`（独立 bctx/select_ctx，parser/jsthread 置 NULL）
+→ 成功才交换 `bctx`/`layout`/`select_ctx` 并发 reformat；失败 `talloc_free` + `css_select_ctx_destroy`
++ `free`，本体一个字节不动。故意失败开关：URL 带 `htmlfail`（`js_m1 --extra-q htmlfail=1`）。
+
+| 判据 | 结果 | 实机证据 |
+|---|---|---|
+| 1 故意失败 | **PASS** | `shadow wait n=1..3` → `shadow forcefail` → `shadow done ok=0` → `shadow dropped`；M1-1 = **1081 px**、`[BROWSER] tick` 12 条、页面不白、无残留 |
+| 2 成功路径 | **FAIL** | `shadow start` 之后 **没有** `shadow done`，`[BROWSER] tick` 掉到 4 —— 副本上的 `dom_to_box` 依然不回 |
+| 3 回归 | 未执行 | 判据 2 未绿，按序停 |
+
+结论：影子方案解决了"失败可回退"（判据 1 达成，这是 v1/v2 都没有的能力），但
+**副本上的第二次盒树转换在实机上仍然不收敛**，和 v2 同一症状。下一步应抓
+`box_construct.c` 的续跑（它每 10 个元素 `guit->misc->schedule(0, convert_xml_to_box, ctx)`
+一次，返回值被丢弃）——很可能第二次转换所需的某个 `content` 侧状态在副本上是空的。
+镜像已回退到 hunk6 停用状态并复跑确认 M1-1 = 1081 px。

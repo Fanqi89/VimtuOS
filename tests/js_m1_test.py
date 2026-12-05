@@ -419,6 +419,8 @@ def main():
     ap.add_argument("--case", default="", help="只跑 m1a / m1b / m1ctrl")
     ap.add_argument("--glue", default="",
                     help="给页面 URL 加 ?glue=<段>（运行期胶水段掩码；诊断用，例如 console）")
+    ap.add_argument("--extra-q", default="",
+                    help="给页面 URL 直接加一段查询串（不含 ?），例如 htmlfail=1")
     ap.add_argument("--build-only", action="store_true")
     args = ap.parse_args()
     if args.build_only:
@@ -434,6 +436,8 @@ def main():
     want = args.case.strip().lower()
     try:
         q = ("?glue=" + args.glue.strip().lower()) if args.glue.strip() else ""
+        if args.extra_q.strip():
+            q = "?" + args.extra_q.strip()
         a = case_m1a(base, tmp_root, q) if want in ("", "m1a") else None
         b = case_m1b(base, tmp_root) if want in ("", "m1b") else None
         c = case_ctrl(base, tmp_root, q) if want in ("", "m1ctrl") else None
