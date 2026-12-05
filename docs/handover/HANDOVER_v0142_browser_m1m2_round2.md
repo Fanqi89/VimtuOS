@@ -120,3 +120,40 @@ tests/js_m1_test.py              m1a 定时器回调改成可观测（__vimtu_lo
 - 本轮**已完成**：打点通道 + 判据、胶水 6 段/7 段全集全绿、M1-2 定因（含"DOM 真改了"的实证）。
 - 本轮**未完成**（不许写成已修）：M1-2（0 px）、M1-3、M1-4、M2 收口、M3、30 站扫描。
 - 镜像状态：`build64/sysdisk.img` 为**可用**镜像（M1-1 = 1081 px），hunk6 已回退。
+
+---
+
+## §8 附：hunk 6 v2（带闸门的原地重建）实机结果 —— 仍失败，已停用
+
+在 §3.3 的"下一轮正确顺序"之上做了 v2：
+
+1. 闸门：只有 `htmlc->layout != NULL && htmlc->box_conversion_context == NULL` 才重建；
+2. `html_free_layout()` 之后 **`htmlc->bctx = NULL; htmlc->layout = NULL;`**
+   （真因：该函数只 `talloc_free(bctx)`、不置 NULL，第二次 `dom_to_box` 会复用已释放的
+   talloc 上下文）；
+3. 忙时**有界重试**（50 ms × 40 = 2 s 上限），而不是直接丢弃；
+4. 重建完成回调里 `browser_window_schedule_reformat(c->bw)`；dom_event.c 不再自己发起重排
+   （重建窗口期 `layout == NULL`，那一刻重排就是野指针）。
+
+实机（`js_m1_a.log`）：
+
+```
+[JS] timer fire handle=0 repeating=0
+[JS] console lvl=log msg=m12 el=ok before=sw after=sw ok2
+[HTML] rebuild wait n=1
+[HTML] rebuild wait n=2
+[HTML] rebuild wait n=3
+[HTML] open bw=1
+[HTML] rebuild            ← 重建真的起来了
+（此后 [BROWSER] tick 归零，只剩 nr=11/nr=9 的 4K munmap/mmap —— talloc 在释放/分配）
+[HTML] rebuild done       ← 始终没有
+```
+
+⇒ 结论：**"释放旧树 → 原地重建"这条路在本平台的 talloc/4K-mmap 分配器上不可行**，
+第二次转换再也回不来。已按纪律停用（常量与两版原因写在 `tools/netsurf_patch_html.py`
+的 html 分支注释里），并重建镜像复跑确认 `M1-1 = 1081 px`、`tick` 正常、`qemu=0`。
+
+下一轮的正确方向是**影子 content**：`html_content` 浅拷贝一份（独立的
+`bctx`/`layout`/`select_ctx`），在副本上跑 `dom_to_box`；成功后只交换这三个字段，
+失败则整份丢弃、旧树原封不动（勘察已确认 `box_construct` 只从 `htmlc` 取
+`select_ctx`/`media`/`unit_len_ctx`，所以副本可行）。
