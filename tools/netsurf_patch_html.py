@@ -131,6 +131,11 @@ H3_AFTER = (
     "\t\t\t\t\tif (htmlc->bw != NULL) {\n"
     "\t\t\t\t\t\t(void) browser_window_schedule_reformat(htmlc->bw);\n"
     "\t\t\t\t\t}\n"
+    "\t\t\t\t\t/* ★ 注意：只请求重排**不够** —— box->style 是建树时算好的\n"
+    "\t\t\t\t\t * （box_construct.c 里 css_select 只有那一处调用），重排只做几何。\n"
+    "\t\t\t\t\t * 想让 JS 改 class 上屏必须重建盒树；第一版实现（hunk 6）\n"
+    "\t\t\t\t\t * 在实机上把整页打空（[HTML] rebuild 有、rebuild done 无），\n"
+    "\t\t\t\t\t * 已回退，见 HANDOVER_v0142_browser_m1m2_round2.md §4。 */\n"
     "\t\t\t\t}\n"
     "\t\t\t\tbreak;\n"
     "\t\t\t}\n"
@@ -170,6 +175,109 @@ H4_AFTER = (
 )
 
 
+# ---------------------------------------------------------------------------
+# hunk 6 · html.c：DOM 变更后**重建盒树**（重跑 CSS 级联）—— 唯一能让
+#           "JS 改 class" 真的上屏的路径（详见函数注释里的现场）。
+# ---------------------------------------------------------------------------
+H6_BEFORE = (
+    "\t/* free layout */\n"
+    "\thtml_free_layout(html);\n"
+    "}\n"
+    "\n"
+    "\n"
+    "static nserror html_clone(const struct content *old, struct content **newc)\n"
+)
+
+H6_AFTER = (
+    "\t/* free layout */\n"
+    "\thtml_free_layout(html);\n"
+    "}\n"
+    "\n"
+    "\n"
+    "/* vimtu-patch: 动态文档 —— DOM 变更后**重建盒树**（重跑 CSS 级联）。\n"
+    " *\n"
+    " * 为什么必须重建而不是\"重排\"：CSS 级联在本仓库只有一个调用点\n"
+    " * （box_construct.c 的 box_get_style → nscss_get_style），结果冻结在\n"
+    " * box->style 上；html_reformat() 只做几何（layout_document），不重选样式。\n"
+    " * 于是 JS 改 className 之后屏幕永远不变（M1-2 的 0 px 就是这个）。\n"
+    " * 现场证据：m12 el=ok before=sw after=sw ok2（DOM 真改了）但像素 0。\n"
+    " *\n"
+    " * 为什么要自己的 done 回调：html_box_convert_done() 会\n"
+    " * dom_hubbub_parser_destroy(c->parser)，而第二次转换时 parser 已是 NULL\n"
+    " * （第一次转换完成时被销毁，见 html.c 里 \"Destroy the parser binding\"），\n"
+    " * 那个函数不判空 → 直接崩。\n"
+    " */\n"
+    "static html_content *vimtu_rebuild_pending = NULL;\n"
+    "\n"
+    "static void vimtu_box_convert_done(html_content *c, bool success)\n"
+    "{\n"
+    "\tchar vtb[80];\n"
+    "\tint vtn;\n"
+    "\n"
+    "\tc->box_conversion_context = NULL;\n"
+    "\tvtn = snprintf(vtb, sizeof(vtb), \"[HTML] rebuild done ok=%d\\n\",\n"
+    "\t\t       success ? 1 : 0);\n"
+    "\tif (vtn > 0) {\n"
+    "\t\t(void) write(1, vtb, (size_t) vtn);\n"
+    "\t}\n"
+    "\tif (success && (c->bw != NULL)) {\n"
+    "\t\t(void) browser_window_schedule_reformat(c->bw);\n"
+    "\t}\n"
+    "}\n"
+    "\n"
+    "static void vimtu_rebuild_cb(void *p)\n"
+    "{\n"
+    "\thtml_content *htmlc = (html_content *) p;\n"
+    "\tdom_node *html = NULL;\n"
+    "\tdom_exception exc;\n"
+    "\tstatic const char vtb[] = \"[HTML] rebuild\\n\";\n"
+    "\n"
+    "\tif (vimtu_rebuild_pending != htmlc) {\n"
+    "\t\treturn;                     /* 已被后来的请求取代 */\n"
+    "\t}\n"
+    "\tvimtu_rebuild_pending = NULL;\n"
+    "\tif (htmlc == NULL || htmlc->aborted || htmlc->document == NULL) {\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\t(void) write(1, vtb, sizeof(vtb) - 1);\n"
+    "\n"
+    "\t/* 旧盒树 + 旧选择上下文都必须释放，否则 html_finish_conversion() 里那条\n"
+    "\t * \"NS layout is static\" 的闸门会让新样式永远用不上。 */\n"
+    "\thtml_free_layout(htmlc);\n"
+    "\tif (htmlc->select_ctx != NULL) {\n"
+    "\t\tcss_select_ctx_destroy(htmlc->select_ctx);\n"
+    "\t\thtmlc->select_ctx = NULL;\n"
+    "\t}\n"
+    "\tif (htmlc->box_conversion_context != NULL) {\n"
+    "\t\t(void) cancel_dom_to_box(htmlc->box_conversion_context);\n"
+    "\t\thtmlc->box_conversion_context = NULL;\n"
+    "\t}\n"
+    "\n"
+    "\texc = dom_document_get_document_element(htmlc->document, (void *) &html);\n"
+    "\tif ((exc != DOM_NO_ERR) || (html == NULL)) {\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\t(void) html_css_new_selection_context(htmlc, &htmlc->select_ctx);\n"
+    "\t(void) dom_to_box(html, htmlc, vimtu_box_convert_done,\n"
+    "\t\t\t  &htmlc->box_conversion_context);\n"
+    "\tdom_node_unref(html);\n"
+    "}\n"
+    "\n"
+    "/* dom_event.c 调用：DOM 变更后请求一次重建（0ms 排期，连续变更自动合并）。 */\n"
+    "void html_document_mutated(html_content *htmlc)\n"
+    "{\n"
+    "\tif (htmlc == NULL || htmlc->aborted) {\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\tvimtu_rebuild_pending = htmlc;\n"
+    "\t(void) guit->misc->schedule(0, vimtu_rebuild_cb, htmlc);\n"
+    "}\n"
+    "\n"
+    "\n"
+    "static nserror html_clone(const struct content *old, struct content **newc)\n"
+)
+
+
 def build_patches(path, which="dom"):
     """按目标文件分两组：dom = dom_event.c（1–4），html = html.c（5a/5b）。"""
     if which == "html":
@@ -180,6 +288,12 @@ def build_patches(path, which="dom"):
              "before": H5A_BEFORE, "after": H5A_AFTER},
             {"id": "hunk 5b html.c html_close 打点", "path": path,
              "before": H5B_BEFORE, "after": H5B_AFTER},
+            # hunk 6（DOM 变更后重建盒树）第一版在实机上把整页打空：
+            #   [HTML] rebuild 有、[HTML] rebuild done **没有**，M1-1 也从 1081 px 掉到 0。
+            #   ⇒ 释放旧盒树后第二次 dom_to_box 没跑起来（可能与首次转换竞争/上下文未复位有关）。
+            #   按纪律先回退、不留坏镜像；常量与设计注释保留在下面，下一轮修好顺序再启。
+            # {"id": "hunk 6 html.c DOM 变更后重建盒树", "path": path,
+            #  "before": H6_BEFORE, "after": H6_AFTER},
         ]
     return [
         {"id": "hunk 1 dom_event.c 补 include", "path": path,

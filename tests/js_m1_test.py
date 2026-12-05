@@ -103,9 +103,23 @@ try {
 /* M1-3 document.write：解析期写入一个带 ok3 类的块 */
 try { document.write('<div class="sw ok3" style="left:10px;top:130px"></div>'); T.dw = true; }
 catch (err) { T.dw = false; }
-/* M1-2 setTimeout：300 ms 后改 className */
+/* M1-2 setTimeout：300 ms 后改 className
+ * ★ 不再用 try/catch 静默吞异常：把「元素取没取到 / 改前改后的 className」
+ *   用 console.log 打到串口（要开 --glue console，运行期段掩码），
+ *   于是「DOM 没变」「DOM 变了但没上屏」这两种情况在日志上能一刀切开。 */
 setTimeout(function () {
-  try { document.getElementById('s2').classList.add('ok2'); } catch (err) { }
+  /* ★ 先用宿主原生函数直接打一条（不经过胶水的 console 包装）：
+   *   它是桥在 eval 前挂到 global 上的 __vimtu_log，一定可见。
+   *   有这条 = 回调函数体真的执行了；没有 = 只进了 C 的 wrapper 没跑 JS。 */
+  try { __vimtu_log('log', 'm12 body ran'); } catch (e2) { }
+  var el = null;
+  try { el = document.getElementById('s2'); } catch (e0) { el = null; }
+  var b4 = el ? String(el.className) : 'NOEL';
+  var af = b4;
+  try { if (el) { el.classList.add('ok2'); af = String(el.className); } }
+  catch (e1) { af = 'THREW:' + e1; }
+  try { __vimtu_log('log', 'm12 el=' + (el ? 'ok' : 'NOEL') + ' before=' + b4 + ' after=' + af); }
+  catch (e3) { }
 }, 300);
 </script>"""
 
@@ -283,7 +297,9 @@ def boot(url, tag, tmp_root):
     if not launched:
         print("  FAIL 浏览器没被拉起")
         return ctx
-    body_len = len(PAGES[re.search(r"10\.0\.2\.2:\d+(/.*)$", url).group(1)][0])
+    # ★ 允许 URL 带查询串（?glue=console）：只看路径部分查夹具长度
+    path = re.search(r"10\.0\.2\.2:\d+(/[^?#]*)", url).group(1)
+    body_len = len(PAGES[path][0])
     t0 = time.time()
     while time.time() - t0 < 240:
         if re.search(r"\[VIMTU\] fin body=%d content_len=" % body_len, vm.log()):
@@ -308,9 +324,9 @@ def finish(ctx, tag):
 
 
 # ---------------------------------------------------------------------------
-def case_m1a(base, tmp_root):
-    print("\n[case] m1a  %s/m1a" % base)
-    ctx = boot(base + "/m1a", "a", tmp_root)
+def case_m1a(base, tmp_root, q=""):
+    print("\n[case] m1a  %s/m1a%s" % (base, q))
+    ctx = boot(base + "/m1a" + q, "a", tmp_root)
     try:
         if not ctx["ok"]:
             return None
@@ -374,9 +390,9 @@ def case_m1b(base, tmp_root):
         finish(ctx, "b")
 
 
-def case_ctrl(base, tmp_root):
-    print("\n[case] ctrl  %s/m1ctrl（反向对照：脚本全删）" % base)
-    ctx = boot(base + "/m1ctrl", "c", tmp_root)
+def case_ctrl(base, tmp_root, q=""):
+    print("\n[case] ctrl  %s/m1ctrl%s（反向对照：脚本全删）" % (base, q))
+    ctx = boot(base + "/m1ctrl" + q, "c", tmp_root)
     try:
         if not ctx["ok"]:
             return None
@@ -401,6 +417,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8773)
     ap.add_argument("--case", default="", help="只跑 m1a / m1b / m1ctrl")
+    ap.add_argument("--glue", default="",
+                    help="给页面 URL 加 ?glue=<段>（运行期胶水段掩码；诊断用，例如 console）")
     ap.add_argument("--build-only", action="store_true")
     args = ap.parse_args()
     if args.build_only:
@@ -415,9 +433,10 @@ def main():
     print("[fixture] %s  pages=%s  json_bytes=%d" % (base, sorted(PAGES), N_EXPECT))
     want = args.case.strip().lower()
     try:
-        a = case_m1a(base, tmp_root) if want in ("", "m1a") else None
+        q = ("?glue=" + args.glue.strip().lower()) if args.glue.strip() else ""
+        a = case_m1a(base, tmp_root, q) if want in ("", "m1a") else None
         b = case_m1b(base, tmp_root) if want in ("", "m1b") else None
-        c = case_ctrl(base, tmp_root) if want in ("", "m1ctrl") else None
+        c = case_ctrl(base, tmp_root, q) if want in ("", "m1ctrl") else None
 
         if a and a.get("counts"):
             for fid, desc, rgb, page, _r in FEATURES:
