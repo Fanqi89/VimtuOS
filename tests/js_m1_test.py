@@ -135,6 +135,38 @@ M1A = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1a</title><st
 # 反向对照：**逐字节删掉** <script> 段
 M1CTRL = M1A.replace(M1A_JS.encode("utf-8"), b"")
 
+# --- 页 m1late：**上屏之后**才改 DOM（1500ms），用来判"重建盒树能不能重绘" ------
+# 为什么不用 /m1a 判：/m1a 的 setTimeout(300ms) 实测早于第一趟盒树转换
+# （串口顺序 `[JS] timer fire` → `m12 …` → `[BOX] start run=1`），
+# 所以它的变更一开始就在第一棵树里，重建注定是空操作、像素不会有差别。
+M1LATE_JS = """<script type="text/javascript">
+setTimeout(function () {
+  try { __vimtu_log('log', 'late body ran'); } catch (e) {}
+  var el = null;
+  try { el = document.getElementById('L2'); } catch (e0) { el = null; }
+  var b4 = el ? String(el.className) : 'NOEL';
+  try { if (el) { el.classList.add('ok2'); } } catch (e1) {}
+  var af = el ? String(el.className) : 'NOEL';
+  try { __vimtu_log('log', 'late before=' + b4 + ' after=' + af); } catch (e2) {}
+}, 1500);
+</script>"""
+
+# --- 页 m1css：**零 JS** 的静态 class —— 只问"CSS 规则本身生效吗" ---------------
+# 为什么要这一页：/m1a 的 M1-2 里 `.ok2` 一直不出色，而 `.ok1` 出。
+# 两者差别只有"类是在解析期加的还是在定时器里加的"。这一页把类直接写死在 HTML 上，
+# 于是：C2 绿 ⇒ 规则没问题、锅在 JS/属性路径；C2 灰 ⇒ 规则/匹配本身有问题。
+M1CSS = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1css</title><style>%s</style></head><body>
+<div id="C1" class="sw" style="left:10px;top:10px"></div>
+<div id="C2" class="sw ok2" style="left:10px;top:70px"></div>
+<div id="C3" class="sw ok5" style="left:10px;top:130px"></div>
+</body></html>""" % (CSS,)).encode("utf-8")
+
+M1LATE = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1late</title><style>%s</style></head><body>
+<div id="L1" class="sw" style="left:10px;top:10px"></div>
+<div id="L2" class="sw" style="left:10px;top:70px"></div>
+%s
+</body></html>""" % (CSS, M1LATE_JS)).encode("utf-8")
+
 # --- 页 m1b：点击计数 + 动态脚本 + 200 KB JSON --------------------------------
 N_JSON = 1180        # 每条约 170 B -> 约 200 KB（--build-only 的 B4 会核对）
 JSON_ITEMS = [{"i": i, "name": ("item-%04d-" % i) + "X" * 140} for i in range(N_JSON)]
@@ -185,6 +217,8 @@ PAGES = {
     "/m1a": (M1A, "text/html; charset=utf-8"),
     "/m1b": (M1B, "text/html; charset=utf-8"),
     "/m1ctrl": (M1CTRL, "text/html; charset=utf-8"),
+    "/m1late": (M1LATE, "text/html; charset=utf-8"),
+    "/m1css": (M1CSS, "text/html; charset=utf-8"),
     "/dyn.js": (DYN_JS, "text/javascript"),
 }
 
@@ -413,6 +447,63 @@ def case_ctrl(base, tmp_root, q=""):
         finish(ctx, "c")
 
 
+def case_late(base, tmp_root, q=""):
+    """late 页：1500 ms 之后才改 DOM —— 一定晚于第一趟盒树转换。
+
+    为什么需要它：/m1a 的 setTimeout(300ms) 实测**早于**第一趟转换
+    （串口顺序：`[JS] timer fire` → `m12 …` → `[BOX] start run=1`），
+    所以它的 class 变更一开始就在第一棵树里，重建对它只能是"同一份 DOM 再建一遍"，
+    像素上不可能有差别 —— 拿它判"重建能不能重绘"是判据本身错位。
+    这一页把变更推到 1500 ms，配合 `?box2=once&box2ms=2500` 才是
+    "上屏 → 改 DOM → 重建盒树 → 重排 → 重绘" 的完整链路；
+    不带 `box2` 时必须全 0（反向对照）。
+    """
+    print("\n[case] late  %s/m1late%s（1500ms 后改 DOM）" % (base, q))
+    ctx = boot(base + "/m1late" + q, "L", tmp_root)
+    try:
+        if not ctx["ok"]:
+            return None
+        time.sleep(8)          # 覆盖 1500ms 改 DOM + box2ms=2500 重建 + 重绘
+        p = os.path.join(ctx["tmp"], "m1late.ppm")
+        got = shot(ctx["mon"], p)
+        counts = {}
+        if got:
+            keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_late.ppm")
+            shutil.copyfile(p, keep)
+            counts["M1-LATE"] = count_color(p, (0, 204, 0))
+            counts["M1-LATE-GREY"] = count_color(p, (221, 221, 221))
+            print("  [shot] %s" % keep)
+            print("  [ink] %s" % counts)
+        ctx["counts"] = counts
+        return ctx
+    finally:
+        finish(ctx, "L")
+
+
+def case_css_probe(base, tmp_root):
+    """纯诊断：零 JS 的静态 class 页，打印三种颜色的像素数。不做 PASS/FAIL。"""
+    print("\n[case] css   %s/m1css（零 JS 静态 class）" % base)
+    ctx = boot(base + "/m1css", "X", tmp_root)
+    try:
+        if not ctx["ok"]:
+            return
+        time.sleep(3)
+        p = os.path.join(ctx["tmp"], "m1css.ppm")
+        if not shot(ctx["mon"], p):
+            print("  [css] 截图失败")
+            return
+        keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_css.ppm")
+        shutil.copyfile(p, keep)
+        print("  [shot] %s" % keep)
+        print("  [css] ok1红=%d ok2绿=%d ok5橙=%d 灰=%d"
+              % (count_color(p, (255, 0, 0)),
+                 count_color(p, (0, 204, 0)),
+                 count_color(p, (255, 128, 0)),
+                 count_color(p, (221, 221, 221))))
+    finally:
+        finish(ctx, "X")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8773)
@@ -441,6 +532,12 @@ def main():
         a = case_m1a(base, tmp_root, q) if want in ("", "m1a") else None
         b = case_m1b(base, tmp_root) if want in ("", "m1b") else None
         c = case_ctrl(base, tmp_root, q) if want in ("", "m1ctrl") else None
+        # late 不进默认集合：它必须配 ?box2=once&box2ms=… 才可能绿，
+        # 不配就是反向对照（应当红），不能污染默认四套的结论。
+        d = case_late(base, tmp_root, q) if want == "late" else None
+        if want == "css":
+            case_css_probe(base, tmp_root)
+            return 0
 
         if a and a.get("counts"):
             for fid, desc, rgb, page, _r in FEATURES:
@@ -461,6 +558,14 @@ def main():
             bad = {k: v for k, v in c["counts"].items() if v >= INK_MIN}
             check("M1-CTRL 反向对照：删掉 <script> 后 7 种颜色一个都不许出现",
                   not bad, "出现= %r" % (bad,) if bad else "全部 0/极少")
+        if d and d.get("counts"):
+            nlate = d["counts"].get("M1-LATE", 0)
+            check("M1-LATE 上屏后改 class → 重建盒树 → 真的重绘（像素判据）",
+                  nlate >= INK_MIN,
+                  "(0,204,0) 像素=%d 门限=%d（**不带 box2 时必须为 0** = 反向对照）"
+                  % (nlate, INK_MIN))
+        elif want == "late":
+            check("M1-LATE", False, "没有拿到截图或页面没加载")
 
         npass = sum(1 for _, ok, _ in RESULTS if ok)
         print("\njs_m1_test: %d/%d PASS" % (npass, len(RESULTS)))

@@ -177,8 +177,9 @@ def main():
         else:
             print("WARN 缺 tools/netsurf_patch_flex.py —— layout_flex.c 修复未重放")
 
-    # ★ v0.14.2 第二轮：dom_event.c 的「JS 改 DOM 要重排」补丁（同一条纪律：
-    #   third_party 重拉就丢，所以拉完必须重放）。
+    # ★ v0.14.2 第二轮起：dom_event.c/html.c/box_construct.c/select.c/select.h 的
+    #   全部补丁（同一条纪律：third_party 重拉就丢，所以拉完必须重放）。
+    #   --which both 现在覆盖五组：dom + html + box + css + cssh。
     if not fails:
         hp = os.path.join(ROOT, "tools", "netsurf_patch_html.py")
         if os.path.isfile(hp):

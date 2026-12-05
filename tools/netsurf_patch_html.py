@@ -58,6 +58,10 @@ HTML_FILE = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers",
                          "html", "html.c")
 BOX_FILE = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers",
                         "html", "box_construct.c")
+SELECT_C_FILE = os.path.join(ROOT, "third_party", "netsurf", "content",
+                            "handlers", "css", "select.c")
+SELECT_H_FILE = os.path.join(ROOT, "third_party", "netsurf", "content",
+                            "handlers", "css", "select.h")
 
 # ---------------------------------------------------------------------------
 # hunk 1 · include（锚点跨两行，保证 after 不包含 before）
@@ -334,14 +338,195 @@ H6_AFTER = (
 
 
 # ---------------------------------------------------------------------------
-# hunk 7 · box_construct.c：第二次盒树转换的纯诊断插桩（不改任何行为）
+# hunk 7 · box_construct.c：[BOX] 打点（start/step/yield/done）+ ctx 生命周期
 # ---------------------------------------------------------------------------
-# 目的：定位"副本上的 dom_to_box 进了函数却不回调"到底停在哪一步：
-#   * 没有 [BOX] step        → dom_to_box 的 schedule 没把转换跑起来（看 start 的 ret）
-#   * step 有、yield 反复出现且 i 不增 → 在 box_construct_element/next_node 里打转
-#   * step 有、既无 yield 也无 done  → 卡在某一次迭代内部（分配/遍历死循环）
-# 只加 write(1) 打点；唯一"改动"是把 return schedule(...) 拆成先存再 return。
-H7A_BEFORE = (
+# ★ 本段常量由 <scratch>/gen_box_patch.py **自动生成**，来源是
+#   netsurf 170d89462442 的 content/handlers/html/box_construct.c，
+#   目标是工作树（[BOX] 打点 + hunk 7e/7f）。生成时已断言：
+#     · 每个 before 在上游原文里恰好出现 1 次
+#     · 每个 after  在工作树快照里恰好出现 1 次
+#     · 依次 replay 后与工作树快照**逐字节相等**
+#   ⇒ third_party/ 被 .gitignore 忽略、重拉会丢，但 `--which box`（已接进 both）
+#     能把这三段原样重放回来。别再手工改 box_construct.c：改完请重跑生成器。
+# 为什么要有这段打点：定位"第二趟 dom_to_box 进了函数却不回调"停在哪一步。
+H7_NOTE_DONE = (
+    "[BOX] done run=<n> ok=<0|1> ctx=<p>   —— 这一趟真的收尾了（失败也算 done）"
+)
+H7_NOTE_RETIRE = (
+    "[BOX] retire keep=<0|1> ctx=<p> n=<u> —— ctx 是否被环形保留（默认 0 = 上游 free）"
+)
+
+# ==== 自动生成（tools/gen_box_patch.py），勿手改 ====
+# 来源: netsurf 170d89462442 的 content/handlers/html/box_construct.c
+#        -> 工作树（[BOX] 打点 + hunk 7e/7f）
+# 自检: 每个 before 在 pristine 唯一、每个 after 在 snapshot 唯一、
+#       依次 replay 后与工作树快照逐字节相等。
+
+# boxregion 1 (pristine L1224..L1281)
+BOXP_BEFORE_1 = (
+    "\t}\n"
+    "\n"
+    "\treturn true;\n"
+    "}\n"
+    "\n"
+    "\n"
+    "/**\n"
+    " * Convert an ELEMENT node to a box tree fragment,\n"
+    " * then schedule conversion of the next ELEMENT node\n"
+    " */\n"
+    "static void convert_xml_to_box(struct box_construct_ctx *ctx)\n"
+    "{\n"
+    "\tdom_node *next;\n"
+    "\tbool convert_children;\n"
+    "\tuint32_t num_processed = 0;\n"
+    "\tconst uint32_t max_processed_before_yield = 10;\n"
+    "\n"
+    "\tdo {\n"
+    "\t\tconvert_children = true;\n"
+    "\n"
+    "\t\tassert(ctx->n != NULL);\n"
+    "\n"
+    "\t\tif (box_construct_element(ctx, &convert_children) == false) {\n"
+    "\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\tdom_node_unref(ctx->n);\n"
+    "\t\t\tfree(ctx);\n"
+    "\t\t\treturn;\n"
+    "\t\t}\n"
+    "\n"
+    "\t\t/* Find next element to process, converting text nodes as we go */\n"
+    "\t\tnext = next_node(ctx->n, ctx->content, convert_children);\n"
+    "\t\twhile (next != NULL) {\n"
+    "\t\t\tdom_node_type type;\n"
+    "\t\t\tdom_exception err;\n"
+    "\n"
+    "\t\t\terr = dom_node_get_node_type(next, &type);\n"
+    "\t\t\tif (err != DOM_NO_ERR) {\n"
+    "\t\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\t\tdom_node_unref(next);\n"
+    "\t\t\t\tfree(ctx);\n"
+    "\t\t\t\treturn;\n"
+    "\t\t\t}\n"
+    "\n"
+    "\t\t\tif (type == DOM_ELEMENT_NODE)\n"
+    "\t\t\t\tbreak;\n"
+    "\n"
+    "\t\t\tif (type == DOM_TEXT_NODE) {\n"
+    "\t\t\t\tctx->n = next;\n"
+    "\t\t\t\tif (box_construct_text(ctx) == false) {\n"
+    "\t\t\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\t\t\tdom_node_unref(ctx->n);\n"
+    "\t\t\t\t\tfree(ctx);\n"
+    "\t\t\t\t\treturn;\n"
+    "\t\t\t\t}\n"
+    "\t\t\t}\n"
+    "\n"
+    "\t\t\tnext = next_node(next, ctx->content, true);\n"
+    "\t\t}\n"
+)
+
+BOXP_AFTER_1 = (
+    "\t}\n"
+    "\n"
+    "\treturn true;\n"
+    "}\n"
+    "\n"
+    "\n"
+    "/* vimtu-patch（纯诊断）：先声明，定义在文件后部（dom_to_box 之前）。\n"
+    " * 只为把\"[BOX] start/step/yield\"打到串口，不改任何行为。 */\n"
+    "static int vimtu_box_run;\n"
+    "static int vimtu_box_cur;\n"
+    "static void *vimtu_box_ctx;\n"
+    "static void vimtu_box_log(const char *tag, int i, int ret);\n"
+    "/* vimtu-patch hunk 7e/7f（诊断 + 一个生命周期改动）：转换完成打点、ctx 环形退役。\n"
+    " * 定义在文件后部（vimtu_box_log 定义之后），这里先声明给 convert_xml_to_box 用。 */\n"
+    "static void vimtu_box_done_log(int ok);\n"
+    "static void vimtu_ctx_retire(struct box_construct_ctx *ctx);\n"
+    "\n"
+    "\n"
+    "/**\n"
+    " * Convert an ELEMENT node to a box tree fragment,\n"
+    " * then schedule conversion of the next ELEMENT node\n"
+    " */\n"
+    "static void convert_xml_to_box(struct box_construct_ctx *ctx)\n"
+    "{\n"
+    "\tdom_node *next;\n"
+    "\tbool convert_children;\n"
+    "\tuint32_t num_processed = 0;\n"
+    "\tconst uint32_t max_processed_before_yield = 10;\n"
+    "\n"
+    "\tvimtu_box_log(\"step\", (int) num_processed, -1);\n"
+    "\n"
+    "\tdo {\n"
+    "\t\tconvert_children = true;\n"
+    "\n"
+    "\t\tassert(ctx->n != NULL);\n"
+    "\n"
+    "\t\tif (box_construct_element(ctx, &convert_children) == false) {\n"
+    "\t\t\tvimtu_box_done_log(0);\n"
+    "\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\tdom_node_unref(ctx->n);\n"
+    "\t\t\tvimtu_ctx_retire(ctx);\n"
+    "\t\t\treturn;\n"
+    "\t\t}\n"
+    "\n"
+    "\t\t/* Find next element to process, converting text nodes as we go */\n"
+    "\t\tnext = next_node(ctx->n, ctx->content, convert_children);\n"
+    "\t\twhile (next != NULL) {\n"
+    "\t\t\tdom_node_type type;\n"
+    "\t\t\tdom_exception err;\n"
+    "\n"
+    "\t\t\terr = dom_node_get_node_type(next, &type);\n"
+    "\t\t\tif (err != DOM_NO_ERR) {\n"
+    "\t\t\t\tvimtu_box_done_log(0);\n"
+    "\t\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\t\tdom_node_unref(next);\n"
+    "\t\t\t\tvimtu_ctx_retire(ctx);\n"
+    "\t\t\t\treturn;\n"
+    "\t\t\t}\n"
+    "\n"
+    "\t\t\tif (type == DOM_ELEMENT_NODE)\n"
+    "\t\t\t\tbreak;\n"
+    "\n"
+    "\t\t\tif (type == DOM_TEXT_NODE) {\n"
+    "\t\t\t\tctx->n = next;\n"
+    "\t\t\t\tif (box_construct_text(ctx) == false) {\n"
+    "\t\t\t\t\tvimtu_box_done_log(0);\n"
+    "\t\t\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\t\t\tdom_node_unref(ctx->n);\n"
+    "\t\t\t\t\tvimtu_ctx_retire(ctx);\n"
+    "\t\t\t\t\treturn;\n"
+    "\t\t\t\t}\n"
+    "\t\t\t}\n"
+    "\n"
+    "\t\t\tnext = next_node(next, ctx->content, true);\n"
+    "\t\t}\n"
+)
+
+# boxregion 2 (pristine L1292..L1320)
+BOXP_BEFORE_2 = (
+    "\t\t\troot.children = root.last = ctx->root_box;\n"
+    "\t\t\troot.children->parent = &root;\n"
+    "\n"
+    "\t\t\t/** \\todo Remove box_normalise_block */\n"
+    "\t\t\tif (box_normalise_block(&root, ctx->root_box,\n"
+    "\t\t\t\t\tctx->content) == false) {\n"
+    "\t\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tctx->content->layout = root.children;\n"
+    "\t\t\t\tctx->content->layout->parent = NULL;\n"
+    "\n"
+    "\t\t\t\tctx->cb(ctx->content, true);\n"
+    "\t\t\t}\n"
+    "\n"
+    "\t\t\tassert(ctx->n == NULL);\n"
+    "\n"
+    "\t\t\tfree(ctx);\n"
+    "\t\t\treturn;\n"
+    "\t\t}\n"
+    "\t} while (++num_processed < max_processed_before_yield);\n"
+    "\n"
+    "\t/* More work to do: schedule a continuation */\n"
+    "\tguit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
     "}\n"
     "\n"
     "\n"
@@ -350,7 +535,39 @@ H7A_BEFORE = (
     "dom_to_box(dom_node *n,\n"
 )
 
-H7A_AFTER = (
+BOXP_AFTER_2 = (
+    "\t\t\troot.children = root.last = ctx->root_box;\n"
+    "\t\t\troot.children->parent = &root;\n"
+    "\n"
+    "\t\t\t/** \\todo Remove box_normalise_block */\n"
+    "\t\t\tif (box_normalise_block(&root, ctx->root_box,\n"
+    "\t\t\t\t\tctx->content) == false) {\n"
+    "\t\t\t\tvimtu_box_done_log(0);\n"
+    "\t\t\t\tctx->cb(ctx->content, false);\n"
+    "\t\t\t} else {\n"
+    "\t\t\t\tctx->content->layout = root.children;\n"
+    "\t\t\t\tctx->content->layout->parent = NULL;\n"
+    "\n"
+    "\t\t\t\tvimtu_box_done_log(1);\n"
+    "\t\t\t\tctx->cb(ctx->content, true);\n"
+    "\t\t\t}\n"
+    "\n"
+    "\t\t\tassert(ctx->n == NULL);\n"
+    "\n"
+    "\t\t\tvimtu_ctx_retire(ctx);\n"
+    "\t\t\treturn;\n"
+    "\t\t}\n"
+    "\t} while (++num_processed < max_processed_before_yield);\n"
+    "\n"
+    "\t/* More work to do: schedule a continuation */\n"
+    "\t{\n"
+    "\t\t/* vimtu-patch（纯诊断）：每次让出都打点 —— i 不增说明在原地打转；\n"
+    "\t\t * ctx=%p 用来抓\"两趟转换共用一个 malloc 地址\"（调度器按 (cb,p) 去重）。 */\n"
+    "\t\tnserror vret;\n"
+    "\t\tvimtu_box_ctx = (void *) ctx;\n"
+    "\t\tvret = guit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
+    "\t\tvimtu_box_log(\"yield\", (int) num_processed, (int) vret);\n"
+    "\t}\n"
     "}\n"
     "\n"
     "\n"
@@ -361,9 +578,73 @@ H7A_AFTER = (
     "static int vimtu_box_cur = 0;\n"
     "static void vimtu_box_log(const char *tag, int i, int ret)\n"
     "{\n"
-    "\tchar vtb[96];\n"
-    "\tint vn = snprintf(vtb, sizeof(vtb), \"[BOX] %s run=%d i=%d ret=%d\\n\",\n"
-    "\t\t\t  tag, vimtu_box_cur, i, ret);\n"
+    "\tchar vtb[112];\n"
+    "\tint vn = snprintf(vtb, sizeof(vtb),\n"
+    "\t\t\t  \"[BOX] %s run=%d i=%d ret=%d ctx=%p\\n\",\n"
+    "\t\t\t  tag, vimtu_box_cur, i, ret, vimtu_box_ctx);\n"
+    "\tif (vn > 0) {\n"
+    "\t\t(void) write(1, vtb,\n"
+    "\t\t\t     (size_t) ((vn < (int) sizeof(vtb)) ? vn : (int) sizeof(vtb) - 1));\n"
+    "\t}\n"
+    "}\n"
+    "\n"
+    "\n"
+    "/* vimtu-patch hunk 7e：转换收尾打点。判据①只认这一行 ——\n"
+    " * 有 done = 这一趟真的跑完了（失败也是 done，ok=0）。 */\n"
+    "static void vimtu_box_done_log(int ok)\n"
+    "{\n"
+    "\tchar vtb[112];\n"
+    "\tint vn = snprintf(vtb, sizeof(vtb),\n"
+    "\t\t\t  \"[BOX] done run=%d ok=%d ctx=%p\\n\",\n"
+    "\t\t\t  vimtu_box_cur, ok, vimtu_box_ctx);\n"
+    "\tif (vn > 0) {\n"
+    "\t\t(void) write(1, vtb,\n"
+    "\t\t\t     (size_t) ((vn < (int) sizeof(vtb)) ? vn : (int) sizeof(vtb) - 1));\n"
+    "\t}\n"
+    "}\n"
+    "\n"
+    "\n"
+    "/* vimtu-patch hunk 7f：ctx 生命周期（默认 = 上游语义：立即 free）。\n"
+    " *\n"
+    " * 曾经的假设（交接单 §2.3）：dom_to_box 的续跑定时器以 (convert_xml_to_box, ctx)\n"
+    " * 为键；前端 vimtu_misc_schedule() 按 (cb,p) 去重、入队前先 timer_remove() 同一个键；\n"
+    " * 第一趟转换完成即 free(ctx) 之后第二趟 malloc 可能拿到同一个地址 ⇒ 第二趟起跑\n"
+    " * 那一次 schedule 会把「还挂着的续跑项」静默摘掉，于是停在「每批 ≤10 个节点」。\n"
+    " *\n"
+    " * ★ 该假设已在 v0.14.2 第七轮**被实机证据排除**（两次开机，retire=1 / retire=0）：\n"
+    " *     retire=1: [BOX] start run=1 ctx=0x100694e70 → retire keep=1 →\n"
+    " *               [BOX] start run=2 ctx=0x100697cf0    （地址根本不同）\n"
+    " *     retire=0: [BOX] start run=1 ctx=0x10068de70 → retire keep=0 →\n"
+    " *               [BOX] start run=2 ctx=0x10068dea0    （地址根本不同）\n"
+    " *     两次都**没有**任何 [SCHED] dedup 命中 convert_xml_to_box 的键；\n"
+    " *     run=2 都停在同一处：css/select.c:1747 `assert(old_node_data == NULL)`。\n"
+    " * ⇒ 环形退役默认**关闭**，保持上游 free(ctx) 语义，不做未证实的改动。\n"
+    " *   下一轮若要复跑这个 A/B，URL 带 retire=1 即可打开（仅诊断用）。\n"
+    " */\n"
+    "static void vimtu_ctx_retire(struct box_construct_ctx *ctx)\n"
+    "{\n"
+    "\tstatic void *vring[64];\n"
+    "\tstatic unsigned vidx;\n"
+    "\tconst char *url = NULL;\n"
+    "\tint vkeep = 0;                   /* 0 = 上游语义（free），1 = 环形保留 */\n"
+    "\tchar vtb[128];\n"
+    "\tint vn;\n"
+    "\n"
+    "\tif (ctx->content->base_url != NULL) {\n"
+    "\t\turl = nsurl_access(ctx->content->base_url);\n"
+    "\t}\n"
+    "\tif ((url != NULL) && (strstr(url, \"retire=1\") != NULL)) {\n"
+    "\t\tvkeep = 1;               /* 诊断开关（A/B 复跑用） */\n"
+    "\t}\n"
+    "\n"
+    "\tif (vkeep != 0) {\n"
+    "\t\tvring[vidx++ & 63u] = ctx;\n"
+    "\t} else {\n"
+    "\t\tfree(ctx);\n"
+    "\t}\n"
+    "\n"
+    "\tvn = snprintf(vtb, sizeof(vtb), \"[BOX] retire keep=%d ctx=%p n=%u\\n\",\n"
+    "\t\t      vkeep, (void *) ctx, vidx);\n"
     "\tif (vn > 0) {\n"
     "\t\t(void) write(1, vtb,\n"
     "\t\t\t     (size_t) ((vn < (int) sizeof(vtb)) ? vn : (int) sizeof(vtb) - 1));\n"
@@ -376,71 +657,186 @@ H7A_AFTER = (
     "dom_to_box(dom_node *n,\n"
 )
 
-H7B_BEFORE = (
+# boxregion 3 (pristine L1344..L1356)
+BOXP_BEFORE_3 = (
+    "\tctx->root_box = NULL;\n"
+    "\tctx->cb = cb;\n"
+    "\tctx->bctx = c->bctx;\n"
+    "\n"
     "\t*box_conversion_context = ctx;\n"
     "\n"
     "\treturn guit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
+    "}\n"
+    "\n"
+    "\n"
+    "/* exported function documented in html/box_construct.h */\n"
+    "nserror cancel_dom_to_box(void *box_conversion_context)\n"
+    "{\n"
 )
 
-H7B_AFTER = (
+BOXP_AFTER_3 = (
+    "\tctx->root_box = NULL;\n"
+    "\tctx->cb = cb;\n"
+    "\tctx->bctx = c->bctx;\n"
+    "\n"
     "\t*box_conversion_context = ctx;\n"
     "\n"
     "\t{\n"
-    "\t\t/* vimtu-patch（纯诊断）：把 schedule 的返回码打出来（首次 vs 第二次）。 */\n"
+    "\t\t/* vimtu-patch（纯诊断）：把 schedule 的返回码与 ctx 地址打出来\n"
+    "\t\t * （首次 vs 第二次；调度器按 (cb,p) 去重，地址复用会误删续跑）。 */\n"
     "\t\tnserror vret;\n"
     "\t\tvimtu_box_cur = ++vimtu_box_run;\n"
+    "\t\tvimtu_box_ctx = (void *) ctx;\n"
     "\t\tvret = guit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
     "\t\tvimtu_box_log(\"start\", 0, (int) vret);\n"
     "\t\treturn vret;\n"
     "\t}\n"
-)
-
-H7C_BEFORE = (
-    "\tconst uint32_t max_processed_before_yield = 10;\n"
-    "\n"
-    "\tdo {\n"
-    "\t\tconvert_children = true;\n"
-)
-
-H7C_AFTER = (
-    "\tconst uint32_t max_processed_before_yield = 10;\n"
-    "\n"
-    "\tvimtu_box_log(\"step\", (int) num_processed, -1);\n"
-    "\n"
-    "\tdo {\n"
-    "\t\tconvert_children = true;\n"
-)
-
-H7D_BEFORE = (
-    "\t/* More work to do: schedule a continuation */\n"
-    "\tguit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
     "}\n"
+    "\n"
+    "\n"
+    "/* exported function documented in html/box_construct.h */\n"
+    "nserror cancel_dom_to_box(void *box_conversion_context)\n"
+    "{\n"
 )
 
-H7D_AFTER = (
-    "\t/* More work to do: schedule a continuation */\n"
-    "\t{\n"
-    "\t\t/* vimtu-patch（纯诊断）：每次让出都打点 —— i 不增说明在原地打转。 */\n"
-    "\t\tnserror vret = guit->misc->schedule(0, (void *)convert_xml_to_box,\n"
-    "\t\t\t\t\t\t   ctx);\n"
-    "\t\tvimtu_box_log(\"yield\", (int) num_processed, (int) vret);\n"
+BOXPATCH = [
+    ("hunk 7a boxregion 1 (pristine L1224..L1281)", BOXP_BEFORE_1, BOXP_AFTER_1),
+    ("hunk 7b boxregion 2 (pristine L1292..L1320)", BOXP_BEFORE_2, BOXP_AFTER_2),
+    ("hunk 7c boxregion 3 (pristine L1344..L1356)", BOXP_BEFORE_3, BOXP_AFTER_3),
+]
+
+
+
+# ---------------------------------------------------------------------------
+# hunk 9 / 10 · css/select.c + select.h：重建盒树前清掉 libcss node data
+# ---------------------------------------------------------------------------
+# 第二趟 dom_to_box 的 abort 点就是 select.c 里 set_libcss_node_data() 的
+# assert(old_node_data == NULL)：libcss 把每节点选择缓存存成 libdom user data，
+# 上游从不二次选样式，所以第二次写就会撞上已有缓存。
+# ★ 常量由 <scratch>/gen_css_patch.py 自动生成（锚点唯一性 + 幂等不变式已断言）。
+# ★ 注意：hunk 9 是"拆行插入"而不是纯 append —— 纯 append 会让
+#   before 成为 after 的子串，本脚本的幂等自检（after 里不许再有 before）永远 FAIL。
+# ==== 自动生成（<scratch>/gen_css_patch.py），勿手改 ====
+# 来源: netsurf 170d89462442 的 content/handlers/css/select.{c,h}
+# 目的: 二次选样式前清掉 libcss node data（select.c 里 set_libcss_node_data
+#       的 assert(old_node_data == NULL) 是第二趟 dom_to_box 的 abort 点）
+
+CSS_BEFORE = (
+    "css_error get_libcss_node_data(void *pw, void *node, void **libcss_node_data)\n"
+    "{\n"
+    "\tdom_node *n = node;\n"
+)
+
+CSS_AFTER = (
+    "/* vimtu-patch hunk 9：重建盒树前，清掉整份文档上的 libcss node data。\n"
+    " *\n"
+    " * 为什么必须清：libcss 把「每节点选择缓存」存成 libdom 的 user data\n"
+    " * （键 __ns_key_libcss_node_data），set_libcss_node_data() 写完会\n"
+    " * assert(old_node_data == NULL)（本文件 :1747）。上游从不二次选样式 ——\n"
+    " * html_finish_conversion() 见到 htmlc->select_ctx 非空就直接 return\n"
+    " * （注释原文 \"NetSurf has no concept of dynamically changing documents\"）。\n"
+    " * 所以一旦我们自己再跑一次 dom_to_box，第二趟刚进第一个元素就 abort\n"
+    " * （实测 sig=6 → #GP → sig=11 code=139，整个浏览器任务死掉）。\n"
+    " *\n"
+    " * ★ libdom 的坑（libdom/src/core/node.c:1782-1838，已逐行核对）：\n"
+    " *   dom_node_set_user_data(n, key, NULL, h, &old) 在「已有旧项」时**不会**派发\n"
+    " *   handler，只摘链、free 掉那层壳、把旧 data 经 *result 交回来。\n"
+    " *   所以旧 data 必须我们自己交给 css_libcss_node_data_handler(CSS_NODE_DELETED)\n"
+    " *   释放，否则每重建一次就泄漏一份 computed style。\n"
+    " *   另外 key 不存在时传 data=NULL 会插入一个空壳（node.c:1811-1827），\n"
+    " *   所以先 get 确认真有 data 再 set。\n"
+    " *\n"
+    " * 为什么 #include 放在这里而不是文件头：整个补丁是一段自包含的插入，\n"
+    " * 动文件头会让锚点变脆；文件尾的 include 对 C 完全合法。\n"
+    " */\n"
+    "#include <dom/walk.h>\n"
+    "\n"
+    "static void nscss_forget_node_data(dom_node *n)\n"
+    "{\n"
+    "\tvoid *old = NULL;\n"
+    "\tvoid *got = NULL;\n"
+    "\n"
+    "\tif (dom_node_get_user_data(n,\n"
+    "\t\t\tcorestring_dom___ns_key_libcss_node_data,\n"
+    "\t\t\t&old) != DOM_NO_ERR) {\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\tif (old == NULL) {\n"
+    "\t\treturn;\t\t\t/* 没缓存：别去 set，否则会插一个空壳 */\n"
+    "\t}\n"
+    "\tif (dom_node_set_user_data(n,\n"
+    "\t\t\tcorestring_dom___ns_key_libcss_node_data,\n"
+    "\t\t\tNULL, NULL, &got) != DOM_NO_ERR) {\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\tif (got != NULL) {\n"
+    "\t\t(void) css_libcss_node_data_handler(&selection_handler,\n"
+    "\t\t\t\tCSS_NODE_DELETED, NULL, n, NULL, got);\n"
     "\t}\n"
     "}\n"
+    "\n"
+    "static enum dom_walk_cmd nscss_forget_cb(enum dom_walk_stage stage,\n"
+    "\t\tdom_node_type type, dom_node *node, void *pw)\n"
+    "{\n"
+    "\t(void) type;\n"
+    "\t(void) pw;\n"
+    "\n"
+    "\tif (stage == DOM_WALK_STAGE_ENTER) {\n"
+    "\t\tnscss_forget_node_data(node);\n"
+    "\t}\n"
+    "\n"
+    "\treturn DOM_WALK_CMD_CONTINUE;\n"
+    "}\n"
+    "\n"
+    "/* 文档根也要清（libdom_treewalk 只回调 root 之下的节点）。 */\n"
+    "void nscss_clear_libcss_node_data(dom_node *root)\n"
+    "{\n"
+    "\tif (root == NULL) {\n"
+    "\t\treturn;\n"
+    "\t}\n"
+    "\n"
+    "\tnscss_forget_node_data(root);\n"
+    "\t(void) libdom_treewalk(DOM_WALK_ENABLE_ENTER,\n"
+    "\t\t\tnscss_forget_cb, root, NULL);\n"
+    "}\n"
+    "\n"
+    "css_error get_libcss_node_data(void *pw, void *node, void **libcss_node_data)\n"
+    "{\n"
+    "\t/* vimtu-patch hunk 9 标记行：让 before 在 after 里不再出现（幂等自检要求） */\n"
+    "\tdom_node *n = node;\n"
+)
+
+CSSH_BEFORE = (
+    "css_error node_is_visited(void *pw, void *node, bool *match);\n"
+    "\n"
+    "#endif\n"
+)
+
+CSSH_AFTER = (
+    "css_error node_is_visited(void *pw, void *node, bool *match);\n"
+    "\n"
+    "/* vimtu-patch hunk 10：重建盒树前清掉整份文档上的 libcss node data。\n"
+    " * 实现与「为什么必须清」见 select.c 的 hunk 9 注释。 */\n"
+    "void nscss_clear_libcss_node_data(dom_node *root);\n"
+    "\n"
+    "#endif\n"
 )
 
 
 def build_patches(path, which="dom"):
     """按目标文件分两组：dom = dom_event.c（1–4），html = html.c（5a/5b）。"""
     if which == "box":
+        return [{"id": hid, "path": path, "before": before, "after": after}
+                for (hid, before, after) in BOXPATCH]
+    if which == "css":
         return [
-            {"id": "hunk 7a box_construct.c 打点 helper", "path": path,
-             "before": H7A_BEFORE, "after": H7A_AFTER},
-            {"id": "hunk 7b dom_to_box start 打点（带 schedule 返回码）", "path": path,
-             "before": H7B_BEFORE, "after": H7B_AFTER},
-            {"id": "hunk 7c convert_xml_to_box step 打点", "path": path,
-             "before": H7C_BEFORE, "after": H7C_AFTER},
-            {"id": "hunk 7d convert_xml_to_box yield 打点", "path": path,
-             "before": H7D_BEFORE, "after": H7D_AFTER},
+            {"id": "hunk 9 select.c 二次选样式前清 libcss node data",
+             "path": path, "before": CSS_BEFORE, "after": CSS_AFTER},
+        ]
+    if which == "cssh":
+        return [
+            {"id": "hunk 10 select.h 导出 nscss_clear_libcss_node_data",
+             "path": path, "before": CSSH_BEFORE, "after": CSSH_AFTER},
         ]
     if which == "html":
         return [
@@ -572,6 +968,7 @@ H8A_AFTER = "\n".join([
     " */",
     "#include <stdarg.h>",
     "#include \"utils/nsurl.h\"",
+    "#include \"css/select.h\"",
     "",
     "static void html_reformat(struct content *c, int width, int height);",
     "",
@@ -629,6 +1026,14 @@ H8A_AFTER = "\n".join([
     "\t\tp++;",
     "\t}",
     "\treturn (ms > 0) ? (unsigned) ms : 1200u;",
+    "}",
+    "",
+    "/* 默认清；?clear=0 是反向对照（故意不清，判据必须红） */",
+    "static bool vimtu_box2_clear_on(html_content *c)",
+    "{",
+    "\tconst char *u = vimtu_box2_url(c);",
+    "",
+    "\treturn !((u != NULL) && (strstr(u, \"clear=0\") != NULL));",
     "}",
     "",
     "static void vimtu_box2_done(html_content *c, bool success);",
@@ -690,6 +1095,15 @@ H8A_AFTER = "\n".join([
     "\tc->bctx = newbctx;",
     "",
     "\tvimtu_box2_n++;",
+    "\t/* hunk 8c：二次选样式前清掉 libcss node data。不清 ⇒ 第二趟刚进第一个元素",
+    "\t * 就 assert(old_node_data == NULL) abort（css/select.c:1747）。 */",
+    "\tif (vimtu_box2_clear_on(c)) {",
+    "\t\tnscss_clear_libcss_node_data(html);",
+    "\t\tvimtu_box2_log(\"[HTML] box2 clear=1\\n\");",
+    "\t} else {",
+    "\t\tvimtu_box2_log(\"[HTML] box2 clear=0 reverse-control\\n\");",
+    "\t}",
+    "",
     "\terr = dom_to_box(html, c, vimtu_box2_done, &c->box_conversion_context);",
     "\tvimtu_box2_log(\"[HTML] box2 start n=%u ret=%d old_bctx=%p new_bctx=%p\\n\",",
     "\t\t       vimtu_box2_n, (int) err,",
@@ -807,7 +1221,7 @@ def main():
     ap.add_argument("--revert", action="store_true", help="回到上游原样")
     ap.add_argument("--file", default=None,
                     help="目标文件（缺省按 --which 选 dom_event.c / html.c）")
-    ap.add_argument("--which", default="dom", choices=("dom", "html", "box", "both"),
+    ap.add_argument("--which", default="dom", choices=("dom", "html", "box", "css", "cssh", "both"),
                     help="dom = dom_event.c 的 4 个 hunk；html = html.c 的 open/close 打点；"
                          "both = 先 dom 再 html（流水线用这个）")
     args = ap.parse_args()
@@ -815,9 +1229,10 @@ def main():
     # both：先把 dom_event.c 干完，再递归处理 html.c（保持"一步只动一个文件"的实现不变）
     if args.which == "both":
         rc = 0
-        for w, default in (("dom", DEFAULT_FILE), ("html", HTML_FILE)):
-            # 注意：box（hunk 7 诊断插桩）**不**放进 both —— 它是对 box_construct.c 的
-            # 纯诊断改动，本次由人工落盘（`--which box` 的状态自检有歧义，先不自动化）。
+        # 五组全进 both：上游重拉后一次重放就能把［BOX］打点/清缓存全部恢复。
+        for w, default in (("dom", DEFAULT_FILE), ("html", HTML_FILE),
+                           ("box", BOX_FILE), ("css", SELECT_C_FILE),
+                           ("cssh", SELECT_H_FILE)):
             sub = [sys.executable, os.path.abspath(__file__), "--which", w,
                    "--file", args.file if (args.file and w == "dom") else default]
             if args.check:
@@ -829,7 +1244,16 @@ def main():
         return rc
 
     if args.file is None:
-        args.file = DEFAULT_FILE if args.which == "dom" else HTML_FILE
+        if args.which == "dom":
+            args.file = DEFAULT_FILE
+        elif args.which == "box":
+            args.file = BOX_FILE
+        elif args.which == "css":
+            args.file = SELECT_C_FILE
+        elif args.which == "cssh":
+            args.file = SELECT_H_FILE
+        else:
+            args.file = HTML_FILE
 
     if not os.path.isfile(args.file):
         print("ERROR 找不到 %s（先跑 py -3 tools/fetch_port_sources.py）" % args.file)
