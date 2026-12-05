@@ -175,3 +175,16 @@ tests/js_m1_test.py              m1a 定时器回调改成可观测（__vimtu_lo
 `box_construct.c` 的续跑（它每 10 个元素 `guit->misc->schedule(0, convert_xml_to_box, ctx)`
 一次，返回值被丢弃）——很可能第二次转换所需的某个 `content` 侧状态在副本上是空的。
 镜像已回退到 hunk6 停用状态并复跑确认 M1-1 = 1081 px。
+
+## §10 插桩第二轮：两条判据被推翻 + 头号嫌疑换成调度器去重
+
+1. **[BROWSER] tick 有 12 条硬上限**（imtu_main.c:1545 	icks < 12u，t=2..24ms）：
+   所以此前"tick 归零 = 浏览器死了"的判定**不成立**；真正证据只有"done 缺失 + 页面空白"。
+2. **调度器去重键是 (cb,p) 且不含代次**（imtu_table.c:112/133），而 dom_to_box 的 ctx 是
+   malloc 的、ree 后地址可复用 ⇒ 第二趟转换的续跑定时器可能被 	imer_remove 静默删掉，
+   表现为"停在 10 个节点处再也不动"。头号嫌疑换成这一条。
+   插桩已加 ctx=%p（[BOX] start/yield 带 ctx），cc ok=37 fail=0，待带影子代码的那次开机读。
+3. 静态确认：convert_xml_to_box/ox_construct_element/ox_special.c/ox_normalise.c
+   **一次都没有** content_* 调用，也不读 ase.active/status/locked；转换路径只读
+   encoding/base_url/quirks/select_ctx/universal/media/unit_len_ctx/bctx 与 orms/frameset/iframe。
+   ⇒ 副本 memcpy 在这些字段上是可用的；真正会碰 c->bw 的只有 html_fetch_object 的**异步回调**。
