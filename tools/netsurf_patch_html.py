@@ -56,6 +56,8 @@ DEFAULT_FILE = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers
                            "html", "dom_event.c")
 HTML_FILE = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers",
                          "html", "html.c")
+BOX_FILE = os.path.join(ROOT, "third_party", "netsurf", "content", "handlers",
+                        "html", "box_construct.c")
 
 # ---------------------------------------------------------------------------
 # hunk 1 · include（锚点跨两行，保证 after 不包含 before）
@@ -331,8 +333,115 @@ H6_AFTER = (
 )
 
 
+# ---------------------------------------------------------------------------
+# hunk 7 · box_construct.c：第二次盒树转换的纯诊断插桩（不改任何行为）
+# ---------------------------------------------------------------------------
+# 目的：定位"副本上的 dom_to_box 进了函数却不回调"到底停在哪一步：
+#   * 没有 [BOX] step        → dom_to_box 的 schedule 没把转换跑起来（看 start 的 ret）
+#   * step 有、yield 反复出现且 i 不增 → 在 box_construct_element/next_node 里打转
+#   * step 有、既无 yield 也无 done  → 卡在某一次迭代内部（分配/遍历死循环）
+# 只加 write(1) 打点；唯一"改动"是把 return schedule(...) 拆成先存再 return。
+H7A_BEFORE = (
+    "}\n"
+    "\n"
+    "\n"
+    "/* exported function documented in html/box_construct.h */\n"
+    "nserror\n"
+    "dom_to_box(dom_node *n,\n"
+)
+
+H7A_AFTER = (
+    "}\n"
+    "\n"
+    "\n"
+    "/* vimtu-patch（纯诊断）：盒树转换的阶段打点，不改任何行为。 */\n"
+    "#include <unistd.h>\n"
+    "#include <stdio.h>\n"
+    "static int vimtu_box_run = 0;\n"
+    "static int vimtu_box_cur = 0;\n"
+    "static void vimtu_box_log(const char *tag, int i, int ret)\n"
+    "{\n"
+    "\tchar vtb[96];\n"
+    "\tint vn = snprintf(vtb, sizeof(vtb), \"[BOX] %s run=%d i=%d ret=%d\\n\",\n"
+    "\t\t\t  tag, vimtu_box_cur, i, ret);\n"
+    "\tif (vn > 0) {\n"
+    "\t\t(void) write(1, vtb,\n"
+    "\t\t\t     (size_t) ((vn < (int) sizeof(vtb)) ? vn : (int) sizeof(vtb) - 1));\n"
+    "\t}\n"
+    "}\n"
+    "\n"
+    "\n"
+    "/* exported function documented in html/box_construct.h */\n"
+    "nserror\n"
+    "dom_to_box(dom_node *n,\n"
+)
+
+H7B_BEFORE = (
+    "\t*box_conversion_context = ctx;\n"
+    "\n"
+    "\treturn guit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
+)
+
+H7B_AFTER = (
+    "\t*box_conversion_context = ctx;\n"
+    "\n"
+    "\t{\n"
+    "\t\t/* vimtu-patch（纯诊断）：把 schedule 的返回码打出来（首次 vs 第二次）。 */\n"
+    "\t\tnserror vret;\n"
+    "\t\tvimtu_box_cur = ++vimtu_box_run;\n"
+    "\t\tvret = guit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
+    "\t\tvimtu_box_log(\"start\", 0, (int) vret);\n"
+    "\t\treturn vret;\n"
+    "\t}\n"
+)
+
+H7C_BEFORE = (
+    "\tconst uint32_t max_processed_before_yield = 10;\n"
+    "\n"
+    "\tdo {\n"
+    "\t\tconvert_children = true;\n"
+)
+
+H7C_AFTER = (
+    "\tconst uint32_t max_processed_before_yield = 10;\n"
+    "\n"
+    "\tvimtu_box_log(\"step\", (int) num_processed, -1);\n"
+    "\n"
+    "\tdo {\n"
+    "\t\tconvert_children = true;\n"
+)
+
+H7D_BEFORE = (
+    "\t/* More work to do: schedule a continuation */\n"
+    "\tguit->misc->schedule(0, (void *)convert_xml_to_box, ctx);\n"
+    "}\n"
+)
+
+H7D_AFTER = (
+    "\t/* More work to do: schedule a continuation */\n"
+    "\t{\n"
+    "\t\t/* vimtu-patch（纯诊断）：每次让出都打点 —— i 不增说明在原地打转。 */\n"
+    "\t\tnserror vret = guit->misc->schedule(0, (void *)convert_xml_to_box,\n"
+    "\t\t\t\t\t\t   ctx);\n"
+    "\t\tvimtu_box_log(\"yield\", (int) num_processed, (int) vret);\n"
+    "\t}\n"
+    "}\n"
+)
+
+
 def build_patches(path, which="dom"):
     """按目标文件分两组：dom = dom_event.c（1–4），html = html.c（5a/5b）。"""
+    if which == "box":
+        return [
+            {"id": "hunk 7a box_construct.c 打点 helper", "path": path,
+             "before": H7A_BEFORE, "after": H7A_AFTER},
+            {"id": "hunk 7b dom_to_box start 打点（带 schedule 返回码）", "path": path,
+             "before": H7B_BEFORE, "after": H7B_AFTER},
+            {"id": "hunk 7c convert_xml_to_box step 打点", "path": path,
+             "before": H7C_BEFORE, "after": H7C_AFTER},
+            {"id": "hunk 7d convert_xml_to_box yield 打点", "path": path,
+             "before": H7D_BEFORE, "after": H7D_AFTER},
+        ]
     if which == "html":
         return [
             {"id": "hunk 5i html.c 补 include（stdio/unistd）", "path": path,
@@ -455,7 +564,7 @@ def main():
     ap.add_argument("--revert", action="store_true", help="回到上游原样")
     ap.add_argument("--file", default=None,
                     help="目标文件（缺省按 --which 选 dom_event.c / html.c）")
-    ap.add_argument("--which", default="dom", choices=("dom", "html", "both"),
+    ap.add_argument("--which", default="dom", choices=("dom", "html", "box", "both"),
                     help="dom = dom_event.c 的 4 个 hunk；html = html.c 的 open/close 打点；"
                          "both = 先 dom 再 html（流水线用这个）")
     args = ap.parse_args()
@@ -464,6 +573,8 @@ def main():
     if args.which == "both":
         rc = 0
         for w, default in (("dom", DEFAULT_FILE), ("html", HTML_FILE)):
+            # 注意：box（hunk 7 诊断插桩）**不**放进 both —— 它是对 box_construct.c 的
+            # 纯诊断改动，本次由人工落盘（`--which box` 的状态自检有歧义，先不自动化）。
             sub = [sys.executable, os.path.abspath(__file__), "--which", w,
                    "--file", args.file if (args.file and w == "dom") else default]
             if args.check:
