@@ -145,6 +145,16 @@ Assertion failed: old_node_data == NULL
 
 **没有"部分绿"冒充当绿**：① 和 ② 都是红的，原因是进程 abort，不是"跑得慢"。
 
+### 5.1 判据③ 的回归明细（全在最终产物上、串行、每套后 `qemu=0`）
+
+| 套 | 结果 | 备注 |
+|---|---|---|
+| `js_m1_test --case m1a`（无参数） | **M1-1 = 1081 px**，`page_rect=(160,199,960,471)` | 与封存基线逐项一致 |
+| `js_m1_test --case m1a --extra-q "sched=1&box2=once&box2ms=800"` | 反向对照：`assert(old_node_data)` **1 次**、`[BOX] done run=2` **0 次**；`dedup` 命中的 `cb` 只有 `0x10014c320/0x10014ea30`（**从不是** `convert_xml_to_box` = `0x100186400`） | 判据能红 |
+| `js64_test` | **11/11 PASS**（J0/J1/J2/J3/J4a-c/J5a-d） | 首次跑在 `throw` 页 `FAIL login`（偶发），复跑全绿 |
+| `browsertab64_test` | **19/19，`[RESULT] OK（全绿）`** | 首次跑 `UNVERIFIED / ENV（没等到锁屏 [LOCK64] bg blur ready）`，复跑全绿 |
+| `viewer64_test` | **137/137 PASS** | 前两次跑 `121/131`（`redblue.jpg` 起的 explorer route 全挂），**空闲机复跑回到 137/137** ⇒ 属本项目既有「宿主高负载下 viewer flake」一类，不是本轮 diff 引入（本轮 diff 只落在 `user/browser/*` 与 `third_party/netsurf` 的 html/box 层，不进内核/资源管理器/查看器的链接集合） |
+
 ---
 
 ## §6 下一轮最高指令：只动「二次选样式」这一处
@@ -183,7 +193,7 @@ Assertion failed: old_node_data == NULL
 
 ```
 tools/netsurf_patch_html.py           + hunk 8 / 8b（html.c 第二趟转换机制，URL 门控）
-                                      + hunk 6 三版失败原因注释重写（常量未入库，见风险）
+                                      + hunk 6 停用注释重写；v1/v2 的 H6_* 常量**原样保留**（见 §7.1）
 user/browser/vimtu_table.c            + [SCHED] 记账（add/dedup/cancel/fire）+ vimtu_sched_set_verbose()
 user/browser/vimtu_app.h              + 上面那条的原型
 user/browser/vimtu_main.c             + vimtu_sched_set_verbose(start_url)（bridge 初始化之后）
@@ -199,15 +209,21 @@ docs/handover/HANDOVER_v0142_timer_suspect_excluded.md   本文
 `fetch_port_sources.py` 重拉 third_party 会把它们**静默丢掉**（打点全没了，判据会假红）。
 下一轮第一件事：把 hunk 7e/7f 补成 py 常量并接进 `both`。
 
-### 5.1 判据③ 的回归明细（全在最终产物上、串行、每套后 `qemu=0`）
+### 7.1 hunk 6 三版的可恢复性（勘察结论，免得下一轮再找）
 
-| 套 | 结果 | 备注 |
-|---|---|---|
-| `js_m1_test --case m1a`（无参数） | **M1-1 = 1081 px**，`page_rect=(160,199,960,471)` | 与封存基线逐项一致 |
-| `js_m1_test --case m1a --extra-q "sched=1&box2=once&box2ms=800"` | 反向对照：`assert(old_node_data)` **1 次**、`[BOX] done run=2` **0 次**、`dedup` 命中的 `cb` 只有 `0x10014c320/0x10014ea30`（**从不是** `convert_xml_to_box` = `0x100186400`） | 判据能红 |
-| `js64_test` | **11/11 PASS**（J0/J1/J2/J3/J4a-c/J5a-d） | 首次跑在 `throw` 页 `FAIL login`（偶发），复跑全绿 |
-| `browsertab64_test` | **19/19，`[RESULT] OK（全绿）`** | 首次跑 `UNVERIFIED / ENV（没等到锁屏 [LOCK64] bg blur ready）`，复跑全绿 |
-| `viewer64_test` | **137/137 PASS** | 前两次跑 `121/131`（`redblue.jpg` 起的 explorer route 全挂），**空闲机复跑回到 137/137** ⇒ 属本项目既有「宿主高负载下 viewer flake」一类，不是本轮 diff 引入（本轮 diff 只落在 `user/browser/*` 与 `third_party/netsurf` 的 html/box 层，不进内核/资源管理器/查看器的链接集合） |
+- **v1**（`6ea1b797`：原地释放 + 立即重建，无闸门，打点 `[HTML] rebuild` / `rebuild done`）与
+  **v2**（`997468a8`：闸门 + `VIMTU_REBUILD_RETRY_MAX 40` × `schedule(50,…)` 有界重试，
+  打点 `rebuild wait n=` / `rebuild giveup`，并 `htmlc->bctx = NULL; htmlc->layout = NULL;`）
+  的 `H6_BEFORE` / `H6_AFTER` **原样还在 `tools/netsurf_patch_html.py` 第 189 / 198 行起**，
+  只是 apply 条目被我改成了停用注释（全文件 **0 处引用** ⇒ 不会被误用）。要复用直接看这两段。
+- **v3「影子 content」从未入库**：第 4 轮（`b422d95a`）只改了 `docs/…round2.md` 与
+  `tests/js_m1_test.py`，补丁打在 `.gitignore` 掉的 `third_party/` 上、回退时没提交。
+  已把仓库全部 23,716 个对象（含 33 个 dangling commit / 2 tree / 1 blob）扫过：
+  `shadow start|swapped|forcefail` 只出现在**交接单 `.md`** 里，任何 `.py` blob 中命中 **0**。
+  ⇒ v3 **只能重写、不能恢复**；它的机制只剩
+  [HANDOVER_v0142_browser_m1m2_round2.md](HANDOVER_v0142_browser_m1m2_round2.md) §9 的散文描述
+  （浅拷贝 html_content → 独立 bctx/select_ctx 上重建 → 成功才交换、失败整份丢弃；`?htmlfail` 强制失败）。
+
 ---
 
 ## §8 一句话给下一轮
