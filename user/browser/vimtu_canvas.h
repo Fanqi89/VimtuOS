@@ -53,7 +53,9 @@ struct vimtu_canvas *vimtu_canvas_active(void);
 /* 裁剪：与 surface 边界求交（画到框外一律丢弃，绝不越界写像素） */
 void vimtu_canvas_clip(struct vimtu_canvas *c, int x0, int y0, int x1, int y1);
 
-/* 纯色填充（colour = 0x00RRGGBB，与 NetSurf 的 colour 同口径） */
+/* 纯色填充（colour = 0x00RRGGBB，本画布口径）。
+ * 注意：NetSurf 的 `colour` 是 **0x00BBGGRR**，不是这个口径 —— 别照字面直传，
+ * 换算点在 vimtu_plot.c 的 ns_col()（v0.14.2 之前就是漏了这一下，红画成蓝）。 */
 void vimtu_canvas_fill(struct vimtu_canvas *c, int x, int y, int w, int h, uint32_t colour);
 
 /* 1px/多 px 边框（只画矩形描边） */
@@ -71,6 +73,10 @@ void vimtu_plot_frame_begin(void);
 /* ★ v0.13：让**下一帧**完整打印 [PLOT] text/bitmap/rect 的前 8 笔。
  * 在 "[BROWSER] render …" 之后调用 —— 那一帧才是有内容的帧（前几帧页面还空着）。 */
 void vimtu_plot_log_next_frame(void);
+
+/* ★ v0.14.2 D2：NetSurf 的 colour 是 0x00BBGGRR，画布口径是 0x00RRGGBB —— 换算在
+ * vimtu_plot.c 里一次做完（见那里的长注释）。URL 带 rgbsw=0 关掉换算，仅供反向对照。 */
+void vimtu_plot_set_colour_swap(const char *url);
 
 /* 文字：x = 笔位左端，baseline = 基线 y（NetSurf plotter 的 y 就是基线）。
  * 字形只覆盖 ASCII，其余字符画一个"缺字块"，不假装有字形。 */

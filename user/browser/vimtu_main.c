@@ -1407,6 +1407,9 @@ static int vimtu_main(int argc, char **argv, char **envp)
      * 为什么要在启动时交给它 URL：这条链的证据是"谁的续跑被按 (cb,p) 去重摘掉"，
      * 只有在带 sched=1 的那次开机才需要，产品环境一个字节都不打。 */
     vimtu_sched_set_verbose(start_url);
+    /* ★ v0.14.2 D2：填充色 R/B 互换的唯一换算点在 plotter（NetSurf 的 colour 是 BGR，
+     * 画布是 RGB）。默认开；URL 带 rgbsw=0 才关 —— 那是"撤掉修复必须回到互换色"的反向对照。 */
+    vimtu_plot_set_colour_swap(start_url);
     /* ★ v0.12.15：取页并发压到 4 / 单主机 2。
      *   现场：真实页面的图片（ts1.tc.mm.bing.net）拿得到 200，但正文永远收不完
      *   —— 本系统是自研 socket 栈 + 轮询式网卡（没有收包中断），十几路 TLS 同时挂着时

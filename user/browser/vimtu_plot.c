@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>              /* strstr：rgbsw=0 反向对照开关 */
 
 /* utils/errors.h 必须先来：netsurf 系列头 里用了 nserror 却不自带这个头 */
 #include "utils/errors.h"
@@ -47,6 +48,33 @@ static unsigned g_plot_rect_n;
 static unsigned g_plot_frame_n;
 static int g_plot_arm;              /* 1 = 下一帧要完整打印 */
 static int g_plot_log_this_frame;   /* 本帧是否打印（frame_begin 里从 arm 取） */
+
+/* ★ v0.14.2 D2（填充色 R/B 互换）：NetSurf 的 colour 是 **0x00BBGGRR**，不是 0x00RRGGBB。
+ *   上游证据：include/netsurf/css.h:35 `nscss_color_to_ns()` 把 libcss 的 AARRGGBB 显式换成
+ *   BGR；plot_style.h:181 的亮度权重按 B 在 bit16、svg.c:188 有 `BGR()` 宏、NS_TRANSPARENT
+ *   是 0x01000000。本前端的画布是 XRGB8888（vimtu_canvas.c 按 (c>>16)&0xFF = R 落地），
+ *   所以 **plotter→canvas 这一个交界就是唯一该换算的地方**：不换 = 红画成蓝（历史缺陷 D2，
+ *   实测 `#ff0000` 画成 0000FF、`#ff8000` 画成 0080FF）。
+ *   不要在 libcss / css.h 侧再动：那是上游约定，动了会把整条链搞坏。
+ *
+ *   `?rgbsw=0` 关掉换算 —— 这就是"撤掉修复必须回到互换色"的反向对照开关（默认开）。 */
+static int g_plot_rgb_sw = 1;
+
+void vimtu_plot_set_colour_swap(const char *url)
+{
+    g_plot_rgb_sw = (url != NULL && strstr(url, "rgbsw=0") != NULL) ? 0 : 1;
+}
+
+/* 0x00BBGGRR（NetSurf）-> 0x00RRGGBB（画布）。顶字节原样保留：NS_TRANSPARENT 是 0x01000000，
+ * 它是一个标志位而不是 alpha，翻掉就丢了"透明"语义。 */
+static uint32_t ns_col(uint32_t c)
+{
+    if (!g_plot_rgb_sw) {
+        return c;
+    }
+    return (c & 0xFF000000u) | ((c & 0x000000FFu) << 16) | (c & 0x0000FF00u) |
+           ((c >> 16) & 0x000000FFu);
+}
 
 void vimtu_plot_log_next_frame(void)
 {
@@ -128,7 +156,8 @@ static nserror vimtu_plot_disc(const struct redraw_context *ctx, const plot_styl
     if (c == NULL || pstyle == NULL || radius <= 0) {
         return NSERROR_OK;
     }
-    colour = (pstyle->fill_type != PLOT_OP_TYPE_NONE) ? pstyle->fill_colour : pstyle->stroke_colour;
+    colour = ns_col((pstyle->fill_type != PLOT_OP_TYPE_NONE) ? pstyle->fill_colour
+                                                             : pstyle->stroke_colour);
 
     /* 逐行填：对每一行求半宽，得到一个正圆（不追求子像素精度） */
     for (dy = -radius; dy <= radius; dy++) {
@@ -191,7 +220,7 @@ static nserror vimtu_plot_line(const struct redraw_context *ctx, const plot_styl
     if (pstyle->stroke_type == PLOT_OP_TYPE_NONE) {
         return NSERROR_OK;
     }
-    colour = pstyle->stroke_colour;
+    colour = ns_col(pstyle->stroke_colour);
     thickness = stroke_width(pstyle);
 
     draw_line(c, line->x0, line->y0, line->x1, line->y1, thickness, colour);
@@ -216,15 +245,19 @@ static nserror vimtu_plot_rectangle(const struct redraw_context *ctx, const plot
 
     g_plot_rect_n++;
     if (plot_should_log() && g_plot_rect_n <= 8u) {
-        vimtu_log("[PLOT] rect n=%u %d,%d..%d,%d fill=%d c=%06X\n", g_plot_rect_n,
+        /* c= 是**真正落到画布**的值（换算后，判据拿它跟像素逐值比对）；
+         * ns= 是 NetSurf 交来的原始 0x00BBGGRR —— 两个都打，D2 的换算可核对。 */
+        vimtu_log("[PLOT] rect n=%u %d,%d..%d,%d fill=%d c=%06X ns=%06X\n", g_plot_rect_n,
                   r->x0, r->y0, r->x1, r->y1, (int)pstyle->fill_type,
+                  (unsigned)(ns_col(pstyle->fill_colour) & 0xFFFFFFu),
                   (unsigned)(pstyle->fill_colour & 0xFFFFFFu));
     }
     if (pstyle->fill_type != PLOT_OP_TYPE_NONE) {
-        vimtu_canvas_fill(c, r->x0, r->y0, w, h, pstyle->fill_colour);
+        vimtu_canvas_fill(c, r->x0, r->y0, w, h, ns_col(pstyle->fill_colour));
     }
     if (pstyle->stroke_type != PLOT_OP_TYPE_NONE) {
-        vimtu_canvas_frame(c, r->x0, r->y0, w, h, stroke_width(pstyle), pstyle->stroke_colour);
+        vimtu_canvas_frame(c, r->x0, r->y0, w, h, stroke_width(pstyle),
+                           ns_col(pstyle->stroke_colour));
     }
     return NSERROR_OK;
 }
@@ -299,7 +332,7 @@ static nserror vimtu_plot_polygon(const struct redraw_context *ctx, const plot_s
         for (i = 0; i + 1 < (unsigned int)nxs; i += 2) {
             int w = xs[i + 1] - xs[i];
             if (w > 0) {
-                vimtu_canvas_fill(c, xs[i], y, w, 1, pstyle->fill_colour);
+                vimtu_canvas_fill(c, xs[i], y, w, 1, ns_col(pstyle->fill_colour));
             }
         }
     }
@@ -393,19 +426,29 @@ static nserror vimtu_plot_text(const struct redraw_context *ctx, const plot_font
                                int x, int y, const char *text, size_t length)
 {
     struct vimtu_canvas *c = cv_of(ctx);
+    plot_font_style_t fs;
+    const plot_font_style_t *use = fstyle;
 
     if (c == NULL || text == NULL || length == 0) {
         return NSERROR_OK;
+    }
+    if (fstyle != NULL) {
+        /* 文字色也是 NetSurf 的 0x00BBGGRR：换成画布口径再交下去。
+         * 地址栏/标签页那些我们自己的文字不走这条路（直接调 canvas），口径不受影响。 */
+        fs = *fstyle;
+        fs.foreground = ns_col(fs.foreground);
+        fs.background = ns_col(fs.background);
+        use = &fs;
     }
     g_plot_text_n++;
     if (plot_should_log() && g_plot_text_n <= 8u) {
         vimtu_log("[PLOT] text n=%u x=%d y=%d len=%u fg=%06X size=%d\n",
                   g_plot_text_n, x, y, (unsigned)length,
-                  (unsigned)(fstyle != NULL ? (fstyle->foreground & 0xFFFFFFu) : 0u),
-                  (int)(fstyle != NULL ? fstyle->size : 0));
+                  (unsigned)(use != NULL ? (use->foreground & 0xFFFFFFu) : 0u),
+                  (int)(use != NULL ? use->size : 0));
     }
     /* y 是基线（NetSurf 的契约），坐标已经是画布坐标 */
-    vimtu_canvas_text(c, fstyle, x, y, text, length);
+    vimtu_canvas_text(c, use, x, y, text, length);
     return NSERROR_OK;
 }
 

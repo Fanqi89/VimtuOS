@@ -156,14 +156,15 @@ setTimeout(function () {
 </script>"""
 
 # --- 页 m1css：**零 JS** 的静态 class —— 只问"CSS 规则本身生效吗" ---------------
-# 为什么要这一页：/m1a 的 M1-2 里 `.ok2` 一直不出色，而 `.ok1` 出。
-# 两者差别只有"类是在解析期加的还是在定时器里加的"。这一页把类直接写死在 HTML 上，
-# 于是：C2 绿 ⇒ 规则没问题、锅在 JS/属性路径；C2 灰 ⇒ 规则/匹配本身有问题。
-# 零 JS 静态 class 页。三块只差 class，位置固定：sw / sw ok1 / sw ok2。
-# 判据（见 case_css_probe）：ok2 那块必须画成 #00CC00；反向对照页（规则删掉）必须还灰。
+# 为什么保留这一页：它把"类是否匹配"和"JS/属性路径"彻底分开。
+# ★ v0.14.2 D2：原来只放三块（sw / sw ok1 / sw ok2），而 ok2 的 #00cc00 在 R/B 互换下
+#   G 对称、看不见，于是"填充色互换"这个大缺陷在判据里挂了一整轮。现在钉成五块，
+#   红 (#ff0000)、蓝 (#0000ff)、橙 (#ff8000) 三对都不对称，互换必红。
 M1CSS_BODY = ("""<div id="C1" class="sw" style="left:10px;top:10px"></div>
 <div id="C2" class="sw ok1" style="left:10px;top:70px"></div>
-<div id="C3" class="sw ok2" style="left:10px;top:130px"></div>""")
+<div id="C3" class="sw ok2" style="left:10px;top:130px"></div>
+<div id="C4" class="sw ok3" style="left:10px;top:190px"></div>
+<div id="C5" class="sw ok5" style="left:10px;top:250px"></div>""")
 
 M1CSS = ("""<!doctype html><html><head><meta charset="utf-8"><title>m1css</title><style>%s</style></head><body>
 %s
@@ -597,16 +598,48 @@ def last_page_rect(vm):
     return rect
 
 
+CSS_PAGE_BLOCKS = (("C1", 10, "DDDDDD"),    # class="sw"
+                   ("C2", 70, "FF0000"),    # class="sw ok1"  #ff0000  ★ D2 第一对（红）
+                   ("C3", 130, "00CC00"),   # class="sw ok2"  #00cc00（G 对称，抓不住互换）
+                   ("C4", 190, "0000FF"),   # class="sw ok3"  #0000ff  ★ D2 对偶（蓝）
+                   ("C5", 250, "FF8000"))   # class="sw ok5"  #ff8000  ★ D2 第二对（橙）
+
+
+def sample_css_blocks(ctx, tag, pr, keep_name):
+    """截一张图，按 doc 偏移逐块取主色。返回 {块名: 'RRGGBB' 或 None}。"""
+    p = os.path.join(ctx["tmp"], "css%s.ppm" % tag)
+    keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), keep_name)
+    got = shot(ctx["mon"], p)
+    if got:
+        shutil.copyfile(p, keep)
+    print("  [shot] %s page_rect=%s" % (keep, pr))
+    if got and pr and block_color(keep, pr, 10, 70)[0] == (255, 255, 255):
+        time.sleep(3.5)
+        got = shot(ctx["mon"], p)
+        if got:
+            shutil.copyfile(p, keep)
+            print("  [shot] retry（首帧全白）")
+    h = {}
+    for cname, dy, _exp in CSS_PAGE_BLOCKS:
+        c = block_color(keep, pr, 10, dy)[0] if (got and pr) else None
+        h[cname] = None if c is None else "%02X%02X%02X" % c
+        print("    %s doc_y=%-4d 主色=%r" % (cname, dy, h[cname]))
+    return h
+
+
 def case_css_probe(base, tmp_root):
     """判据：零 JS 静态 class 必须上色；删掉规则必须还灰。
 
     两道证据：① 绘制器的 [PLOT] rect c=RRGGBB（精确、不受合成影响）；
               ② 截图逐块取主色（必须先等到首绘、并把指针移进窗口）。
+    ★ D2（填充色 R/B 互换）的判据就是这里 C2/C4/C5 三对：红、蓝、橙。
+      只用 #00cc00 这类 G 对称色是抓不住互换的 —— 上一轮就是这么漏过去的。
     """
     ok = True
     for url, tag in ((base + "/m1css", "P"), (base + "/m1css0", "Q")):
         print("\n[case] css   %s（%s）"
-              % (url, "静态 class 应上色 00CC00" if tag == "P" else "反向对照：规则删掉应全灰"))
+              % (url, "D2：静态 class 必须画成 CSS 声明的颜色" if tag == "P" else
+                 "反向对照：规则删掉应全灰"))
         ctx = boot(url, tag, tmp_root)
         try:
             if not ctx["ok"]:
@@ -618,39 +651,63 @@ def case_css_probe(base, tmp_root):
             time.sleep(1.5)
             pr = last_page_rect(ctx["vm"])
             plates = plot_colors(ctx["vm"])
+            pcols = [x[4] for x in plates]
             print("  [plot] %s" % [(x, y, c) for (x, y, _x1, _y1, c) in plates])
-            p = os.path.join(ctx["tmp"], "css%s.ppm" % tag)
-            got = shot(ctx["mon"], p)
-            keep = os.path.join(os.environ.get("PI_SCRATCH_DIR", ctx["tmp"]), "js_m1_css%s.ppm" % tag)
-            if got:
-                shutil.copyfile(p, keep)
-            print("  [shot] %s page_rect=%s" % (keep, pr))
-            if got and pr and block_color(keep, pr, 10, 130)[0] == (255, 255, 255):
-                time.sleep(3.5)
-                if shot(ctx["mon"], p):
-                    shutil.copyfile(p, keep)
-                    print("  [shot] retry（首帧全白）")
-
-            h = []
-            for name, dy in (("C1", 10), ("C2", 70), ("C3", 130)):
-                c = block_color(keep, pr, 10, dy)[0] if (got and pr) else None
-                h.append(None if c is None else "%02X%02X%02X" % c)
-                print("    %s doc_y=%-4d 主色=%r" % (name, dy, h[-1]))
+            h = sample_css_blocks(ctx, tag, pr, "js_m1_css%s.ppm" % tag)
 
             if tag == "P":
-                ok &= check("css 静态页 C1(sw) 是灰 DDDDDD", h[0] == "DDDDDD",
-                            "实测 %r（plot=%r）" % (h[0], [x[4] for x in plates]))
-                ok &= check("css 静态页 C3(sw ok2) **上色 00CC00**", h[2] == "00CC00",
-                            "实测 %r（plot=%r）" % (h[2], [x[4] for x in plates]))
-                print("  [note] C2(sw ok1) 实测 %r，CSS 声明 FF0000 —— 若为 0000FF 说明"
-                      "填充色 R/B 互换了（独立缺陷，见交接单）" % (h[1],))
+                for cname, dy, exp in CSS_PAGE_BLOCKS:
+                    ok &= check("css 静态页 %s(doc_y=%d) 必须画成 %s" % (cname, dy, exp),
+                                h.get(cname) == exp,
+                                "实测 %r（plot=%r）" % (h.get(cname), pcols))
+                # 绘制器自己也必须换过：红块在 [PLOT] 里就该是 FF0000，蓝块是 0000FF
+                ok &= check("css [PLOT] c= 与像素同向（FF0000 与 0000FF 同时出现）",
+                            "FF0000" in pcols and "0000FF" in pcols, "plot=%r" % (pcols,))
             else:
-                ok &= check("css 反向对照：C3(sw ok2) 规则删掉后**必须还灰**", h[2] == "DDDDDD",
-                            "实测 %r（plot=%r）" % (h[2], [x[4] for x in plates]))
-                ok &= check("css 反向对照：三块都灰", len(set(h)) == 1 and h[0] == "DDDDDD",
+                ok &= check("css 反向对照：C3(sw ok2) 规则删掉后**必须还灰**",
+                            h.get("C3") == "DDDDDD", "实测 %r（plot=%r）" % (h.get("C3"), pcols))
+                ok &= check("css 反向对照：五块都灰",
+                            len(set(h.values())) == 1 and h.get("C1") == "DDDDDD",
                             "实测 %r" % (h,))
         finally:
             finish(ctx, tag)
+    return ok
+
+
+def case_css_swap(base, tmp_root):
+    """D2 的反向对照：同一页 + `?rgbsw=0`（关掉 plotter 的 BGR→RGB 换算）。
+
+    ★ 判据强度不变、期望值对调：C2(#ff0000) 必须**又变回** 0000FF、C4(#0000ff) 变回 FF0000。
+      这一条是"修复真的在换算、不是把某个常量写死"的证据：
+      正向绿 + 反向也绿 ⇒ 走的是真换算；反向若也画成 FF0000 ⇒ 判据无效。
+    """
+    ok = True
+    url = base + "/m1css?rgbsw=0"
+    print("\n[case] css-swap   %s（反向对照：撤掉修复必须回到互换色）" % url)
+    ctx = boot(url, "S", tmp_root)
+    try:
+        if not ctx["ok"]:
+            return check("css-swap 页面加载", False, "boot 失败")
+        nr = wait_painted(ctx["vm"])
+        print("  [wait] 等到非白 PLOT 块，共 %d 条 [PLOT] rect" % nr)
+        bt.mouse_goto(ctx["mon"], 500, 300)
+        time.sleep(1.5)
+        pr = last_page_rect(ctx["vm"])
+        plates = plot_colors(ctx["vm"])
+        pcols = [x[4] for x in plates]
+        print("  [plot] %s" % [(x, y, c) for (x, y, _x1, _y1, c) in plates])
+        h = sample_css_blocks(ctx, "S", pr, "js_m1_cssswap.ppm")
+
+        ok &= check("css-swap C1(sw) 仍是灰 DDDDDD", h.get("C1") == "DDDDDD",
+                    "实测 %r" % (h.get("C1"),))
+        ok &= check("css-swap C2(#ff0000) **回到互换色 0000FF**", h.get("C2") == "0000FF",
+                    "实测 %r（plot=%r）" % (h.get("C2"), pcols))
+        ok &= check("css-swap C4(#0000ff) **回到互换色 FF0000**", h.get("C4") == "FF0000",
+                    "实测 %r（plot=%r）" % (h.get("C4"), pcols))
+        ok &= check("css-swap [PLOT] c= 同样是互换色", "0000FF" in pcols and "FF0000" in pcols,
+                    "plot=%r" % (pcols,))
+    finally:
+        finish(ctx, "S")
     return ok
 
 
@@ -685,8 +742,11 @@ def main():
         # late 不进默认集合：它必须配 ?box2=once&box2ms=… 才可能绿，
         # 不配就是反向对照（应当红），不能污染默认四套的结论。
         d = case_late(base, tmp_root, q) if want == "late" else None
-        if want == "css":
-            case_css_probe(base, tmp_root)
+        if want in ("css", "cssswap"):
+            if want == "css":
+                case_css_probe(base, tmp_root)          # 正向：必须画成 CSS 声明的颜色
+            else:
+                case_css_swap(base, tmp_root)           # 反向：?rgbsw=0 必须回到互换色
             npass = sum(1 for _, o, _ in RESULTS if o)
             print("\njs_m1_test: %d/%d PASS" % (npass, len(RESULTS)))
             return 0 if npass == len(RESULTS) and RESULTS else 1
