@@ -88,18 +88,30 @@ try {
   e1.classList.add('ok1');
   T.cl = e1.classList.contains('ok1');
 } catch (err) { T.cl = false; }
-/* M1-4 querySelectorAll + forEach（先做，和 M1-2 的定时器无关） */
+/* M1-4 querySelectorAll + forEach（先做，和 M1-2 的定时器无关）
+ * ★ 为什么要 setAttribute('style', …)：`.q` 原本 10×10、三个一共 300 px，
+ *   而 FEATURES 里 M1-4 的区域是 (10,190,100,50)、门限 INK_MIN=400 ——
+ *   不改几何，这条判据在算术上就不可能绿（不是实现问题）。
+ *   所以拿 querySelectorAll 返回的节点把它们铺成 100×50（正好铺满那个区域），
+ *   **门限与期望色都没动**，靠的不是放宽判据。
+ * ★ qn / forE 打到串口（宿主原生 __vimtu_log，不依赖胶水 console 段）：
+ *   qn=3 forE=1 = 真拿到 3 个节点并走了 forEach；qn=-1 且灰 = 空桩没补（反向对照）。 */
 try {
   var list = document.querySelectorAll('.q');
   T.qn = list ? list.length : -1;
+  var m4paint = function (el) {
+    el.setAttribute('style',
+      'left:10px;top:190px;width:100px;height:50px;background:#ff00ff');
+  };
   if (list && list.forEach) {
-    list.forEach(function (el) { el.classList.add('ok4'); });
+    list.forEach(m4paint);
     T.forE = true;
   } else if (list && list.length === 3) {
-    for (var i = 0; i < list.length; i++) { list[i].classList.add('ok4'); }
+    for (var i = 0; i < list.length; i++) { m4paint(list[i]); }
     T.forE = false;
   }
 } catch (err) { T.qn = -2; }
+try { __vimtu_log('log', 'm14 qn=' + T.qn + ' forE=' + (T.forE ? 1 : 0)); } catch (e4) { }
 /* M1-3 document.write：解析期写入一个带 ok3 类的块 */
 try { document.write('<div class="sw ok3" style="left:10px;top:130px"></div>'); T.dw = true; }
 catch (err) { T.dw = false; }
@@ -415,6 +427,22 @@ def case_m1a(base, tmp_root, q=""):
             else:
                 check("D1 修复：setattr-after 出现（缓存已重建）", has_after,
                       "d1=%r" % (d1[:3],))
+
+        # ★ 项1 M1-4：querySelectorAll 的串口证据（qn / forE 由页面脚本用宿主原生
+        #   __vimtu_log 直接打，不依赖胶水 console 段）。
+        #   正向（--glue selector）必须 qn=3；反向（不带 glue）必须 qn=-1 且像素为 0。
+        m14 = re.search(r"m14 qn=(-?\d+) forE=(\d)", ctx["vm"].log())
+        if m14:
+            qn = int(m14.group(1))
+            print("  [m1-4] qn=%s forE=%s" % (m14.group(1), m14.group(2)))
+            if "selector" in q:
+                check("M1-4 querySelectorAll('.q') 真返回 3 个节点（selector 段装上）",
+                      qn == 3, "qn=%d（-1 = 还是空桩）" % qn)
+            elif q == "":
+                check("M1-4 反向对照：不装胶水时 querySelectorAll 仍是空桩（qn=-1）",
+                      qn == -1, "qn=%d" % qn)
+        else:
+            print("  [m1-4] 串口没有 m14 行 —— 页面脚本没跑到那一段")
         ctx["counts"] = counts
         return ctx
     finally:
