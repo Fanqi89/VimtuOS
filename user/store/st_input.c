@@ -56,11 +56,17 @@ int st_cols(int w) {
     return n;
 }
 
-void st_nav_rect(int i, int* x, int* y, int* w, int* h) {
+/* ★ v0.14.2：侧栏条目矩形改成**运行时**（步距/条目高随客户区高夹取）。
+ * 900×560 下 st_nav_step=40 / st_nav_h=36，与旧常量逐值相同、像素零差；
+ * 318×214 下变成 22 / 18，6 条正好落在侧栏底 210 以内（R10a）。
+ * a 允许为 NULL（少数纯几何调用点），那时退回设计值常量。 */
+void st_nav_rect(struct StApp* a, int i, int* x, int* y, int* w, int* h) {
+    const int step = a ? st_nav_step(a) : ST_NAV_STEP;
+    const int hh   = a ? st_nav_h(a)    : ST_NAV_H;
     *x = ST_NAV_X;
-    *y = ST_NAV_Y + i * ST_NAV_STEP;
+    *y = ST_NAV_Y + i * step;
     *w = ST_NAV_W;
-    *h = ST_NAV_H;
+    *h = hh;
 }
 
 /* 卡片矩形：vis = **可见序**
@@ -75,7 +81,7 @@ void st_card_rect(struct StApp* a, int vis, int* x, int* y, int* w, int* h) {
     const int top = a ? a->m.top : 0;
     if (x) *x = ST_LIST_X + ST_PAD + col * ST_GRID_STEP;
     if (y) *y = ST_LIST_Y + ST_PAD + (row - top) * ST_ROW_H;
-    if (w) *w = ST_CARD_W;
+    if (w) *w = st_card_w(a);
     if (h) *h = ST_CARD_H;
 }
 
@@ -95,7 +101,7 @@ int st_hit_card(struct StApp* a, int mx, int my) {
     if (lx < 0 || ly < 0) return -1;
     const int col = lx / ST_GRID_STEP;
     if (col < 0 || col >= cols) return -1;
-    if ((lx % ST_GRID_STEP) >= ST_CARD_W) return -1;      /* 列间隙 */
+    if ((lx % ST_GRID_STEP) >= st_card_w(a)) return -1;  /* 列间隙（宽度随窗口夹取） */
     const int rowv = ly / ST_ROW_H;
     if (rowv < 0 || rowv >= ST_ROWS(a)) return -1;
     if ((ly % ST_ROW_H) >= ST_CARD_H) return -1;         /* 行间隙 */
@@ -720,7 +726,7 @@ static int st_click_body(struct StApp* a, int x, int y) {
             }
             return 1;
         }
-        if (inside(x, y, dx + 166, by, 104, 38) ||
+        if (inside(x, y, st_det_btn_x(a), by, 104, 38) ||
             !inside(x, y, dx, dy, dw, dh)) {
             printf("[STORE] click x=%d y=%d hit=detail-close idx=-1\n", x, y);
             a->detail = 0;
@@ -755,13 +761,13 @@ static int st_click_body(struct StApp* a, int x, int y) {
      *   ③ 列表区内容（list_h < 窗口高）④ 状态栏的**文字**部分（进度条不变，所以只到 win_w-240）。 */
     for (int i = 0; i < ST_CATS; i++) {
         int nx, ny, nw, nh;
-        st_nav_rect(i, &nx, &ny, &nw, &nh);
+        st_nav_rect(a, i, &nx, &ny, &nw, &nh);
         if (inside(x, y, nx, ny, nw, nh)) {
             printf("[STORE] click x=%d y=%d hit=nav idx=%d\n", x, y, i);
             const int old = a->m.cat;
             st_model_set_cat(&a->m, i, a->cols, ST_ROWS(a));
             a->hot_card = -1;
-            if (old >= 0) { int ox, oy, ow, oh; st_nav_rect(old, &ox, &oy, &ow, &oh);
+            if (old >= 0) { int ox, oy, ow, oh; st_nav_rect(a, old, &ox, &oy, &ow, &oh);
                             st_dirty_add(&a->dirty, ox, oy, ow, oh); }
             if (i != old) st_dirty_add(&a->dirty, nx, ny, nw, nh);
             st_dirty_add(&a->dirty, ST_LIST_X, ST_LIST_Y, ST_LIST_W(a), ST_LIST_H(a));

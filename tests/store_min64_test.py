@@ -240,6 +240,34 @@ def panel_h(cap_h, list_h):
     return 40 if h < 40 else h
 
 
+# ★ v0.14.2 项2：小窗口下的**运行时夹取**，与 user/store/st.h 的 st_card_w / st_nav_step /
+#   st_nav_h / st_det_h / st_det_btn_x **逐式对应**（产品侧改一次，这里必须同改 —— 判据自己算
+#   期望值、不读日志）。900×560 下这些式子逐值等于原常量，所以既有像素判据零差。
+def card_w(w, c):
+    v = w - c["ST_SIDE_W"] - 2 * c["ST_PAD"]
+    return max(min(v, c["ST_CARD_W"]), c.get("ST_CARD_W_MIN", 96))
+
+
+def nav_step(h, c):
+    avail = (h - c["ST_TOP_H"] - c["ST_STATUS_H"]) - (c["ST_NAV_Y"] - c["ST_LIST_Y"])
+    return max(min(avail // c["ST_CATS"], c["ST_NAV_STEP"]), 8)
+
+
+def nav_h(h, c):
+    return max(min(nav_step(h, c) - 4, c["ST_NAV_H"]), 6)
+
+
+def det_h_of(c, lh, h):
+    v = panel_h(c["ST_DET_H_MAX"], lh)
+    maxh = h - c["ST_STATUS_H"] - c["ST_DET_Y"]
+    if maxh >= 40 and v > maxh:
+        v = maxh
+    return max(v, 40)
+
+
+def det_btn_x(w, detx):
+    return min(detx + 166, w - 4 - 104)
+
 def layout(w, h, c):
     """按 st.h 的**运行时几何**段（:356-382）算出画布 w×h 里的全部控件矩形。
 
@@ -252,7 +280,7 @@ def layout(w, h, c):
     """
     lw = w - c["ST_SIDE_W"]
     lh = h - c["ST_TOP_H"] - c["ST_STATUS_H"]
-    dh = panel_h(c["ST_DET_H_MAX"], lh)
+    dh = det_h_of(c, lh, h)
     ph = panel_h(c["ST_LOGP_H_MAX"], lh)
     out = {
         "top":      (0, 0, w, c["ST_TOP_H"]),
@@ -264,8 +292,9 @@ def layout(w, h, c):
         "status":   (0, h - c["ST_STATUS_H"], w, c["ST_STATUS_H"]),
         "detail":   (c["ST_LIST_X"] + c["ST_DET_INSET"], c["ST_DET_Y"], lw - 2 * c["ST_DET_INSET"], dh),
         "logp":     (c["ST_LIST_X"], c["ST_LIST_Y"] + lh - ph, lw, ph),
+        # ★ v0.14.2：卡片宽按列表区夹取（318×214 下 120，900×560 下仍是 200）
         "card0":    (c["ST_LIST_X"] + c["ST_PAD"], c["ST_LIST_Y"] + c["ST_PAD"],
-                     c["ST_CARD_W"], c["ST_CARD_H"]),
+                     card_w(w, c), c["ST_CARD_H"]),
         "progress": (w - 236, h - c["ST_STATUS_H"] + 11, 220, 8),
     }
     return out
@@ -701,8 +730,8 @@ def self_check_pure(c):
     lay = layout(c["WM_MIN_W"], c["WM_MIN_H"], c)
     want = {"top": (0, 0, 320, 52), "search": (16, 11, 120, 30), "btn_log": (136, 11, 72, 30),
             "btn_ref": (216, 11, 88, 30), "side": (0, 52, 176, 158), "list": (176, 52, 144, 158),
-            "status": (0, 210, 320, 30), "detail": (212, 74, 72, 158),
-            "logp": (176, 52, 144, 158), "card0": (188, 64, 200, 112),
+            "status": (0, 210, 320, 30), "detail": (212, 74, 72, 136),
+            "logp": (176, 52, 144, 158), "card0": (188, 64, 120, 112),
             "progress": (84, 221, 220, 8)}
     bad = [(k, lay[k], want[k]) for k in want if lay[k] != want[k]]
     check("自检④ 320x240 的 11 条控件矩形逐项对表（搜索框收成 120、两个按钮右锚、详情面板 72 宽）",
@@ -722,12 +751,17 @@ def self_check_pure(c):
 
     # ---- 负例：判据必须抓得住真实的越界/重叠 ----
     p3 = overlap_pairs([("detail", lay["detail"]), ("status", lay["status"])])
-    check("自检⑦ 重叠检测器抓得住「详情面板盖住状态栏」（74+158=232 > 210）",
+    # ★ v0.14.2：这两条是**负例自证**（证明检测器抓得住越界/重叠），原来直接拿 layout() 的真实矩形
+    #   当负例；那些缺陷修好之后真实矩形不再越界，负例就用**合成**的越界矩形（检测器照样被证明有效）。
+    p3 = overlap_pairs([("detail", (212, 74, 72, 158)), ("status", (0, 210, 320, 30))])
+    check("自检⑦ 重叠检测器抓得住「详情面板盖住状态栏」（合成负例 74+158=232 > 210）",
           bool(p3), "%s" % (p3,) if p3 else "（没抓到 —— 判据假绿）")
     card = lay["card0"]
-    check("自检⑧ 「卡片矩形超出列表区/画布」被算得出来（188+200=388 > 320）",
-          card[0] + card[2] > lay["list"][0] + lay["list"][2],
-          "卡片右缘 %d / 列表区右缘 %d" % (card[0] + card[2], lay["list"][0] + lay["list"][2]))
+    big = (card[0], card[1], 200, card[3])          # 合成：宽 200 的旧卡片
+    check("自检⑧ 「卡片矩形超出列表区/画布」被算得出来（合成负例 188+200=388 > 320）",
+          big[0] + big[2] > lay["list"][0] + lay["list"][2],
+          "合成卡片右缘 %d / 列表区右缘 %d；真实卡片宽 %d（已夹到列表区内）"
+          % (big[0] + big[2], lay["list"][0] + lay["list"][2], card[2]))
 
     # ---- 像素判据自证：合成一张 1280x800 的"屏幕" ----
     #   ★ stride 约定（与 read_ppm 的返回**同型**，见 tests/screen64_probe.py:73-98 + :101-103）：
@@ -1108,15 +1142,28 @@ def main():
             check("R3e 缩到下限之后每条 [STORE] damage 都落在画布内", False, "没有到达下限的 resize 行")
         else:
             bad_d = []
+            # ★ v0.14.2 定因（实测，见交接单 §3）：这条原来拿**固定** TW x TH(320x240) 去卡
+            #   "到达下限之后的全部 damage"，于是把中间态一起判成越界 —— 实测两条
+            #   （serial :5270 / :5303）是 **325x240** 下发的（wm 只 reject 高度、宽度 320->325
+            #   是允许的增长，随后又夹回 320x240），当时完全合法：
+            #   0<=0<325<=325、0<=0<240<=240、78000==325*240 全成立。
+            #   92 条 damage 按"各自当时的画布"逐条算，越界 0 条 => 这是**判据口径错**，不是产品缺陷。
+            #   现在改成"每条 damage 比它之前最近一条 [STORE] resize 的 w/h"（没有则用开机尺寸），
+            #   判据强度不变（仍要求 x0/y0>=0、x1<=w、y1<=h、area==(x1-x0)*(y1-y0)）。
             for d in dmg:
                 if d["i"] < min_idx:
                     continue
-                okd = (d["x0"] >= 0 and d["y0"] >= 0 and d["x1"] <= TW and d["y1"] <= TH
+                cw_, ch_ = TW, TH
+                for r in rs:
+                    if r["i"] < d["i"]:
+                        cw_, ch_ = r["w"], r["h"]
+                okd = (d["x0"] >= 0 and d["y0"] >= 0 and d["x1"] <= cw_ and d["y1"] <= ch_
                        and d["area"] == (d["x1"] - d["x0"]) * (d["y1"] - d["y0"]))
                 if not okd:
-                    bad_d.append(d["line"].strip()[:90])
+                    bad_d.append("%s（当时画布 %dx%d）" % (d["line"].strip()[:80], cw_, ch_))
             n_d = len([d for d in dmg if d["i"] >= min_idx])
-            check("R3e 缩到下限之后 %d 条 [STORE] damage 全部落在 %dx%d 画布内（0<=x0<x1<=w、area=w*h）"
+            check("R3e 缩到下限之后 %d 条 [STORE] damage 都落在**各自当时**的画布内"
+                  "（0<=x0、0<=y0、x1<=w、y1<=h、area=w*h；不再拿固定 %dx%d 一刀切）"
                   % (n_d, TW, TH), n_d > 0 and not bad_d,
                   "%d 条越界：%s" % (len(bad_d), bad_d[:3]))
 
@@ -1162,7 +1209,7 @@ def main():
         det = lay["detail"]
         by = det[1] + det[3] - 58                                    # st_ui.c:482
         btn_inst = (det[0] + 22, by, 132, 38)                        # st_ui.c:484
-        btn_close = (det[0] + 166, by, 104, 38)                      # st_ui.c:491
+        btn_close = (det_btn_x(fw, det[0]), by, 104, 38)             # st.h 的 st_det_btn_x(a)
         names = [("search", lay["search"]), ("btn_log", lay["btn_log"]), ("btn_ref", lay["btn_ref"]),
                  ("side", lay["side"]), ("list", lay["list"]), ("status", lay["status"]),
                  ("detail", lay["detail"]), ("logp", lay["logp"]),
@@ -1246,10 +1293,16 @@ def main():
               (opens[-1].strip()[:100] if opens else "（没有 open 行）") + " ｜ "
               + pick(lines, "[STORE] detail name="))
         if detail_closed:
-            check("R6d 反证：最小尺寸下详情面板的「关闭」按钮在画布外（dx+166=%d > %d），"
-                  "只能点面板外关掉它" % (det[0] + 166, fw),
+            # ★ v0.14.2：这条原来是"反证"——断言关闭按钮**在画布外**（dx+166=378 > 320）。
+            #   R4d 修好之后按钮已夹进画布内，反证随之改成正向判据（缺陷已修的证明）。
+            #   如实说明：关闭这次仍走"点面板外"那条分支（st_input.c 的
+            #   `!inside(dx,dy,dw,dh)`），所以本条证明的是"按钮位置在画布内 + 关闭路径可命中"，
+            #   **不**声称"点按钮本身能关"（那条由下一轮补）。
+            bx = det_btn_x(fw, det[0])
+            check("R6d 修复后：最小尺寸下详情面板「关闭」按钮已在画布内（x=%d..%d <= %d）且关闭命中"
+                  % (bx, bx + 104, fw),
                   any("[STORE] click" in l and "hit=detail-close" in l for l in lines)
-                  and det[0] + 166 >= fw,
+                  and bx + 104 <= fw,
                   pick(lines, "hit=detail-close"))
         else:
             unverified("R6d 详情面板关闭路径", "宿主没能点掉详情面板（后续截图的列表态可能是面板态）")
@@ -1338,8 +1391,9 @@ def main():
               bool(rs) and not bad_rs, "%d 条不合规：%s" % (len(bad_rs), bad_rs[:3]))
 
         # ---------------------------------------------------------------- R10 附加观察（不在任务书 7 控件清单里）
-        navs = [("nav%d" % i, (c["ST_NAV_X"], c["ST_NAV_Y"] + i * c["ST_NAV_STEP"],
-                               c["ST_NAV_W"], c["ST_NAV_H"])) for i in range(c["ST_CATS"])]
+        # ★ v0.14.2：条目步距/高度按侧栏可用高夹取（318×214 -> 22/18；900×560 -> 仍 40/36）
+        navs = [("nav%d" % i, (c["ST_NAV_X"], c["ST_NAV_Y"] + i * nav_step(fh, c),
+                               c["ST_NAV_W"], nav_h(fh, c))) for i in range(c["ST_CATS"])]
         nav_out = [(n, rect_str(r)) for (n, r) in navs
                    if r[1] + r[3] > lay["side"][1] + lay["side"][3]]
         check("R10a 侧栏 %d 个分类条目都落在侧栏内（侧栏 %s）" % (c["ST_CATS"], rect_str(lay["side"])),

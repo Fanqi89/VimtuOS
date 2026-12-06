@@ -367,7 +367,7 @@ struct StApp {
 #define ST_CARDS_VIS(a) ((a)->cols * ST_ROWS(a))                 /* 900×560 / 3 列时 9 */
 #define ST_DET_X(a)     (ST_LIST_X + ST_DET_INSET)               /* 900 时 212 */
 #define ST_DET_W(a)     (ST_LIST_W(a) - 2 * ST_DET_INSET)        /* 900 时 652 */
-#define ST_DET_H(a)     st_panel_h(ST_DET_H_MAX, ST_LIST_H(a))   /* 900 时 372 */
+#define ST_DET_H(a)     st_det_h(ST_DET_H_MAX, ST_LIST_H(a), ST_WIN_H(a))  /* 900 时 372 */
 #define ST_LOGP_H(a)    st_panel_h(ST_LOGP_H_MAX, ST_LIST_H(a))  /* 900 时 200 */
 #define ST_LOGP_Y(a)    (ST_LIST_Y + ST_LIST_H(a) - ST_LOGP_H(a))/* 900 时 330 */
 #define ST_BTN_LOG_X(a) (ST_WIN_W(a) - 16 - 88 - 8 - 72)         /* 900 时 716 */
@@ -379,6 +379,56 @@ static inline int st_search_w(int win_w) {
     int w = win_w - (16 + 88 + 8 + 72) - 16 - 8;
     if (w > ST_SEARCH_W_MAX) w = ST_SEARCH_W_MAX;
     return (w < 120) ? 120 : w;
+}
+/* ==================== ★ v0.14.2：小窗口下的**运行时夹取**（store_min64 的 R4c/R4d/R4e/R10a）
+ * 背景（实测，见交接单 §3）：客户区缩到 318×214 时
+ *   · 卡片宽写死 200 > 列表区宽 142 ⇒ 卡片画到画布外（R4e/R4d）；
+ *   · 侧栏 6 条按步距 40 排到 y=318 > 侧栏底 210（R10a）；
+ *   · 详情面板底 74+158=232 > 状态栏顶 184（R4c）；关闭按钮 x=dx+166 也可能出画布（R4d）。
+ * 纪律：**上面那些 `#define` 一律保持纯整数字面量** —— tests 的 consts() / store_geometry()
+ *   都靠 `^#define X (\d+)$` 的正则读值，改成表达式会让判据静默用旧值或直接退出码 2。
+ *   所以夹取一律写在这里的 inline 函数里，宏只当"设计值/上限"用。
+ * ★ 900×560 下这三个函数逐值等于原常量（200 / 40 / 36 / 372 / 378），像素零差。 */
+#define ST_CARD_W_MIN   96                     /* 卡片最窄：图标 40 + 两侧内缩 12*2 + 余量 */
+static inline int st_card_w(const struct StApp* a) {
+    int w = ST_LIST_W(a) - 2 * ST_PAD;         /* 列表区可用宽：900 时 700 -> 取 200 */
+    if (w > ST_CARD_W) w = ST_CARD_W;
+    if (w < ST_CARD_W_MIN) w = ST_CARD_W_MIN;
+    return w;
+}
+/* 侧栏条目步距：可用高 = 列表区高 - 首项之前让出的 26 px；6 条平分。
+ * 900×560: (478-26)/6 = 75 -> 仍取 ST_NAV_STEP(40)；318×214: (158-26)/6 = 22。 */
+static inline int st_nav_step(const struct StApp* a) {
+    const int avail = ST_LIST_H(a) - (ST_NAV_Y - ST_LIST_Y);
+    int s = avail / ST_CATS;
+    if (s > ST_NAV_STEP) s = ST_NAV_STEP;
+    return (s < 8) ? 8 : s;
+}
+static inline int st_nav_h(const struct StApp* a) {
+    int h = st_nav_step(a) - 4;
+    if (h > ST_NAV_H) h = ST_NAV_H;
+    return (h < 6) ? 6 : h;
+}
+/* 详情面板高：在 st_panel_h 之上再夹"不许压到状态栏"。900 时仍是 372。 */
+static inline int st_det_h(int cap_h, int list_h, int win_h) {
+    int h = st_panel_h(cap_h, list_h);
+    const int maxh = win_h - ST_STATUS_H - ST_DET_Y;   /* 900: 456；318×214: 110 */
+    if (maxh >= 40 && h > maxh) h = maxh;
+    return (h < 40) ? 40 : h;
+}
+/* 详情面板"关闭"按钮的 x（宽固定 104）：优先 dx+166（900 下的原值），
+ * 但右不出画布。900: 378（与原值逐值相同）；318×214: 夹到 210。 */
+static inline int st_det_btn_x(const struct StApp* a) {
+    int x = ST_DET_X(a) + 166;
+    const int maxx = ST_WIN_W(a) - 4 - 104;
+    if (x > maxx) x = maxx;
+    return x;
+}
+/* 侧栏底部"引擎状态"块的 y；返回 <0 表示这一块在当前尺寸下放不下（整块跳过，不许画到框外）。 */
+static inline int st_side_foot_y(const struct StApp* a) {
+    const int y0 = ST_NAV_Y + ST_CATS * st_nav_step(a) + 22;
+    const int bottom = ST_WIN_H(a) - ST_STATUS_H;
+    return (y0 + 60 > bottom) ? -1 : y0;
 }
 
 /* ==================== 模块 API ==================== */
@@ -520,7 +570,7 @@ int  st_key(struct StApp* a, uint32_t code);
 /* 卡片矩形：vis = **可见序**（第 vis%cols 列 / 第 vis/cols 行，按 top 换算 scroll_y） */
 void st_card_rect(struct StApp* a, int vis, int* x, int* y, int* w, int* h);
 int  st_click_card_slot(struct StApp* a, int slot);     /* 任务文件 clickrow：点视口内第 slot 张卡片（0 基） */
-void st_nav_rect(int i, int* x, int* y, int* w, int* h);
+void st_nav_rect(struct StApp* a, int i, int* x, int* y, int* w, int* h);
 int  st_hit_card(struct StApp* a, int mx, int my);      /* 返回命中卡片的可见序；-1 = 没命中 */
 int  st_hover(struct StApp* a, int mx, int my);         /* 悬停切换：只脏旧卡片 + 新卡片两个矩形 */
 

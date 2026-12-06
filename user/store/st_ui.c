@@ -247,7 +247,7 @@ void st_paint_side(struct StApp* a) {
 
     for (int i = 0; i < ST_CATS; i++) {
         int x, y, w, h;
-        st_nav_rect(i, &x, &y, &w, &h);
+        st_nav_rect(a, i, &x, &y, &w, &h);
         if (i == 3) {   /* 来源分类组之前一条分隔线 */
             st_fill(a, 16, y - 8, ST_SIDE_W - 32, 1, CO_LINE);
         }
@@ -268,7 +268,9 @@ void st_paint_side(struct StApp* a) {
 
     /* 底部：引擎状态（诚实展示"数据是从哪儿来的"） */
     {
-        const int y0 = ST_NAV_Y + ST_CATS * ST_NAV_STEP + 22;
+        /* ★ v0.14.2：底部块的 y 也随侧栏夹取；放不下（318×214）就整块跳过，绝不画到框外。 */
+        const int y0 = st_side_foot_y(a);
+        if (y0 < 0) return;                     /* 318×214：这一块放不下，整块不画（绝不画到框外） */
         char b[64];
         st_fill(a, 16, y0 - 10, ST_SIDE_W - 32, 1, CO_LINE);
         st_text(a, 16, y0, "包管理器", 11, CO_MUTED);
@@ -488,9 +490,14 @@ void st_paint_detail(struct StApp* a) {
             st_text(a, dx + 22 + (132 - tw) / 2, by + 9, t, 15,
                     installed ? CO_BLACK : CO_WHITE);
         }
-        st_round(a, dx + 166, by, 104, 38, 9, CO_PANEL2);
-        st_round_line(a, dx + 166, by, 104, 38, 9, CO_LINE);
-        st_text(a, dx + 166 + 26, by + 9, "关闭", 15, CO_TEXT);
+        {
+            /* ★ v0.14.2：关闭按钮的 x 用 st_det_btn_x(a)（900 时仍是 dx+166=378，像素零差；
+             *   318×214 下夹到 210，进画布内 —— R4d 的"控件必须有可见部分"）。 */
+            const int bx = st_det_btn_x(a);
+            st_round(a, bx, by, 104, 38, 9, CO_PANEL2);
+            st_round_line(a, bx, by, 104, 38, 9, CO_LINE);
+            st_text(a, bx + 26, by + 9, "关闭", 15, CO_TEXT);
+        }
     }
 }
 
