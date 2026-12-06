@@ -191,6 +191,19 @@ def main():
         else:
             print("WARN 缺 tools/netsurf_patch_html.py —— 重排补丁未重放")
 
+    # ★ v0.14.2 D1：libdom 的 class 类名缓存补丁（属性"替换值"分支重建缓存）。
+    #   同一条纪律：third_party/ 重拉就丢，所以拉完必须重放。
+    if not fails:
+        lp = os.path.join(ROOT, "tools", "libdom_patch_classes.py")
+        if os.path.isfile(lp):
+            rc = subprocess.call([sys.executable, lp])
+            print("[fetch] libdom_patch_classes.py rc=%d" % rc)
+            if rc != 0:
+                fails.append("libdom-d1-patch")
+                print("FAIL libdom-d1-patch：classList 改了类也不生效（libcss 拿不到新类名）")
+        else:
+            print("WARN 缺 tools/libdom_patch_classes.py —— libdom D1 补丁未重放")
+
     return 0 if not fails else 1
 
 

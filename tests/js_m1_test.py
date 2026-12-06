@@ -396,6 +396,25 @@ def case_m1a(base, tmp_root, q=""):
                     counts[fid] = count_color(p, rgb)
             print("  [shot] %s page_rect=%s" % (keep, pr))
             print("  [ink] %s" % {k: counts[k] for k in sorted(counts)})
+
+        # ★ v0.14.2 D1：libdom 类名缓存的实机证据。打点默认关，只有 ?clsdbg=1 才有行。
+        #   clsfix=0 是反向对照：故意不重建缓存 ⇒ 只有 before、没有 after，像素回灰。
+        if "clsdbg=1" in q:
+            d1 = [ln.strip() for ln in ctx["vm"].log().splitlines()
+                  if ln.startswith("[D1]")]
+            print("  [d1] 共 %d 行：" % len(d1))
+            for ln in d1[:10]:
+                print("      " + ln)
+            has_before = any("setattr-before" in x for x in d1)
+            has_after = any("setattr-after" in x for x in d1)
+            check("D1 打点：libdom 属性替换分支出现 setattr-before（带旧类名缓存）",
+                  has_before, "d1 行数=%d" % len(d1))
+            if "clsfix=0" in q:
+                check("D1 反向对照：clsfix=0 → 没有 setattr-after（缓存未重建）",
+                      not has_after, "d1=%r" % (d1[:3],))
+            else:
+                check("D1 修复：setattr-after 出现（缓存已重建）", has_after,
+                      "d1=%r" % (d1[:3],))
         ctx["counts"] = counts
         return ctx
     finally:

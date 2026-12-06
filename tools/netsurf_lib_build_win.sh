@@ -42,6 +42,13 @@ if [ ! -f "$MUSL/include/stdio.h" ] || [ ! -f "$MUSL/lib/libc.a" ]; then
   echo "找不到 musl 头/静态库：$MUSL" >&2
   exit 2
 fi
+# ★ v0.14.2 D1：libdom 的 class 类名缓存补丁（third_party 重拉就丢 ⇒ 每次构建前重放）。
+#   只改 src/core/element.c 一个文件：属性"替换值"分支补一次 _dom_element_create_classes。
+#   判据：?clsdbg=1 打 [D1] setattr-before/after；?clsfix=0 是反向对照（回灰）。
+if [ -f "$ROOT/tools/libdom_patch_classes.py" ]; then
+  $PY "$ROOT/tools/libdom_patch_classes.py" || \
+    echo "WARN: libdom D1 补丁没打上（JS 改 class 不会生效，页面永远灰）"
+fi
 MUSLINC="-isystem $MUSL/include -isystem $MUSL/arch/x86_64 -isystem $MUSL/arch/generic -isystem $MUSL/obj/include"
 BASE_FLAGS="-target x86_64-linux-gnu -nostdinc $MUSLINC -mcmodel=large -fno-pic -fno-pie \
  -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -O2 -w"

@@ -1410,6 +1410,20 @@ static int vimtu_main(int argc, char **argv, char **envp)
     /* ★ v0.14.2 D2：填充色 R/B 互换的唯一换算点在 plotter（NetSurf 的 colour 是 BGR，
      * 画布是 RGB）。默认开；URL 带 rgbsw=0 才关 —— 那是"撤掉修复必须回到互换色"的反向对照。 */
     vimtu_plot_set_colour_swap(start_url);
+    /* ★ v0.14.2 D1：libdom 类名缓存的两个开关（补丁见 tools/libdom_patch_classes.py）。
+     * 默认 = 修复开、打点关（产品行为不变）。
+     *   clsfix=0 → 故意不重建缓存，复现老缺陷：JS 改了 class、页面永远灰（反向对照）
+     *   clsdbg=1 → 只在 class 属性被替换时打 [D1] setattr-before/after（带 ncls 与类名） */
+    {
+        extern int vimtu_dom_classes_fix;
+        extern int vimtu_dom_d1_dbg;
+        vimtu_dom_classes_fix =
+                (start_url != NULL && strstr(start_url, "clsfix=0") != NULL) ? 0 : 1;
+        vimtu_dom_d1_dbg =
+                (start_url != NULL && strstr(start_url, "clsdbg=1") != NULL) ? 1 : 0;
+        vimtu_log("[BROWSER] dom classes fix=%d dbg=%d\n",
+                  vimtu_dom_classes_fix, vimtu_dom_d1_dbg);
+    }
     /* ★ v0.12.15：取页并发压到 4 / 单主机 2。
      *   现场：真实页面的图片（ts1.tc.mm.bing.net）拿得到 200，但正文永远收不完
      *   —— 本系统是自研 socket 栈 + 轮询式网卡（没有收包中断），十几路 TLS 同时挂着时
