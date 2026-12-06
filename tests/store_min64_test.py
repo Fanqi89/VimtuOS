@@ -472,7 +472,12 @@ def frame_rect(lines, sid):
             x, y = int(m.group(1)), int(m.group(2))
     w = h = None
     for l in lines:
-        m = re.search(r"\[WM\] resize end id=%d size=(\d+)x(\d+)" % sid, l)
+        # ★ v0.14.2 项2：**正则必须容忍多空格**。wm.c:1337 打的是
+        #   `[WM] resize end   id=1 size=320x240 steps=18`（end 与 id 之间三个空格对齐），
+        #   原来写成 `end id=` 单空格 ⇒ 永远匹配不到 ⇒ frame_rect 退回 `[WM] surf` 的开机
+        #   尺寸 900x560 ⇒ R2c/R2d/R3e/R5a/R5b/R6d/R8e/R9a/R10b 九条一起连坐变红。
+        #   这不是放宽判据（期望值一个没动），是判据与日志事实对齐。
+        m = re.search(r"\[WM\] resize end\s+id=%d size=(\d+)x(\d+)" % sid, l)
         if m:
             w, h = int(m.group(1)), int(m.group(2))
     if w is None:
@@ -570,6 +575,12 @@ def drag_to_min(mon, cur, serial, sid, c, target_w, target_h, overshoot=64):
     cw1, ch1 = R.current_size(lines, c, (cw0, ch0))
     if ch1 > target_h:
         grip = 4                       # 抓边带 = WM_RESIZE_GRIP(6) px（user/wm/wm.c:87）
+        # ★ v0.14.2 项2：抓点坐标口径**实测**钉死（不是改期望值）。
+        #   串口实测：`[WM] place id=1 pos=190,120` 与 `[WM] surf id=1 rect=190,120,900,560`
+        #   的 (x,y) 完全相同 ⇒ window_rect 给的 rect2[0/1] 与 surface 是同一套原点，
+        #   而 cw1/ch1（[STORE] resize w= h=）就是 surface 的宽高。
+        #   所以抓点 = 原点 + 尺寸 - grip，**不要再加 DECO_HDR**（曾按"客户区≠外框"加过
+        #   26 px，结果落到了外框外 ⇒ 三次都按不出 [WM] resize begin，纵向永远缩不动）。
         px, py = rect2[0] + cw1 - grip, rect2[1] + ch1 - grip
         for attempt in range(3):
             if not R.move_to(mon, cur, serial, px, py, tol=2, passes=5):
@@ -1059,7 +1070,7 @@ def main():
               and wl_min[-1]["px"] <= wl_min[-1]["cap"]
               and wl_min[-1]["w"] == TW and wl_min[-1]["h"] == TH,
               wl_min[-1]["line"][:130] if wl_min else "（没有到达下限的内核 resize 行）")
-        ends = [l for l in lines if "[WM] resize end id=%d" % sid in l]
+        ends = [l for l in lines if re.search(r"\[WM\] resize end\s+id=%d\b" % sid, l)]
         check("R2c 合成器收尾 [WM] resize end size=%dx%d（= 下限；steps>=1）" % (TW, TH),
               bool(ends) and ("size=%dx%d" % (TW, TH)) in ends[-1]
               and num_field(ends[-1], "steps=") >= 1,

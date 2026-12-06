@@ -15,6 +15,7 @@
 #include "debug64.h"
 #include "x86_64.h"      // pic_unmask64 / g_ticks64：IRQ14 等待与超时计时
 #include "hwinfo64.h"    // ★ 批次 B：IDENTIFY 成功后把型号/容量填进 hwinfo64 的磁盘表
+#include "pci64.h"      // ★ v0.14.2 项3：BMDMA 可行性实测要读 PCI 00:01.1 的配置空间
 
 // ★ 批次 O：USB 存储（U 盘）—— 驱动器号 ≥ ATA64_USB_BASE 时把识别/读分派到 USB 模块。
 //   只在**系统内核**里链接：安装介质内核（-DVIMTU_INSTALLER_MEDIA=1）不链 usb64.cpp ——
@@ -1232,6 +1233,47 @@ void ata64_atapi_diag(int drive) {
 //   两个控制器都先初始化 —— 上层的磁盘枚举（setup64 的 enumerate_disks / part64 的形状探测）
 //   靠 ata64_drive_count64() = 4 + ahci64_count64() + nvme64_count64() 决定要枚举几个槽，
 //   枚举必须看到最终结果，不能"先枚举完再发现还有 SATA/NVMe 盘"。
+// ★ v0.14.2 项3（读盘 160 KB/s → DMA 可行性**实测**）：只读配置空间，不写、不启 DMA。
+//   QEMU 默认 pc/i440fx + PIIX3：Bus-Master IDE 的寄存器面在 **BAR4（I/O 空间）**，
+//   两个通道各 8 字节（+0 cmd/+2 status 只接受 8 位访问，+4 PRDT 物理地址）。
+//   这里把 vendor/device/class/CMD/BAR4 打出来，用来判「本机到底有没有 BMDMA 寄存器面」：
+//     bar4 低 bit0=1 且 base!=0  ⇒ 寄存器面存在（能力齐）；
+//     cmd bit2（BME）=0          ⇒ 真要用还得先把它置 1（本仓有 pci64_cfg_wr32，写法见 ahci64）。
+//   ★ 本函数**不实现** DMA：PRD 表 / BM 命令序列 / 完成等待 / 自校验回退都没写，
+//     本批登记为「未优化，DMA 属下一批」——别把这一行当成"已提速"。
+static void ata64_bmdma_probe64(void) {
+    const uint32_t bdf = (0u << 8) | (1u << 3) | 1u;      // 00:01.1 = PIIX3 IDE（bdf=(bus<<8)|(dev<<3)|fn）
+    const uint32_t id  = pci64_cfg_rd32(bdf, 0x00);
+    const uint32_t cls = pci64_cfg_rd32(bdf, 0x08);
+    const uint32_t cmd = pci64_cfg_rd32(bdf, 0x04);
+    const uint32_t bar = pci64_cfg_rd32(bdf, 0x20);
+    const uint32_t base = bar & 0xFFFFFFFCu;
+    dbg64_str("[ATA64] bmdma probe bdf=0x09 vendor=0x");
+    dbg64_hex64(id & 0xFFFFu);
+    dbg64_str(" device=0x");
+    dbg64_hex64((id >> 16) & 0xFFFFu);
+    dbg64_str(" class=0x");
+    dbg64_hex64((cls >> 24) & 0xFFu);
+    dbg64_str(" sub=0x");
+    dbg64_hex64((cls >> 16) & 0xFFu);
+    dbg64_str(" cmd=0x");
+    dbg64_hex64(cmd & 0xFFFFu);
+    dbg64_str(" bar4=0x");
+    dbg64_hex64(bar);
+    dbg64_str(" is_io=");
+    dbg64_dec(bar & 1u);
+    dbg64_str(" base=0x");
+    dbg64_hex64(base);
+    dbg64_str(" bme=");
+    dbg64_dec((cmd >> 2) & 1u);
+    dbg64_str(" => ");
+    dbg64_str(((bar & 1u) && base) ? "BMDMA regs present (DMA not implemented)" :
+                                      "no BMDMA regs");
+    dbg64_nl();
+}
+
+// 探针的调用点在下面 ata64_init64() 里（只读，不写配置空间、不启 DMA）。
+
 void ata64_init64() {
     ahci64_init64();                                    // 幂等：没有控制器 -> not found（优雅降级）
     (void)ahci64_selftest64();                          // 只读：每块 AHCI 盘读 LBA0（没盘/没控制器 -> skipped）
@@ -1245,6 +1287,7 @@ void ata64_init64() {
     dbg64_str("[ATA64] irq14 enabled (irq-driven waits, polling fallback)");
     dbg64_nl();
     (void)ata64_irq_selftest64();                       // 只读主通道 LBA0，验证中断确实到达
+    ata64_bmdma_probe64();                              // 项3：只读，判 BMDMA 寄存器面在不在
     // ★ v0.10.1：负向对照 —— 驱动器号 4..7 是保留空洞（没有任何设备）。flush 必须**如实报失败**，
     //   这一行同时证明 ata64_flush64 的 "ok" 不是无条件打印的（正向在安装收尾 / 关机路径）。
     (void)ata64_flush64(4);                       // 只读：读 LBA0，验证中断确实到达
