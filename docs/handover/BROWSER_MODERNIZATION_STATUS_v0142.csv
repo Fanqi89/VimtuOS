@@ -1,12 +1,12 @@
-层,能力,原状,本轮回填,做法,证据,备注
+﻿层,能力,原状,本轮回填,做法,证据,备注
 网络,HTTP/1.1 GET + chunked/EOF + 302,已有,未改动（回归待回填）,已有,回归 browsernet64,/etc/browser.home 零键盘入口
 网络,TLS1.3 + SNI + CA验链,已有,未改动,已有,未重跑 httpsprobe,22/22 是 httpsprobe 不是浏览器
 网络,Set-Cookie → urldb,已有,未改动,已有,-,-
-网络,gzip/br 响应解码,缺,**未开工**,接线+移植Brotli,vimtu.c 仍写死 Accept-Encoding: identity,P0 剩余
-网络,POST / 请求体,缺,**未开工**,手搓,build_request() 仍只有 GET,P0 剩余
+网络,gzip/br 响应解码,缺,gzip 已实现并实测；br 未做,自建 fetcher 按 Content-Encoding 解 gzip；br 未实现,M2-8 绿：`[VIMTU] gzip on enc=gzip body_raw=539 body_plain=5884`；M2-10 子资源 gzip on；M2-10b 反向 `gzip off reason=none`,br 仍缺（如实登记）
+网络,POST / 请求体,缺,urlenc POST 已实测,手搓,M2-2 绿（s2=703 像素）+ `[VIMTU] post method=POST body=7`,multipart 未取证
 网络,CORS / Origin / Referrer,缺,**未开工**,手搓,-,P0 剩余（开 XHR 后必需）
 网络,HSTS / CSP / 混合内容,半成品,**未复核（UNVERIFIED）**,接线,core 已全编（含 vimtu_http_strict_transport_security），未逐项取证,
-网络,大突发接收,需复验,**未复验（UNVERIFIED）**,复验,1 MiB JSON 未测,
+网络,大突发接收,需复验,已复验：XHR 收 18648 B 不截断,复验,M2-11 绿（色块 703 + `msg=xhr done id=1 status=200`）；反向：截到 4096 B 时尾标记必丢,
 网络,Basic/Bearer 认证UI,缺,**未开工**,手搓,-,P2
 网络,HTTP→HTTPS升级,半成品,**未开工**,接线,-,P2
 网络,HTTP/2 / keep-alive / OCSP / CT,不做,不做,不做,-,边界不变
@@ -14,7 +14,7 @@
 渲染,PNG/JPEG/GIF,已有,未改动,已有,-,stb_image
 渲染,UA基础样式表 + flex 修复,已有,未改动,已有,[flex-patch] SKIP 12 hunks 已就位,每次 core 构建重放
 渲染,CSS Grid,缺,**未开工**,手搓或换核心,-,css/utils.h 仍降级成 block
-渲染,JS改DOM后增量重排+重绘,缺,**部分取得证据**,手搓（上游 dom_event 胶水已在 core）,js64 J3：appendChild 14 行 → 整屏墨迹 942→3856（比 4.09）；反向对照 ctrl 页 942,仅覆盖 appendChild 文本路径；style/classList/remove 未验
+渲染,JS改DOM后增量重排+重绘,缺,已取证（带条件）,手搓（上游 dom_event 胶水已在 core）,"`/m1late`+`?box2=once&box2ms=5000`：L2=(0,204,0)、整屏 1081 px；反向对照要求 late_mut>done_run1，前提不成立时记 UNVERIFIED（不再假红/假绿）",仅覆盖 appendChild 文本路径；style/classList/remove 未验
 渲染,WebFont woff2,缺,**未开工**,移植 woff2+Brotli,-,仓内仍无
 渲染,viewport/媒体查询/DPR,待核,**未复核（UNVERIFIED）**,手搓+复验,-,
 渲染,缩放/字体放大,半成品,**未开工**,手搓,-,P2
@@ -24,18 +24,18 @@
 脚本,绑定生成链 nsgenbind,缺,**已完成**,移植+新pin,nsgenbind pin bfd1f0ed6c27；223 个 .c；binding_c=30150；两次生成 sha256=723ec977c84e8a98 相同,真因见交接单 §3（Windows 临时名截断）
 脚本,真实 js_* 实现,缺,**已完成**,移植,删 user/browser/vimtu_jscript_stub.c；nm js_T=11（js_initialise/js_exec/js_newheap/…）来自 dukky.c,js_initialise 全库唯一 1 处定义
 脚本,javascript: scheme fetcher,缺,**已完成**,接线,fetch_javascript_register 来自上游 fetcher.c；javascript_init 已定义,vimtu_core_stub.c 里那只桩已删（否则重复定义）
-脚本,script收集/执行时机/动态script,缺,**部分取得证据**,移植 content.c,js64 J0/J1/J2/J3：静态 <script> 真执行且结果上屏；动态 <script src> 未验,动态插入 → M1
-脚本,事件循环 + setTimeout/setInterval,缺,**部分（已编入未取证）**,移植 Window.bnd + polyfill,generics.js.inc 19386 B / polyfill.js.inc 20368 B 已编进 dukky,300 ms 插元素判据未跑
+脚本,script收集/执行时机/动态script,缺,部分取得证据,移植 content.c,js64 11/11（doms/ctrl 反向对照 + throw 页 + hang 页）,动态插入 → M1
+脚本,事件循环 + setTimeout/setInterval,缺,setTimeout 已实测,移植 Window.bnd + polyfill,`[JS] timer add ms=4000 handle=0` → `[JS] timer fire handle=0 repeating=0`,setInterval 未单测
 脚本,Promise / async-await,缺,**部分（已编入未取证）**,移植 polyfill.js,Duktape 无内置 Promise；polyfill.js 已编入,链式判据未跑
-脚本,10s超时 + 异常隔离,缺,**部分取得证据**,接线+手搓,js64 J4b：while(true) 后 12 s 串口仍增长 12479 B；J5b：throw 后 53087 B 后续打点,"10 s 定时器真的触发"未直接取证（dukky 超时行未出现在串口）
+脚本,10s超时 + 异常隔离,缺,异常可见已证；10s 超时本轮未复验,接线+手搓,js64 J5c/J5d（11/11）,hang 页 J4 本轮未跑 → UNVERIFIED
 脚本,线程模型,半成品,**未开工**,手搓,-,真线程+futex 已有，无 pthread
-脚本,JS console / 报错行号 / devtools,缺,**未开工**,手搓,-,P2
-API,DOM Core / 选择器 / 事件冒泡,缺,**部分取得证据**,移植 67 .bnd,已取证：getElementById/createElement/appendChild/createTextNode；EventTarget 绑定 **0 条未实现**（addEventListener 全绑定）,querySelectorAll/事件冒泡未取证
-API,XHR,缺,**未开工（确认无绑定）**,手搓,生成物里无 xml_http_request.c / xhr.c / fetch.c,清单第 8 节第 4 条方向正确
-API,fetch + Promise链,缺,**未开工**,手搓,-,同上
-API,localStorage/sessionStorage,缺,**绑定已生成、实现未做**,手搓 C 实现 + /var/lib/browser/,生成物有 storage.c 9013 B（6 条方法未实现）,**修正清单第 8 节第 4 条：Storage 绑定是有的**
-API,history.pushState + popstate,缺,**绑定已生成、实现未做**,手搓,生成物有 history.c 9672 B（8 条未实现）,**同上：History 绑定是有的**
-API,MutationObserver/IntersectionObserver/WebSocket,缺,**绑定部分已生成**,手搓,mutation_observer.c 5877 B（3 未实现）/ web_socket.c 15266 B（17 未实现）；**IntersectionObserver 无绑定**,
+脚本,JS console / 报错行号 / devtools,缺,console + 报错行号已通；devtools 无,手搓,`[JS] error name=Error line=1 file=?inline script? msg=boom`（js64 J5c，11/11）；`[JS] console lvl=log msg=…`,事件回调（on*/addEventListener/js_fire_event）内抛异常仍只有 NSLOG，未见 [JS] error
+API,DOM Core / 选择器 / 事件冒泡,缺,已取证（querySelector/All 由胶水 selector 段补）,移植 67 .bnd,`--case m1a --glue selector` 5/5；css 8/8；cssswap 4/4,querySelectorAll/事件冒泡未取证
+API,XHR,缺,已实现并实测（需 `?glue=xhr`）,胶水 xhr 段 + 自建 fetcher 直连 fetch_start；相对 URL 走 nsurl_join；状态码读 fetch_http_code（不再解析不存在的状态行）,M2-1/M2-2 绿（s1/s2=703）；`msg=xhr done id=2 status=200`；修复前实测 `xhr FAIL nsurl err=25`（相对 URL）与 `status=0`（状态码读不到）,只异步；2 MiB 上限；302 不自动跟随
+API,fetch + Promise链,缺,已实现（thenable 兜底）,手搓,M2-3 绿（s3=722）,DUK_USE_PROMISE_BUILTIN 未开，走 thenable
+API,localStorage/sessionStorage,缺,localStorage 已实现并实测（跨重启也绿）,胶水 storage 段 + C 侧单文件 `/var/lib/browser/ls.dat`；写 tmp→读回校验→rename,M2-4 s4a=703；M2-5 跨重启 s4b=703；`[VFS64] rename replace target idx=644` → `rename ok old=ls.dat.tmp new=ls.dat`,sessionStorage 纯内存；本轮顺带修掉内核 rename 不覆盖已存在目标的真 bug
+API,history.pushState + popstate,缺,已实现并实测,手搓,M2-6 绿（s5=722）+ `msg=pushState #v1 depth=1` / `msg=popstate depth=1`,**同上：History 绑定是有的**
+API,MutationObserver/IntersectionObserver/WebSocket,缺,IntersectionObserver 最小实现（胶水 io 段）；其余未做,手搓,"`glue ready … installed=…,IO,…`",M2-7 无判据（如实登记）；WebSocket / MutationObserver 未做
 API,Canvas 2D 实际光栅化,缺,**绑定已生成、实现未做**,手搓,canvas_rendering_context2d.c 106190 B（82 条未实现）,
 API,JSON/URL/TextEncoder,半成品,**绑定已生成**,polyfill+手搓,url.c 17389 B（25 未实现）/ url_search_params.c 9806 B（6 未实现）；JSON 是 Duktape 内置,
 媒体,video/audio,不做/可评估,不做,不做,-,上游走 gstreamer
@@ -46,7 +46,7 @@ API,JSON/URL/TextEncoder,半成品,**绑定已生成**,polyfill+手搓,url.c 173
 存储,密码管理/自动填充,缺,**未开工**,手搓,-,P2
 存储,Service Worker/Push/PWA离线,不做,不做,不做,-,边界不变
 UI工程,Tab/地址栏/前进后退/刷新/滚动条,已有,未改动,已有,[BROWSER] load stage 打点齐全,window 段从 1140 ms 涨到 5076 ms（JS 初始化代价，见交接单）
-UI工程,崩溃恢复 / 单Tab隔离,缺,**未开工**,手搓,js64 J5 只证明"单页抛异常没炸进程",真正的崩溃恢复未做
+UI工程,崩溃恢复 / 单Tab隔离,缺,**未开工**,手搓,"js64 J5 只证明""单页抛异常没炸进程""",真正的崩溃恢复未做
 UI工程,无头回归 tests/js64_test.py,缺,**已完成**,手搓,tests/js64_test.py：离线 8/8、实机 9/9（J0–J5）,
 UI工程,构建可复现 nsgenbind+生成物,缺,**已完成（有保留）**,移植+手搓,tools/nsgenbind_build_win.sh + tools/netsurf_gen_bindings.sh --verify；生成物两次 sha256 相同；**nsgenbind.exe 本体两次不同**（54c43e8e vs b26872a9）,二进制不可复现已如实登记
 UI工程,开发者工具,缺,**未开工**,手搓,-,P2

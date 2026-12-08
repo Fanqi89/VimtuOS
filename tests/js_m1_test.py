@@ -260,6 +260,16 @@ def check(name, ok, detail=""):
     return bool(ok)
 
 
+UNV = []
+
+
+def unverified(name, detail=""):
+    """前提不成立/取证不到时用：既不算 PASS 也不算 FAIL，单独计数并在末尾如实打印。"""
+    UNV.append((name, detail))
+    print("  UNVERIFIED %s%s" % (name, ("  [" + detail + "]") if detail else ""))
+    return False
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -832,16 +842,33 @@ def main():
                       "L2 主色=%r 整屏00CC00=%d 门限=%d"
                       % (l2, nlate, INK_MIN))
             else:
+                # 反向对照的前提是"DOM 变更发生在第一趟转换**之后**"。
+                # 这台机器上页面首趟转换的耗时会抖（实测 done_run1 300396 与 312508 两种），
+                # 而页里的定时器写死 1500 ms —— 一旦定时器抢在转换之前跑完（late_mut < done_run1），
+                # L2 在首趟转换里本来就会是 00CC00，"必须还是灰"这条**前提不成立**。
+                # 后果：判据会随机器快慢随机假红（实测两轮：一轮 1/1 PASS、一轮 0/1 FAIL）。
+                # 所以这里先验前提；前提不成立就如实记 UNVERIFIED，不冒充 PASS 也不冒充 FAIL。
                 l2 = (d.get("counts") or {}).get("L2")
-                check("M1-LATE 反向对照：不带 box2 时 L2 必须还是灰 DDDDDD",
-                      (l2 is not None and "%02X%02X%02X" % l2 == "DDDDDD"),
-                      "L2 主色=%r" % (l2,))
+                d1 = seq.get("done_run1")
+                lm = seq.get("late_mut")
+                if d1 is None or lm is None or lm < d1:
+                    unverified("M1-LATE 反向对照（不带 box2 时 L2 应仍是灰）",
+                               "前提不成立：late_mut=%r 不晚于 done_run1=%r（定时器抢在首趟转换前）"
+                               % (lm, d1))
+                else:
+                    check("M1-LATE 反向对照：不带 box2 时 L2 必须还是灰 DDDDDD",
+                          (l2 is not None and "%02X%02X%02X" % l2 == "DDDDDD"),
+                          "L2 主色=%r（late_mut=%r > done_run1=%r，前提成立）" % (l2, lm, d1))
         elif want == "late":
             check("M1-LATE", False, "没有拿到截图或页面没加载")
 
         npass = sum(1 for _, ok, _ in RESULTS if ok)
-        print("\njs_m1_test: %d/%d PASS" % (npass, len(RESULTS)))
-        return 0 if npass == len(RESULTS) and RESULTS else 1
+        print("\njs_m1_test: %d/%d PASS%s"
+              % (npass, len(RESULTS), (", UNVERIFIED %d" % len(UNV)) if UNV else ""))
+        for nm, dt in UNV:
+            print("  UNVERIFIED %s%s" % (nm, ("  [" + dt + "]") if dt else ""))
+        # 有 UNVERIFIED 就不许报全绿：退出码 1，让人看见"这条没判"。
+        return 0 if (npass == len(RESULTS) and RESULTS and not UNV) else 1
     finally:
         srv.shutdown()
 

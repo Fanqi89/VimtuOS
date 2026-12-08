@@ -2269,12 +2269,19 @@ static int64_t lx64_rename64(uint64_t nr, uint64_t old_va, uint64_t new_va) {
     // 同一父目录？比较字符串：不等 = 跨目录移动（★ A4-4b 起有原语：fs64_rename_to64）
     int same_dir = 1;
     for (int i = 0; odir[i] || ndir[i]; i++) { if (odir[i] != ndir[i]) { same_dir = 0; break; } }
-    // 目标已存在：vfs64 不会覆盖（Linux 会覆盖）—— 如实返回 -EEXIST，绝不假装成功
+    // 目标已存在时怎么办：★ v0.14.2 改口径。POSIX rename 对**已存在的普通文件目标**是
+    // "替换"，而这里旧代码一见目标存在就 `-EEXIST` 直接返回，连 vfs64 都不进 —— 于是所有
+    // "写 tmp 再 rename 发布"的原子保存全废。实机证据（浏览器 localStorage，同目录
+    // ls.dat.tmp -> ls.dat 且 ls.dat 已存在）：
+    //   [JS] localStorage save FAIL rename errno=17
+    // 现在：普通文件目标放行给 vfs64（它会释放目标 inode 再改名）；目标还是目录就照旧拒绝。
     {
         Fs64Stat64 dst_st;
         int same_name = 1;
         for (int i = 0; oldp[i] || newp[i]; i++) { if (oldp[i] != newp[i]) { same_name = 0; break; } }
-        if (!same_name && fs64_stat64(-1, newp, &dst_st) == 0) return -LX64_EEXIST;
+        if (!same_name && fs64_stat64(-1, newp, &dst_st) == 0 &&
+            dst_st.type == VFS64_TYPE_DIR)
+            return -LX64_EEXIST;                 // 目标目录已存在：不做目录替换（保持原语义）
     }
     if (g_lx_vfs_busy64) return -LX64_EBUSY;
     g_lx_vfs_busy64 = 1;
@@ -2287,6 +2294,7 @@ static int64_t lx64_rename64(uint64_t nr, uint64_t old_va, uint64_t new_va) {
     if (rc == -LX64_EACCES) return -LX64_EACCES;             // 目录 w+x 不足（vfs64 已打点）
     if (rc == -LX64_EROFS)  return -LX64_EROFS;              // 只读卷（FAT -> -FS64_EROFS）
     if (rc == -LX64_EINVAL) return -LX64_EINVAL;             // 目录移进自己的子树（vfs64 返回 -22）
+    if (rc == -21) return -21;                               // 目标是非目录但不可替换（vfs64 EISDIR）
     return -LX64_ENOENT;                                     // 源不存在/名字非法/目标已存在/目标父目录不可用
 }
 

@@ -1320,6 +1320,15 @@ static void step(struct fetch_vimtu_context *c)
             char *hend = strstr(c->hdr, "\r\n\r\n");
             if (hend == NULL) {
                 if (got == 0) {
+                    /* 机制打点：这条错误分两种完全不同的原因 ——
+                     *   ① 请求还没发完对端就关了（req_off < req_len）
+                     *   ② 请求发完了、对端真在头发完之前 close（hdr_len == 0 说明一个字节都没来）
+                     * 不打这三个数就只能靠猜。 */
+                    vimtu_say("[VIMTU] hdr eof url=%s hdr_len=%lu req=%lu/%lu\n",
+                              c->url != NULL ? nsurl_access(c->url) : "(null)",
+                              (unsigned long) c->hdr_len,
+                              (unsigned long) c->req_off,
+                              (unsigned long) c->req_len);
                     send_error(c, "服务器在响应头之前断开");
                 }
                 return;                              /* 继续收头 */

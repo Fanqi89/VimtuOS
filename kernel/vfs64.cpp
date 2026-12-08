@@ -5721,6 +5721,32 @@ int vfs64_rmdir64(const char* path) {
     return 0;
 }
 
+/* ★ v0.14.2（M2 定因）：rename 的 POSIX 语义是"目标已存在就**替换**"。
+ *   此前两条 rename 路径（vfs64_rename64 / vfs64_rename_to64）都是"目标存在就拒"，
+ *   于是所有"写临时文件 + rename 发布"的原子保存写法全部失败。
+ *   实机证据（浏览器 localStorage，同一目录内 ls.dat.tmp -> ls.dat）：
+ *     [FD64] open path=/var/lib/browser/ls.dat.tmp fd=3
+ *     [JS] localStorage save FAIL rename errno=17        <- EEXIST
+ *   后果：M2-5（localStorage 跨重启）恒红 —— 值只活在进程内。
+ *
+ *   本函数的边界（如实登记，不冒充）：
+ *     * 只释放目标**普通文件**的 inode；目标是目录 -> 返回 -21（EISDIR，Linux 口径）；
+ *     * 释放目标 + 改源 inode 是**两步**，不是真原子：极端情况下源改名失败会留下
+ *       "目标已被删、源还在"的状态。当前调用方（写 tmp 再 rename）可以接受，但这里写明。
+ */
+static int rename_drop_target64(uint32_t tidx, uint8_t* tino) {
+    if (tino[VFS_I_TYPE] == VFS64_TYPE_DIR) return -21;
+    const uint32_t q_uid = ino_uid_of64(tino);
+    const uint32_t q_blk = vfs64_blocks_for_bytes64(rd32(tino + VFS_I_SIZE));
+    if (!free_file_blocks(tino)) return -1;
+    const uint32_t tp = rd32(tino + VFS_I_PARENT);
+    uint8_t empty[VFS64_INODE_BYTES_MAX];
+    zero_bytes(empty, VFS64_INODE_BYTES_MAX);
+    if (!inode_store(tidx, empty)) return -1;
+    if (q_blk != 0) qt_charge64(q_uid, -(int32_t)q_blk);
+    touch_dir(tp, 0);
+    return 0;
+}
 // ==================== 改名（同目录）/ 空间查询（批次 J）====================
 // 为什么只做同目录：目录表示 = "parent 字段相同的 inode 集合"（见 vfs64.h），改名只动 name 字段 +
 // mtime + CRC —— 一个 inode 落盘就完事，没有中间态、不会出现"两边都看不到"的窗口。
@@ -5759,8 +5785,19 @@ int vfs64_rename64(const char* old_path, const char* new_name) {
 
     uint32_t exist = 0;
     if (find_child(parent, new_name, nlen, &exist) == 0) {
-        log_op_fail("rename64", "target name already exists in the same directory");
-        return -1;
+        /* ★ v0.14.2：POSIX rename 允许目标已存在（普通文件 -> 替换；目录 -> EISDIR）。
+         *   旧行为是直接 -1，害得"写 tmp 再 rename"的原子保存全军覆没（localStorage 实测）。 */
+        if (exist == idx) return 0;                              // 指向同一个 inode = 幂等
+        uint8_t tino[VFS64_INODE_BYTES_MAX];
+        if (inode_load_ok(exist, tino, "rename64") != 0) return -1;
+        const int rr = rename_drop_target64(exist, tino);
+        if (rr != 0) {
+            log_op_fail("rename64", "target exists and cannot be replaced (dir/EISDIR)");
+            return rr;
+        }
+        dbg64_str("[VFS64] rename replace target idx=");
+        dbg64_dec(exist);
+        dbg64_nl();
     }
     char old_name[VFS64_NAME_MAX + 1];
     copy_bytes(old_name, ino + g_lay->name_off, onlen);

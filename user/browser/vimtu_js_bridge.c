@@ -419,6 +419,9 @@ struct xhr_slot {
 
 static struct xhr_slot g_xhr[XHR_SLOTS];
 static int g_xhr_next_id = 1;
+/* XHR 的相对 URL 必须按文档 URL 解析（见 nat_xhr_start 里的 nsurl_join）。 */
+static nsurl *g_xhr_base;
+static char g_xhr_base_s[512];
 
 static void xhr_release(struct xhr_slot *s)
 {
@@ -486,7 +489,18 @@ static void xhr_cb(const fetch_msg *msg, void *p)
 
     switch (msg->type) {
     case FETCH_HEADER:
-        /* 第一条 FETCH_HEADER 是状态行 "HTTP/1.1 200 OK"（上游 curl 也是这样给的） */
+        /* 状态码**不走 fetch_msg**：自建 fetcher 用带外接口 fetch_set_http_code() 写进
+         * struct fetch（user/browser/fetchers/vimtu.c:1342），而 FETCH_HEADER 里只有
+         * `Key: Value` 头行（vimtu.c:861-894 从状态行之后才开始发）。所以上层要读状态码
+         * 只能读 fetch_http_code()。此前这里只在 buf 里找 "HTTP/1.1 200"，命中不了，
+         * 于是 status 恒为 0（实测 `xhr done id=2 status=0 bytes=7`，页面判据连坐变红）。 */
+        if (s->status == 0 && s->f != NULL) {
+            int code = (int) fetch_http_code(s->f);
+            if (code > 0) {
+                s->status = code;
+            }
+        }
+        /* 兜底：万一换回的传输层真把状态行当 FETCH_HEADER 给（上游 curl 是那样），照旧解析 */
         if (s->status == 0 && msg->data.header_or_data.len >= 12 &&
             memcmp(msg->data.header_or_data.buf, "HTTP/", 5) == 0) {
             const uint8_t *b = msg->data.header_or_data.buf;
@@ -599,6 +613,16 @@ static duk_ret_t nat_xhr_start(duk_context *ctx)
     s->used = 1;
 
     err = nsurl_create(url, &nsu);
+    if (err != NSERROR_OK && g_xhr_base != NULL) {
+        /* 相对 URL：真站点的 XHR 绝大多数是 `/api/x` 这种相对/协议相对路径，而
+         * nsurl_create("/api/get") 直接返回 NSERROR_BAD_URL(25)（实测串口
+         * `[JS] xhr FAIL nsurl url=/api/get err=25`）。按文档 URL 做一次 RFC 3986 合并。 */
+        err = nsurl_join(g_xhr_base, url, &nsu);
+        if (err == NSERROR_OK) {
+            jslog("xhr join rel=%s base=%s abs=%s", url, g_xhr_base_s,
+                  nsurl_access(nsu));
+        }
+    }
     if (err != NSERROR_OK) {
         jslog("xhr FAIL nsurl url=%s err=%d", url, (int) err);
         memset(s, 0, sizeof(*s));
@@ -1196,6 +1220,18 @@ nserror vimtu_js_bridge_init(const char *home_url)
     /* 段掩码必须先解析：register 之后任何页面加载都会调钩子，那时才决定装哪些段。
      * home_url = 前端解析出来的首页（/etc/browser.home 或 argv[1]），掩码写在它的 query 里。 */
     vimtu_glue_segs_from_url(home_url);
+    /* 记下文档 URL 当 XHR 相对路径的 base。失败不拦启动：只是相对 URL 的 XHR 仍然红，
+     * 而且会打 `xhr FAIL nsurl … err=25`，不会被静默当成成功。 */
+    if (home_url != NULL && home_url[0] != '\0') {
+        nsurl *b = NULL;
+        if (nsurl_create(home_url, &b) == NSERROR_OK) {
+            if (g_xhr_base != NULL) {
+                nsurl_unref(g_xhr_base);
+            }
+            g_xhr_base = b;
+            snprintf(g_xhr_base_s, sizeof(g_xhr_base_s), "%s", home_url);
+        }
+    }
     js_set_host_global_hook(vimtu_js_install);
     /* 顺手把两条日志通道都探一次：fd1（vimtu_log 的路）与 fd2（dup2(1,2) 之后的 stderr 路）。
      * 上一轮实测 fd2 那条打不出来，这条探针把"到底哪条通"变成可观测事实。 */
