@@ -483,11 +483,15 @@ void st_paint_detail(struct StApp* a) {
     {
         const int by = dy + dh - 58;
         const int installed = (has && st_model_state(r) != ST_AVAIL);
-        st_round(a, dx + 22, by, 132, 38, 9, installed ? CO_WARN : CO_ACCENT);
+        /* ★ v0.14.2：宽用 st_det_act_w(a)（900×560 下仍是 132，像素零差；
+         *   320 宽下 28、318 宽下 26 —— 按钮与文字都不再越过画布右缘）。 */
+        const int act_w = st_det_act_w(a);
+        st_round(a, dx + 22, by, act_w, 38, 9, installed ? CO_WARN : CO_ACCENT);
         {
             const char* t = installed ? "卸载" : "安装";
             const int tw = st_text_w(a, t, 15);
-            st_text(a, dx + 22 + (132 - tw) / 2, by + 9, t, 15,
+            const int tx = dx + 22 + (act_w - tw) / 2;
+            st_text(a, (tx < dx + 22) ? (dx + 22) : tx, by + 9, t, 15,
                     installed ? CO_BLACK : CO_WHITE);
         }
         {

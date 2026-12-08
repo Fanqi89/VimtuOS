@@ -716,7 +716,7 @@ static int st_click_body(struct StApp* a, int x, int y) {
         const int by = dy + dh - 58;
         const int pkg = a->detail_pkg;
         const int has = (pkg >= 0 && pkg < a->m.n_loaded);
-        if (inside(x, y, dx + 22, by, 132, 38)) {
+        if (inside(x, y, dx + 22, by, st_det_act_w(a), 38)) {
             printf("[STORE] click x=%d y=%d hit=detail-action idx=%d\n", x, y, pkg);
             if (has) {
                 if (st_model_state(&a->m.pg[pkg]) == ST_AVAIL)

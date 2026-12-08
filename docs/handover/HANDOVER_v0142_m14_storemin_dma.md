@@ -145,9 +145,36 @@ R9b/R9c 的 `reason=invalid` / `reason=overflow` 拒绝），每套后 `qemu=0`�
 
 **本轮未做（如实登记）**：`R4c` 仍是 UNVERIFIED（这轮日志里详情/日志面板没显示过，没有面板可判）；
 详情面板的**「安装/卸载」按钮**在 318 宽下仍可能超出画布（无判据覆盖，属遗留 cosmetic）；
-`appstore_icon_test`(79) / `appstore64_test`(50) 两套**本轮没跑**（按单只收这 4 条），
-几何常量未动所以预期不受影响，但**必须下一轮补跑**。
+## §3.2 补跑与补判据（本轮收口，store_min 38/38）
 
+**① 补跑（本轮实跑数，不照抄旧值）**：
+`tests/appstore_icon_test.py` **79/79 PASS、UNVERIFIED 0**（85 个 `check(` 调用点里实跑 79 条，
+另 18 条只在 `--build-only` 跑）；`tests/appstore64_test.py` **50/50 PASS、UNVERIFIED 0**
+（52 个调用点里实跑 50 条，另 7 条只在 `--build-only`）；`tests/store_resize64_test.py` **41/41**；
+`tests/store_min64_test.py` **38/38 PASS、UNVERIFIED 0**。每套跑完 `qemu-system-x86_64` 计数 = 0。
+（上一轮记录是 icon 79、appstore64 50，本轮**重新跑出来**的数，同值但不同产物：
+`store.elf` 已从 224,008/223,992 B 变成 **224,776 B**。）
+
+**② R4c 不再是 UNVERIFIED —— 是判据把"曾经"写成了"最终"**：
+`overlay_shown()` 原来遇到 `hit=detail-close` 就把 `detail` 复位成 False（`store_min64_test.py:542-543`），
+于是"开一次再关一次"返回 False。实机串口证明面板**确实在 318 宽下显示过**：
+`serial.log:5424 [STORE] click x=219 y=121 hit=list-row idx=0` → `:5425 open file=grid-demo-01 mode=detail`
+→ `:5426 detail name=grid-demo` → `:5430 [STORE] frame f=81 dirty=176,52,144,158`，
+而 S1 截图就是在这次打开之后、关闭（`:5532 hit=detail-close`）之前拍的。
+改成 latch（一旦 True 不再被关掉）后 R4c **PASS**：`详情面板 212,74,72x136 下缘 210 vs 状态栏上缘 210`
+（贴住不算重叠），并补了一条**像素腿**：S1 面板矩形内 `CO_PANEL(1B1F27)` 占比 **47.4%**（采样 2244 px，门限 20%）。
+
+**③ 新增判据 R4f + 真缺陷修复「安装/卸载」按钮**（交接单上一版登记的"无判据覆盖"）：
+实测定因 —— 按钮宽写死 `132`、`x = dx+22`，320×240 下 `x+w = 234+132 = 366 > 320`（右缘被画布切掉 46 px，
+文字也偏出按钮）；900×560 下完全正常，所以既有的"环带无商店色"判据抓不到。
+修法：`st.h` 新增 `st_det_act_w(a) = clamp(dw-44, 26, 132)`；`st_ui.c:486/490`（画 + 文字居中）与
+`st_input.c:719`（命中）三处同源改用。实测：`R4f 按钮 234,152,28x38，x+w=262 <= 320`，面板右缘 284 也不越。
+900×560 下 `dw=652 -> 608 -> 仍取 132`，像素零差。
+
+**④ 未做/仍带条件**：`日志面板`（logp）本轮**没被打开过**（`hit=btn-log` 一次都没有），
+R4c 里它仍按"未显示跳过"处理——如实保留，不宣称它不越界；
+`appstore_icon` 的 `g1`（截图段宽 vs `[STORE] grid card=W`）在**非 900 宽**时结构上会失配
+（像素来自 `st_card_w`、打点来自宏），本轮 900×560 实跑 79/79 通过，但这是下一批要注意的口径。
 ---
 
 ## §4 项③ 读盘 160 KB/s → DMA：未做（已登记）

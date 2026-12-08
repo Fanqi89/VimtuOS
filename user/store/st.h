@@ -424,6 +424,13 @@ static inline int st_det_btn_x(const struct StApp* a) {
     if (x > maxx) x = maxx;
     return x;
 }
+/* 「安装/卸载」按钮的宽：132 与 dx+22 是设计值，窄窗口下按面板可用宽收（左右各 22 内缩）。
+ * ★ 实测（本轮定因）：318 宽下原来固定 132 => 按钮 x=234..366 > 318（右缘被画布切掉 48 px，
+ *   文字也偏出按钮）；900×560 下 dw=652 => 608 -> 仍取 132，像素零差。 */
+static inline int st_det_act_w(const struct StApp* a) {
+    const int w = ST_DET_W(a) - 44;
+    return (w > 132) ? 132 : ((w < 26) ? 26 : w);
+}
 /* 侧栏底部"引擎状态"块的 y；返回 <0 表示这一块在当前尺寸下放不下（整块跳过，不许画到框外）。 */
 static inline int st_side_foot_y(const struct StApp* a) {
     const int y0 = ST_NAV_Y + ST_CATS * st_nav_step(a) + 22;

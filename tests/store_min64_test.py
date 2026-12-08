@@ -268,6 +268,10 @@ def det_h_of(c, lh, h):
 def det_btn_x(w, detx):
     return min(detx + 166, w - 4 - 104)
 
+def det_act_w(dw):
+    """st.h 的 st_det_act_w(a)：面板可用宽 = dw - 44，夹 [26, 132]。900×560 下 dw=652 -> 132。"""
+    return max(min(dw - 44, 132), 26)
+
 def layout(w, h, c):
     """按 st.h 的**运行时几何**段（:356-382）算出画布 w×h 里的全部控件矩形。
 
@@ -534,16 +538,18 @@ def overlay_shown(lines):
       · 日志面板：`[STORE] click … hit=btn-log`（st_input.c:740-742）或任务命令 log
         （st_task.c:173-174）—— 两者都是**翻转** a->logopen，所以按出现次数判奇偶。
     """
-    detail = False
+    detail_seen = False      # ★ **曾经**显示过（latch：一旦 True 就不再被关掉）
+    detail_open = False      # 当前是否仍开着（只用于说明，不参与判定）
     log_flips = 0
     for l in lines:
         if "[STORE] open file=" in l and "mode=detail" in l:
-            detail = True
+            detail_seen = True
+            detail_open = True
         elif "hit=detail-close" in l or ("[STORE] task close" in l and "detail=0" in l):
-            detail = False
+            detail_open = False
         if "hit=btn-log" in l or ("[STORE] task line=" in l and " cmd=log " in l):
             log_flips += 1
-    return detail, (log_flips % 2) == 1
+    return detail_seen, (log_flips % 2) == 1
 
 
 
@@ -1206,9 +1212,34 @@ def main():
                   "两个面板不互判：详情与日志是互斥覆盖层（overlay_shown 按打点判）"
                   % (p_panel, rect_str(lay["detail"]),
                      lay["detail"][1] + lay["detail"][3], c["ST_LIST_Y"] + lh, lay["status"][1]))
+        # ★ 像素腿（本轮补）：S1 就是"详情面板打开"的那一帧（点开卡片之后、点面板外关闭之前拍）。
+        #   面板矩形内取面板底色 CO_PANEL 的占比，>= 20% 才算"真的画出来了" ——
+        #   只靠日志文字（mode=detail）不足以证明上屏。
+        if det_ever and shot.get("s1") and os.path.isfile(shot["s1"]):
+            sw1, sh1, px1 = read_ppm(shot["s1"])
+            # ★ consts() 把颜色解析成 (R,G,B) 三元组；也兼容整数写法（防御两种）。
+            pv = c.get("CO_PANEL", (0x1B, 0x1F, 0x27))
+            if isinstance(pv, tuple):
+                want_hex = "%02X%02X%02X" % (pv[0] & 0xFF, pv[1] & 0xFF, pv[2] & 0xFF)
+            else:
+                want_hex = "%06X" % (int(pv) & 0xFFFFFF)
+            n_all = n_hit = 0
+            for yy in range(lay["detail"][1] + 2, lay["detail"][1] + lay["detail"][3] - 2, 2):
+                for xx in range(lay["detail"][0] + 2, lay["detail"][0] + lay["detail"][2] - 2, 2):
+                    sx, sy = fx + xx, fy + yy
+                    if 0 <= sx < sw1 and 0 <= sy < sh1:
+                        o = (sy * sw1 + sx) * 3
+                        n_all += 1
+                        if "%02X%02X%02X" % (px1[o], px1[o + 1], px1[o + 2]) == want_hex:
+                            n_hit += 1
+            pct = (100.0 * n_hit / n_all) if n_all else 0.0
+            check("R4c 像素腿：S1（详情态）面板矩形内 %s 占比 %.1f%%（>= 20%%；采样 %d px）"
+                  % (want_hex, pct, n_all), n_all > 0 and pct >= 20.0,
+                  "面板 %s 在屏上是否真被画出来（不是只有日志文字）"
+                  % rect_str(lay["detail"]))
         det = lay["detail"]
         by = det[1] + det[3] - 58                                    # st_ui.c:482
-        btn_inst = (det[0] + 22, by, 132, 38)                        # st_ui.c:484
+        btn_inst = (det[0] + 22, by, det_act_w(det[2]), 38)          # st.h 的 st_det_act_w(a)
         btn_close = (det_btn_x(fw, det[0]), by, 104, 38)             # st.h 的 st_det_btn_x(a)
         names = [("search", lay["search"]), ("btn_log", lay["btn_log"]), ("btn_ref", lay["btn_ref"]),
                  ("side", lay["side"]), ("list", lay["list"]), ("status", lay["status"]),
@@ -1228,6 +1259,19 @@ def main():
               % (card[0] + card[2], lay["list"][0] + lay["list"][2],
                  card[0] + card[2] - (lay["list"][0] + lay["list"][2]),
                  c["ST_CARD_W"], lw, card[0], min(fw - 1, card[0] + card[2] - 1)))
+
+        # ★ v0.14.2 本轮补的判据（交接单 §3.1「未做」第 2 条）：「安装/卸载」按钮在窄窗口下的坐标。
+        #   实测定因：按钮宽写死 132、x=dx+22 => 320 宽下 x=234..366 > 320（右缘被画布切掉 46 px，
+        #   文字也偏出按钮）；900×560 下 dw=652 仍是 132、像素零差。修法 = st.h 的 st_det_act_w(a)。
+        check("R4f 详情面板「安装/卸载」按钮 %s 不越画布右缘/面板右缘（x+w=%d <= %d）"
+              % (rect_str(btn_inst), btn_inst[0] + btn_inst[2], fw),
+              btn_inst[0] + btn_inst[2] <= fw
+              and btn_inst[1] + btn_inst[3] <= fh
+              and btn_inst[0] + btn_inst[2] <= det[0] + det[2],
+              "按钮 x=%d..%d / 面板右缘 %d / 画布宽 %d（宽 = st_det_act_w(dw=%d) = %d；"
+              "900×560 下仍是 132）"
+              % (btn_inst[0], btn_inst[0] + btn_inst[2], det[0] + det[2], fw,
+                 det[2], btn_inst[2]))
 
         # ---------------------------------------------------------------- R5 文字不溢出（像素 + 几何）
         cl_text = mk_near([c["CO_MUTED"], c["CO_TEXT"], c["CO_WHITE"]], 6)
