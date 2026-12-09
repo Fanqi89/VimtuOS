@@ -1,7 +1,31 @@
-﻿site,url,http,fin,firstpaint,js_err,pollstall,sub_fetch,read,inter,note
-people,http://www.people.com.cn/,200,6225,1,0,1,8,PASS,UNVERIFIED,151s read_diff=0.5278(>=0.05)  scroll_diff=0.5050(>=0.01) page2_diff=0.0232(>=0.05)|inter=UNVERIFIED：点击后焦点确实进页面（focus page reason=click-page），但 `page key code=0xF7 handled=0`（PageDown 未接）+ 随后 `paint frame=10 ink=0.0%`（重绘把内容清空）⇒ 滚动判据拿不到干净的第二帧
-xinhua,http://www.xinhuanet.com/,200,20960,1,0,1,6,PASS,UNVERIFIED,137s read_diff=0.5278(>=0.05)  scroll_diff=0.0000(>=0.01)|inter=UNVERIFIED：点击后焦点确实进页面（focus page reason=click-page），但 `page key code=0xF7 handled=0`（PageDown 未接）+ 随后 `paint frame=10 ink=0.0%`（重绘把内容清空）⇒ 滚动判据拿不到干净的第二帧
-sina_news,http://news.sina.com.cn/,302,6505,1,1,1,7,FAIL,UNVERIFIED,142s read_diff=0.5278(>=0.05)  scroll_diff=0.0000(>=0.01)|inter=UNVERIFIED：点击后焦点确实进页面（focus page reason=click-page），但 `page key code=0xF7 handled=0`（PageDown 未接）+ 随后 `paint frame=10 ink=0.0%`（重绘把内容清空）⇒ 滚动判据拿不到干净的第二帧
-thepaper,https://www.thepaper.cn/,200,60989,1,0,0,4,PASS,UNVERIFIED,134s read_diff=0.5277(>=0.05)  scroll_diff=0.0001(>=0.01)|inter=UNVERIFIED：点击后焦点确实进页面（focus page reason=click-page），但 `page key code=0xF7 handled=0`（PageDown 未接）+ 随后 `paint frame=10 ink=0.0%`（重绘把内容清空）⇒ 滚动判据拿不到干净的第二帧
-cnblogs,https://www.cnblogs.com/,200,86927,1,1,1,7,PASS,UNVERIFIED,161s read_diff=0.5277(>=0.05)  scroll_diff=0.5050(>=0.01)|inter=UNVERIFIED：点击后焦点确实进页面（focus page reason=click-page），但 `page key code=0xF7 handled=0`（PageDown 未接）+ 随后 `paint frame=10 ink=0.0%`（重绘把内容清空）⇒ 滚动判据拿不到干净的第二帧
-csdn,https://www.csdn.net/,200,80794,1,2,0,5,PASS,UNVERIFIED,140s read_diff=0.5278(>=0.05)  scroll_diff=0.0000(>=0.01)|inter=UNVERIFIED：点击后焦点确实进页面（focus page reason=click-page），但 `page key code=0xF7 handled=0`（PageDown 未接）+ 随后 `paint frame=10 ink=0.0%`（重绘把内容清空）⇒ 滚动判据拿不到干净的第二帧
+﻿site,url,http,fin,boxes,max_ink,plot,page_ink,scroll_key,scrolly,read,inter,note
+people,http://www.people.com.cn/,200,8819,3411,64.9,19,14526,code=0xF7 handled=1,331/331,PASS,PASS,read 三证齐（boxes=3411 / [PLOT]=19 / 页墨 14526）；inter=PASS（scroll key handled=1、scroll_diff=0.3221、第二帧页墨 55689）
+xinhua,http://www.xinhuanet.com/,200,20960,3299,73.9,24,36381,(未见 handled=1),,PASS,UNVERIFIED,read 三证齐（boxes=3299 / [PLOT]=24 / 页墨 36381）；inter=UNVERIFIED：两帧确有差异(0.2023)但没取到 scroll key handled=1，不冒充可动
+sina_news,http://news.sina.com.cn/,302,6505,,,,,,,FAIL,UNVERIFIED,302 不自动跟随（M2 边界，本轮不修）→ 拿不到首页正文；按单如实登记，不当作可读
+thepaper,https://www.thepaper.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+cnblogs,https://www.cnblogs.com/,200,86927,16,99.9,11,1852,(未取到 handled=1),,PASS,UNVERIFIED,read 三证齐（boxes=16 / [PLOT]=11 / 页墨 1852）；inter=UNVERIFIED：内容不足一屏（滚动无区间），没有 handled=1 的证据
+csdn,https://www.csdn.net/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+oschina,https://www.oschina.net/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+ruanyf,https://www.ruanyifeng.com/blog/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+gov,http://www.gov.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+moe,http://www.moe.gov.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+tsinghua,https://www.tsinghua.edu.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+pku,https://www.pku.edu.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+zju,https://www.zju.edu.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+zhihu,https://www.zhihu.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+v2ex,https://www.v2ex.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+36kr,https://36kr.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+jd,https://www.jd.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+dangdang,http://www.dangdang.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+163,https://www.163.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+qq,https://www.qq.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+ifeng,https://www.ifeng.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+baidu,https://www.baidu.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+so,https://www.so.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+chinanews,http://www.chinanews.com.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+cnbeta,https://www.cnbeta.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+solidot,https://www.solidot.org/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+sspai,https://sspai.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+ithome,https://www.ithome.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+hupu,https://bbs.hupu.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+douban,https://www.douban.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）

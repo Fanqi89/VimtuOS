@@ -609,6 +609,99 @@ static bool tab_focus_first_field(void)
  * 转给核心：browser_window_key_press -> desktop/textinput.c -> html_keypress()
  *   -> box_textarea_keypress()（回车在里面会自动 form_submit()）。
  * ★ 阶段一：返回 handled（老版本是 void），Tab / Shift+Tab 的路由要拿它当判据。 */
+/* ---- 键盘滚动（★ v0.14.2 M3-a）----------------------------------------
+ * 为什么必须在前端做：`browser_window_key_press()` 只把按键喂给文本输入链
+ *   （desktop/textinput.c -> html_keypress -> box_textarea_keypress），
+ *   在**没有表单焦点**的普通页面上它一律返回 false —— 实机证据
+ *   `[BROWSER] page key code=0xF7 handled=0`，于是"焦点确实进了页面，但页面不会滚"。
+ * 滚动原语本前端本来就有（滚轮 EV_WHEEL 与滚动条拖拽都走 window->set_scroll，
+ * 夹取用 browser_window_get_extents 的内容总高），这里只是把同一套夹取接到键上：
+ *   PageDown/PageUp = 一屏（留一行重叠），↑/↓ = 一行，Home/End = 头/尾。
+ * 判据（既看串口也看像素）：
+ *   `[BROWSER] page scroll key code=0x%02X scrolly=%d/%d handled=%d` + 两张截图不同。
+ * 注意：核心**先**吃（textarea 里的翻页/上下键归它），只有它不吃时才落到这里。 */
+#define VIMTU_KEY_LINE_STEP 40
+
+static bool page_key_scroll(uint32_t code)
+{
+    struct gui_window *gw = g_app.active;
+    int scrollx = 0;
+    int scrolly = 0;
+    int extent_h = VIMTU_PAGE_H;
+    int ew = 0;
+    int maxy;
+    int ny;
+    int step;
+    struct rect r;
+
+    if (gw == NULL || gw->bw == NULL) {
+        return false;
+    }
+    switch (code) {
+    case KBD_KEY_PAGEDOWN:
+        step = VIMTU_PAGE_H - VIMTU_KEY_LINE_STEP;
+        break;
+    case KBD_KEY_PAGEUP:
+        step = -(VIMTU_PAGE_H - VIMTU_KEY_LINE_STEP);
+        break;
+    case NAV_DOWN:
+        step = VIMTU_KEY_LINE_STEP;
+        break;
+    case NAV_UP:
+        step = -VIMTU_KEY_LINE_STEP;
+        break;
+    case KBD_KEY_HOME:
+    case KBD_KEY_END:
+        step = 0;
+        break;
+    default:
+        return false;                 /* 不是滚动键：别抢核心/地址栏的键 */
+    }
+
+    if (guit != NULL && guit->window != NULL && guit->window->get_scroll != NULL) {
+        (void)guit->window->get_scroll(gw, &scrollx, &scrolly);
+    }
+    if (browser_window_get_extents(gw->bw, true, &ew, &extent_h) != NSERROR_OK) {
+        extent_h = VIMTU_PAGE_H;
+    }
+    maxy = extent_h - VIMTU_PAGE_H;
+    if (maxy < 0) {
+        maxy = 0;
+    }
+
+    if (code == KBD_KEY_HOME) {
+        ny = 0;
+    } else if (code == KBD_KEY_END) {
+        ny = maxy;
+    } else {
+        ny = scrolly + step;
+    }
+    if (ny < 0) {
+        ny = 0;
+    }
+    if (ny > maxy) {
+        ny = maxy;
+    }
+
+    if (maxy == 0) {
+        /* 内容不比页面高：这键对页面没有意义，如实说"没处理"，别假装滚了 */
+        vimtu_log("[BROWSER] page scroll key code=0x%02X scrolly=%d/%d handled=0"
+                  " reason=no-scroll-range\n", (unsigned)code, scrolly, maxy);
+        return false;
+    }
+
+    r.x0 = scrollx;
+    r.y0 = ny;
+    r.x1 = scrollx;
+    r.y1 = ny;
+    if (guit != NULL && guit->window != NULL && guit->window->set_scroll != NULL) {
+        (void)guit->window->set_scroll(gw, &r);
+    }
+    g_app.need_paint = true;
+    vimtu_log("[BROWSER] page scroll key code=0x%02X scrolly=%d/%d handled=1\n",
+              (unsigned)code, ny, maxy);
+    return true;
+}
 static bool page_key_mapped(uint32_t code, uint32_t mapped)
 {
     /* ★ v0.14：**页面吃键只喂激活 Tab**。挂起 Tab 的 browser_window_key_press 一次都不会被
@@ -619,9 +712,14 @@ static bool page_key_mapped(uint32_t code, uint32_t mapped)
     if (gw != NULL && gw->bw != NULL) {
         handled = browser_window_key_press(gw->bw, mapped);
     }
+    if (!handled) {
+        /* ★ v0.14.2 M3-a：核心不吃这个键（普通页面上 PageDown/↑/↓ 一直是 handled=0）
+         *   -> 交给前端自己的滚动路径（同一套 set_scroll 夹取）。 */
+        handled = page_key_scroll(code);
+    }
     /* ★ 契约行：[BROWSER] page key code=0x%02X handled=%d
      *   code 打的是**内核送来的原始键码**（可与 kernel/input.cpp 的映射表逐条对账），
-     *   handled 是 browser_window_key_press() 的返回值。 */
+     *   handled = 核心吃了 或 前端滚动路径吃了。 */
     vimtu_log("[BROWSER] page key code=0x%02X handled=%d\n",
               (unsigned)code, handled ? 1 : 0);
     if (handled) {
@@ -1600,6 +1698,10 @@ static int vimtu_main(int argc, char **argv, char **envp)
          * 也就不需要等错误回调落地后再顶一次。留着它反而有害 —— 本机上 hubbub 每 token 打一行
          * 串口，一个页面解析要 ~9s 客时间，任何额外的 re-assert 都会把正在进行的解析打断
          * （实测留下 paint frame=1..4 全是 ink=0.0%）。 */
+
+        /* ★ v0.14.2 M0-1：把 content 的 title 拉进装饰（core 不发变更通知，见
+         *   vimtu_table.c 的 vimtu_window_sync_title 注释）。代价只有一次 strcmp。 */
+        vimtu_window_sync_title(g_app.active);
 
         if (g_app.need_paint) {
             vimtu_window_paint();

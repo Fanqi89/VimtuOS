@@ -158,6 +158,10 @@ void vimtu_focus_set(enum vimtu_focus f, const char *reason);
 nserror vimtu_table_register(void);        /* 填 netsurf_table 并 netsurf_register() */
 void vimtu_window_paint(void);             /* 重绘一帧（页面 + Chrome）并 flush */
 void vimtu_window_mark_dirty(void);        /* 核心 invalidate -> 本帧结束前重画 */
+/* ★ v0.14.2 M0-1：把 content 里的 title 拉到窗口装饰。
+ *   core 的 content__set_title() 不发通知、browser_window 只在内容就绪时读一次，
+ *   所以脚本改 document.title 后装饰栏永远不变 —— 只能由事件循环做"变了才推"。 */
+void vimtu_window_sync_title(struct gui_window *gw);
 int vimtu_schedule_run(void);              /* 跑一轮到期回调；返回距下一到期 ms（-1 = 无） */
 unsigned vimtu_schedule_pending(void);     /* 诊断：还挂着的定时器个数 */
 unsigned vimtu_schedule_runs(void);        /* 诊断：累计执行过的回调数 */

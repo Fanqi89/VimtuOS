@@ -26,12 +26,17 @@ M0 只要求一件事：**页面里的 <script> 真的被执行**，并且执行
   J4  [串口+像素] hang 页：脚本死循环后，机器仍在出日志且仍能截图取证 → 不冻整机
   J5  [串口+像素] throw 页：脚本抛异常后，正文照样渲染 → 异常没有炸掉浏览器
 
-登记为 UNVERIFIED（本脚本不假装拿到）：
-  * `document.title='x'` 让**标题栏文字**真的变（内核没有把窗口标题变化打成串口行，
-    截图上做文字 OCR 不属于本仓现有的判据手段）→ 消解动作：给 `wl64_surface_set_decor64`
-    加一行 `[WL64] title id=<id> "<title>"`（只在标题变化时打），再断言该行。
-  * 10 个 Tab 各跑 1 MiB 数组不 OOM（前端没有"开第 N 个 Tab"的无键盘入口）
-    → 消解动作：`/etc/browser.home` 支持多行 = 多 Tab，前端 `vimtu_app.c` 逐行开窗口。
+已消解（本批 M0 收口，判据见 J1b / J4d）：
+  * `document.title='x'` 让标题真的到窗口装饰 —— 不再靠 OCR：夹具在脚本里把 title 改成
+    唯一串 `vimtu-title-probe-64`，断言串口里出现 `[WL64] decor … title="vimtu-title-probe-64"`
+    （内核 wl64.cpp:1585-1595 只在标题变化时打这一行）。
+  * 10 s JS 执行超时真触发 —— /hang 是 while(true)，断言 `[JS] timeout ms=10000`
+    （dukky.c:891/911-918，阈值 10000 ms）。
+
+仍登记为 UNVERIFIED（本脚本不假装拿到）：
+  * 10 个 Tab 各跑 1 MiB 数组不 OOM（前端没有"开第 N 个 Tab"的无键盘入口；
+    `tests/browsertab64_test.py` 只开到 2 个 Tab）
+    → 消解动作：`/etc/browser.home` 支持多行 = 多 Tab，前端逐行开窗口。
 
 用法：py -3 tests/js64_test.py [--port 8771] [--only J2,J3]
 退出码：0 = 全绿；1 = 有红线；2 = 环境问题（sysdisk / qemu 缺）
@@ -102,6 +107,9 @@ if (ok) {
     host.appendChild(p);
   }
 }
+/* ④ M0-1：document.title 必须真的传到窗口装饰（内核 wl64 在标题变化时打
+ *   `[WL64] decor … title="…"`）。改成一个唯一串，串口里应当出现第二条 decor 行。 */
+try { document.title = "vimtu-title-probe-64"; } catch (e) { }
 </script>""" % (NLINES, LINE)
 
 HEAD = ('<!doctype html><html><head><meta charset="utf-8">'
@@ -303,6 +311,15 @@ def main():
             check("J1 doms 页正文收齐",
                   fin is not None and int(fin.group(1)) == len(PAGES["/"]),
                   "fin body=%s 期望 %d" % (fin.group(1) if fin else "无", len(PAGES["/"])))
+            # M0-1：document.title 必须真的传到窗口装饰。
+            #   内核 wl64 只在标题**变化**时打 `[WL64] decor … title="…"`（wl64.cpp:1585-1595），
+            #   夹具在脚本里把 title 改成唯一串，所以"第二条 decor 行"就是证据。
+            m_t = re.search(r'\[WL64\] decor [^\r\n]*title="vimtu-title-probe-64"', r["log"])
+            n_right = len(re.findall(r'\[WL64\] decor [^\r\n]*title="vimtu-title-probe-64"', r["log"]))
+            check("J1b document.title 传到窗口装饰（[WL64] decor … title=\"vimtu-title-probe-64\"）",
+                  m_t is not None,
+                  (m_t.group(0)[:120] if m_t else
+                   "没有该标题的 decor 行（title 只进了 document，没到 wl64？）右标题行 %d 条" % n_right))
 
         # ---- ctrl 页（J3 反向对照）----
         if want("J3"):
@@ -343,6 +360,13 @@ def main():
             check("J4b 死循环 12 s 后串口仍在增长（内核没被脚本拖死）", h.get("growth", 0) > 0,
                   "增长 %d B" % h.get("growth", 0))
             check("J4c 死循环后仍能截图（显示链没死）", h["ink"] > 0, "ink=%d" % h["ink"])
+            # M0-3：10 s 超时真的触发。打点在第三方 duktape 壳层
+            #   （dukky.c:891 JS_EXEC_TIMEOUT_MS=10000，:911-918 判定并 write(1)），
+            #   /hang 是 while(true)，跑到 10 s 客时间就该打一条 `[JS] timeout ms=10000`。
+            m_to = re.search(r"\[JS\] timeout ms=(\d+)", h["log"])
+            check("J4d 死循环触发 JS 执行超时（[JS] timeout ms=10000）",
+                  m_to is not None and int(m_to.group(1)) == 10000,
+                  (m_to.group(0) if m_to else "没有 [JS] timeout 行（超时没触发 / 打点没到串口）"))
 
         # ---- throw 页（J5）----
         if want("J5"):
@@ -380,7 +404,8 @@ def main():
 
         npass = sum(1 for _, ok, _ in RESULTS if ok)
         print("\njs64_test: %d/%d PASS" % (npass, len(RESULTS)))
-        print("UNVERIFIED（本脚本不假装拿到）：document.title 文字变化、10 Tab × 1 MiB 数组")
+        print("UNVERIFIED（本脚本不假装拿到）：10 Tab × 1 MiB 数组"
+              "（前端无开第 N 个 Tab 的无键盘入口，见文件头）")
         return 0 if npass == len(RESULTS) else 1
     finally:
         srv.shutdown()

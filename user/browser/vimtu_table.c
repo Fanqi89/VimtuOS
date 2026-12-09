@@ -760,6 +760,35 @@ static void vimtu_window_set_title(struct gui_window *gw, const char *title)
     }
 }
 
+/* ★ v0.14.2 M0-1：把内容里的 title 拉进窗口装饰。
+ *   为什么需要这个：`content__set_title()`（content.c:1082）只把字符串存进 content，
+ *   **不发任何通知**；browser_window 也只在"内容就绪"那一刻读一次 title
+ *   （browser_window.c:753 -> guit->window->set_title）。所以脚本里 `document.title = x`
+ *   之后装饰栏永远不变 —— 实机证据：加载后一条 `[WL64] decor … title="js-m0-fixture"`，
+ *   脚本改成 vimtu-title-probe-64 之后再没有第二条 decor 行。
+ *   这里在事件循环里做一次"字符串比较 + 变化才推"，代价是一次 strcmp，不引入轮询风暴。 */
+void vimtu_window_sync_title(struct gui_window *gw)
+{
+    const char *t;
+
+    if (gw == NULL || gw->bw == NULL) {
+        return;
+    }
+    if (browser_window_get_content(gw->bw) == NULL) {
+        return;
+    }
+    t = browser_window_get_title(gw->bw);
+    if (t == NULL || t[0] == '\0') {
+        return;
+    }
+    if (strcmp(t, gw->title) == 0) {
+        return;
+    }
+    vimtu_log("[BROWSER] title sync from=%s to=%s tab=%d\n",
+              gw->title[0] ? gw->title : "(empty)", t, gw->index);
+    vimtu_window_set_title(gw, t);
+}
+
 static nserror vimtu_window_set_url(struct gui_window *gw, struct nsurl *url)
 {
     const char *s;

@@ -1,20 +1,30 @@
 # -*- coding: utf-8 -*-
 """tests/js_m3_test.py —— M3「真实中文站能否读/能否动」的逐站双证夹具（v0.14.2）
 
-一站一次开机（QEMU 独占），每次交两组证据：
-  串口：`[VIMTU] http code=<n>` / `[VIMTU] fin body=<n>` / `[BROWSER] load stage=firstpaint`
-        / `[JS] error` / `[SOCK64] pollstall` / 首页以外 `[VIMTU] start url=` 的条数
-  像素：登录后但**未开浏览器**时先拍一张基线；页面出来后拍一张；再滚一屏拍第三张。
-        * READ 的像素腿 = 与基线的差异像素占比（页面真的把屏幕改了）
-        * INTER 的像素腿 = 滚动前后两张的差异像素占比（内容真的动了）
-阈值不用魔法数：都以"占整屏像素的比例"表述，且同一台机器同一轮内自校准。
+★ 教训（第一版是假绿，别重犯）：
+  第一版拿"整屏与桌面基线的差异占比"当 READ，结果 6 站全 PASS，可它们的串口里
+  `[BROWSER] paint … ink=0.0%`、`[PLOT]` 一条都没有 —— **页面一帧内容都没画**，
+  "差异"只是"浏览器窗口的白底 vs 桌面壁纸"。真因是我没等页面转换完成就截图
+  （example.com 这种 1963 B 的页，实测也要 26 s 才 `render boxes=8`）。
+
+现行判据（三证齐全才算"可读"）：
+  ① 串口 `[BROWSER] render boxes=N`（N>0：排版真的出了盒树）
+  ② 串口 `[BROWSER] paint … ink=x.y%` 里最大 ink > 0（客户端自报页面区墨量）
+  ③ 串口 `[PLOT] rect|text|bitmap` 至少 1 笔（绘制器真被调用）
+  ④ 像素：截图里"相对桌面基线**新出现的暗像素**"≥ PAGE_INK_MIN（真的把字画上屏）
+反向对照（不许撤）：滚动第二帧必须**仍是页面**（新暗像素仍 ≥ PAGE_INK_MIN），
+  只比"两帧不同"会被"点击把窗口弄没了"骗过。
+
+可动（INTER）判据：`[BROWSER] page scroll key … handled=1` 且 scrolly 变化
+  + 两帧差异 ≥ SCROLL_DIFF_RATIO + 第二帧仍是页面。
 
 用法：
-  py -3 tests/js_m3_test.py --max 6                 # 试点前 6 站
-  py -3 tests/js_m3_test.py --only people,xinhua    # 指定站
-  py -3 tests/js_m3_test.py                         # 全部 30 站（约 60-90 分钟）
-  py -3 tests/js_m3_test.py --build-only            # 离线自检（不跑 QEMU）
-结果追加/更新 docs/handover/M3_SITES_v0142.csv。
+  py -3 tests/js_m3_test.py --max 6              # 试点
+  py -3 tests/js_m3_test.py --only people,xinhua # 指定站
+  py -3 tests/js_m3_test.py                      # 全部 30 站
+  py -3 tests/js_m3_test.py --url <url>          # 临时单站（不写 CSV）
+  py -3 tests/js_m3_test.py --build-only         # 离线自检
+结果写 docs/handover/M3_SITES_v0142.csv。
 """
 import argparse
 import csv
@@ -37,17 +47,19 @@ for _s in (sys.stdout, sys.stderr):
     except Exception:                                   # noqa: BLE001
         pass
 
-import dragdrop64_test as dd          # noqa: E402  Vm / Mon / login
-import proc64_test as p64             # noqa: E402  find_qemu
-import inject_home as IH              # noqa: E402  /etc/browser.home 注入 + 读回
+import dragdrop64_test as dd          # noqa: E402
+import proc64_test as p64             # noqa: E402
+import inject_home as IH              # noqa: E402
 
 SYSDISK = os.path.join(ROOT, "build64", "sysdisk.img")
 CSV = os.path.join(ROOT, "docs", "handover", "M3_SITES_v0142.csv")
 
-# READ：页面出来后与"桌面基线"的差异像素占比下限
-READ_DIFF_RATIO = 0.05
-# INTER：滚动前后差异像素占比下限
-SCROLL_DIFF_RATIO = 0.01
+RENDER_WAIT_S = 600        # 等 render boxes>0 的上限。实测：example.com(1963 B) 26 s 排出；
+                           # people.com.cn(133 KB) 一次 300 s 排出、另一次 240 s 内没排出来 ——
+                           # 本机读盘 ≈160 KB/s 且无 DMA，真实站转换是分钟级，240 s 会误判超时。
+SETTLE_S = 8               # 排版完成后给"[PLOT] + 上屏"的余量
+PAGE_INK_MIN = 300         # 截图里"新出现的暗像素"下限（隔点采样，≈117k 个采样点）
+SCROLL_DIFF_RATIO = 0.01   # 滚动前后差异占比下限
 
 SITES = [
     ("people",     "http://www.people.com.cn/"),
@@ -95,7 +107,7 @@ def shot(mon, path, wait=2.5):
 
 
 def diff_ratio(p1, p2, tol=30):
-    """两张 PPM 的差异像素占比（隔点采样）。没有 PIL 依赖之外的假设。"""
+    """两帧差异像素占比（隔点采样）。"""
     from PIL import Image
     a = Image.open(p1).convert("RGB")
     b = Image.open(p2).convert("RGB")
@@ -115,124 +127,157 @@ def diff_ratio(p1, p2, tol=30):
     return float(n) / float(tot or 1)
 
 
-def run_site(name, url, port_base):
-    res = {"site": name, "url": url, "http": "", "fin": "", "firstpaint": "",
-           "js_err": "", "pollstall": "", "sub_fetch": "", "read": "FAIL",
-           "inter": "UNVERIFIED", "note": ""}
-    qemu = p64.find_qemu(None)
-    tmp = tempfile.mkdtemp(prefix="vimtu64_m3%s_" % name)
+def new_dark_ink(base, page, tol=30, dark=200):
+    """相对桌面基线**新出现的暗像素**个数（= 页面真的把字/线画上屏）。"""
+    from PIL import Image
+    a = Image.open(base).convert("RGB")
+    b = Image.open(page).convert("RGB")
+    if a.size != b.size:
+        return 0
+    w, h = a.size
+    pa, pb = a.load(), b.load()
+    n = 0
+    for y in range(0, h, 2):
+        for x in range(0, w, 2):
+            r1, g1, b1 = pa[x, y]
+            r2, g2, b2 = pb[x, y]
+            if (abs(r1 - r2) > tol or abs(g1 - g2) > tol or abs(b1 - b2) > tol) \
+                    and max(r2, g2, b2) < dark:
+                n += 1
+    return n
+
+
+def max_paint_ink(log):
+    """`[BROWSER] paint frame=N ink=x.y%` 里最大的 ink（千分比 -> 百分比浮点）。"""
+    vals = [float("%s.%s" % (a, b)) for a, b in
+            re.findall(r"\[BROWSER\] paint frame=\d+ ink=(\d+)\.(\d)%", log)]
+    return max(vals) if vals else -1.0
+
+
+def run_site(name, url, want_csv=True):
+    res = {"site": name, "url": url, "http": "", "fin": "", "boxes": "",
+           "max_ink": "", "plot": "", "page_ink": "", "scroll_key": "",
+           "scrolly": "", "read": "FAIL", "inter": "UNVERIFIED", "note": ""}
+    tmp = tempfile.mkdtemp(prefix="vimtu64_m3_%s_" % name)
     disk = os.path.join(tmp, "disk.img")
     shutil.copyfile(SYSDISK, disk)
     with io.open(disk, "rb") as f:
         img = f.read()
-    data, note = IH.inject(img, url)
+    data, _n = IH.inject(img, url)
     if IH.readback(data, url) != (url.strip() + "\n").encode("utf-8"):
         res["note"] = "注入读回不一致"
-        shutil.rmtree(tmp, ignore_errors=True)
         return res
     with io.open(disk, "wb") as f:
         f.write(data)
 
     serial = os.path.join(tmp, "serial.log")
-    vm = dd.Vm(qemu, disk, serial, "Vimtu64-m3-" + name)
+    vm = dd.Vm(p64.find_qemu(None), disk, serial, "Vimtu64-m3-" + name)
     mon = dd.Mon(vm.port)
     try:
         if not dd.login(vm, mon):
             res["note"] = "login 失败"
             return res
-        # 基线：还没开浏览器时的桌面
         base = os.path.join(tmp, "base.ppm")
         if not shot(mon, base):
             res["note"] = "基线截图失败"
             return res
 
-        launched = False
         for _ in range(3):
             mon.key("meta_l", wait=1.2)
             time.sleep(0.4)
             mon.key("b", wait=1.0)
             mon.key("ret", wait=2.0)
             if re.search(r"\[APPREG64\] launch exec=/bin/browser", vm.log()):
-                launched = True
                 break
-        if not launched:
+        else:
             res["note"] = "浏览器没被拉起"
             return res
 
-        # 等首页正文收齐（取所有 fin 里最大值；子资源也会打 fin）
+        # ① 等"排版真的完成"：render boxes=N>0（非 HTML 内容会打 boxes=0 type=…）
         t0 = time.time()
-        page_fin = 0
-        while time.time() - t0 < 150:
-            for m in re.finditer(r"\[VIMTU\] fin body=(\d+) content_len=(\d+) host=", vm.log()):
-                page_fin = max(page_fin, int(m.group(1)))
-            if page_fin > 0:
-                break
-            time.sleep(1.0)
-        # 等首绘（打点只打一次）
-        t1 = time.time()
-        while time.time() - t1 < 60:
-            if re.search(r"\[BROWSER\] load stage=firstpaint ms=\d+", vm.log()):
-                break
-            time.sleep(1.0)
-        time.sleep(6)
+        boxes = -1
+        while time.time() - t0 < RENDER_WAIT_S:
+            log = vm.log()
+            m = re.findall(r"\[BROWSER\] render boxes=(\d+)", log)
+            if m:
+                boxes = max(int(x) for x in m)
+                if boxes > 0:
+                    break
+            time.sleep(2.0)
+        res["boxes"] = str(boxes)
+        time.sleep(SETTLE_S)
 
         p1 = os.path.join(tmp, "page.ppm")
         ok1 = shot(mon, p1)
-        # 滚动一屏再拍。★ 先点一下页面区域把**焦点从地址栏交给页面**：浏览器启动时
-        # 焦点在地址栏（`[BROWSER] focus addr start`），直接 PageDown 只会动地址栏，
-        # 页面一点不滚（试点实测 6/6 站 scroll_diff≈0.0000 —— 不是"不能滚"，是键没送到页面）。
+        log = vm.log()
+        res["http"] = ",".join(sorted(set(re.findall(r"\[VIMTU\] http code=(\d+)", log))))
+        fins = [int(x) for x in re.findall(r"\[VIMTU\] fin body=(\d+)", log)]
+        res["fin"] = str(max(fins) if fins else 0)
+        res["max_ink"] = "%.1f" % max_paint_ink(log)
+        n_plot = (len(re.findall(r"\[PLOT\] rect ", log))
+                  + len(re.findall(r"\[PLOT\] text ", log))
+                  + len(re.findall(r"\[PLOT\] bitmap ", log)))
+        res["plot"] = str(n_plot)
+
+        ink_page = new_dark_ink(base, p1) if ok1 else 0
+        res["page_ink"] = str(ink_page)
+
+        # READ 三证：① 有盒树 ② 绘制器真被调用 ③ 屏幕上真有新出现的暗像素。
+        #   `paint … ink=` **只作参考不参与判定**：它只在前 10 帧与每 30 帧才打印
+        #   （vimtu_table.c:1280），转换完成后的帧常常抽不到，用它会把"有内容"判成 0.0%
+        #   —— people 实测就有这种假红（boxes=3413 / plot=19 / page_ink=14501，ink 采样却是 0.0%）。
+        read_ok = (boxes > 0 and n_plot > 0 and ink_page >= PAGE_INK_MIN)
+        res["read"] = "PASS" if read_ok else "FAIL"
+        res["note"] = ("boxes=%d plot=%d page_ink=%d(>=%d) [paint ink 采样=%s%%，仅参考]"
+                       % (boxes, n_plot, ink_page, PAGE_INK_MIN, res["max_ink"]))
+
+        # ② 交互：点页面拿焦点 -> PageDown 一屏 -> 第二帧
         try:
             dd.left_click_at(mon, 512, 430)
         except Exception as exc:                        # noqa: BLE001
-            res["note"] = "%s click_fail=%r " % (res["note"], exc)
+            res["note"] += " click_fail=%r" % (exc,)
         time.sleep(0.8)
         mon.key("pgdn", wait=1.5)
-        time.sleep(1.5)
+        time.sleep(2.0)
         p2 = os.path.join(tmp, "scroll.ppm")
         ok2 = shot(mon, p2)
-
-        log = vm.log()
-        m_http = re.search(r"\[VIMTU\] http code=(\d+) host=", log)
-        res["http"] = m_http.group(1) if m_http else ""
-        res["fin"] = str(page_fin)
-        res["firstpaint"] = "1" if re.search(r"\[BROWSER\] load stage=firstpaint ms=\d+", log) else ""
-        res["js_err"] = str(len(re.findall(r"\[JS\] error ", log)))
-        res["pollstall"] = str(len(re.findall(r"\[SOCK64\] pollstall", log)))
-        starts = re.findall(r"\[VIMTU\] start url=(\S+)", log)
-        res["sub_fetch"] = str(max(0, len(starts) - 1))
-
-        if ok1:
-            rd = diff_ratio(base, p1)
-            res["read"] = "PASS" if (res["http"] == "200" and page_fin > 0
-                                     and res["firstpaint"] == "1"
-                                     and rd >= READ_DIFF_RATIO) else "FAIL"
-            res["note"] = "read_diff=%.4f(>=%.2f) %s" % (rd, READ_DIFF_RATIO, res["note"])
+        log2 = vm.log()
+        m_sc = re.findall(r"\[BROWSER\] page scroll key code=0x([0-9A-F]{2}) "
+                          r"scrolly=(\d+)/(\d+) handled=(\d)", log2)
+        if m_sc:
+            code, sy, my, hd = m_sc[-1]
+            res["scroll_key"] = "code=0x%s handled=%s" % (code, hd)
+            res["scrolly"] = "%s/%s" % (sy, my)
         if ok1 and ok2:
             sd = diff_ratio(p1, p2)
-            # ★ 反向控制：光"第二帧与第一帧不同"是不够的 —— 如果点击把窗口关掉/最小化，
-            #   第二帧就退回桌面，和第一帧的差异照样很大（试点实测 scroll_diff 与
-            #   read_diff 同量级 0.50~0.53，就是这种假绿）。所以还要求第二帧**仍然是页面**：
-            #   它与"桌面基线"的差异必须仍然 >= READ_DIFF_RATIO。
-            rd2 = diff_ratio(base, p2)
-            res["inter"] = "PASS" if (sd >= SCROLL_DIFF_RATIO and rd2 >= READ_DIFF_RATIO) else "FAIL"
-            res["note"] = ("%s scroll_diff=%.4f(>=%.2f) page2_diff=%.4f(>=%.2f)"
-                           % (res["note"], sd, SCROLL_DIFF_RATIO, rd2, READ_DIFF_RATIO))
+            ink2 = new_dark_ink(base, p2)          # 反向对照：第二帧仍须是页面
+            scrolled = any(x[3] == "1" and x[1] != "0" for x in m_sc)
+            no_rng = bool(re.search(r"page scroll key code=0x[0-9A-F]{2} scrolly=\d+/0 "
+                                    r"handled=0 reason=no-scroll-range", log2))
+            if no_rng:
+                # 内容不比页面高：这页没有可滚的区间 —— 如实记 UNVERIFIED，不当 FAIL
+                res["inter"] = "UNVERIFIED"
+                res["note"] += " | 无可滚区间（scrolly=0/0 reason=no-scroll-range）"
+            else:
+                res["inter"] = "PASS" if (scrolled and sd >= SCROLL_DIFF_RATIO
+                                          and ink2 >= PAGE_INK_MIN) else "FAIL"
+                res["note"] += (" | scroll_diff=%.4f(>=%.2f) page2_ink=%d(>=%d)"
+                                % (sd, SCROLL_DIFF_RATIO, ink2, PAGE_INK_MIN))
 
-        # 留证
         keep = os.environ.get("PI_SCRATCH_DIR", tmp)
-        for src, tag in ((p1, "page"), (p2, "scroll")):
+        for src, tag in ((base, "base"), (p1, "page"), (p2, "scroll")):
             if os.path.exists(src):
                 shutil.copyfile(src, os.path.join(keep, "m3_%s_%s.ppm" % (name, tag)))
         with io.open(os.path.join(keep, "m3_%s.log" % name), "w",
                      encoding="utf-8", newline="") as f:
-            f.write(log)
+            f.write(log2)
         return res
     finally:
         vm.close()
 
 
-FIELDS = ["site", "url", "http", "fin", "firstpaint", "js_err", "pollstall",
-          "sub_fetch", "read", "inter", "note"]
+FIELDS = ["site", "url", "http", "fin", "boxes", "max_ink", "plot", "page_ink",
+          "scroll_key", "scrolly", "read", "inter", "note"]
 
 
 def save(rows):
@@ -249,7 +294,7 @@ def save(rows):
     have = [old[n] for n in order if n in old]
     extra = [old[k] for k in old if k not in order]
     out = io.StringIO()
-    w = csv.DictWriter(out, fieldnames=FIELDS, lineterminator="\n")
+    w = csv.DictWriter(out, fieldnames=FIELDS, lineterminator="\n", extrasaction="ignore")
     w.writeheader()
     for r in have + extra:
         w.writerow({k: r.get(k, "") for k in FIELDS})
@@ -260,20 +305,41 @@ def save(rows):
 def build_only():
     print("[build-only] M3 夹具自检")
     ok = True
-    ok &= bool(len(SITES) == 30 and len({n for n, _ in SITES}) == 30)
-    print("  %s B1 站点表 30 条且名字唯一（%d）" % ("PASS" if ok else "FAIL", len(SITES)))
+    b1 = len(SITES) == 30 and len({n for n, _ in SITES}) == 30
+    print("  %s B1 站点表 30 条且名字唯一（%d）" % ("PASS" if b1 else "FAIL", len(SITES)))
     bad = [n for n, u in SITES if not (u.startswith("http://") or u.startswith("https://"))]
     print("  %s B2 每条 URL 带 scheme（坏 %r）" % ("PASS" if not bad else "FAIL", bad))
-    print("  %s B3 READ/INTER 阈值是比例而非像素绝对值（read>=%.3f scroll>=%.3f）"
-          % ("PASS", READ_DIFF_RATIO, SCROLL_DIFF_RATIO))
-    return 0 if ok and not bad else 1
+    # B3：judge 会红吗 —— 用"只有白底"的合成两帧：new_dark_ink 必须为 0
+    from PIL import Image
+    tmp = tempfile.mkdtemp(prefix="m3_offline_")
+    p1 = os.path.join(tmp, "a.ppm")
+    p2 = os.path.join(tmp, "b.ppm")
+    Image.new("RGB", (1024, 768), (255, 255, 255)).save(p1)
+    Image.new("RGB", (1024, 768), (255, 255, 255)).save(p2)
+    n_white = new_dark_ink(p1, p2)
+    print("  %s B3 判据会红：两张纯白图的新暗像素必须为 0（实测 %d）"
+          % ("PASS" if n_white == 0 else "FAIL", n_white))
+    # B4：判据会绿吗 —— 在一帧上画 200 段黑条（模拟文字），必须 >= 门限
+    from PIL import ImageDraw
+    im = Image.new("RGB", (1024, 768), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    for i in range(60):
+        d.rectangle([80, 90 + i * 10, 900, 90 + i * 10 + 4], fill=(0, 0, 0))
+    p3 = os.path.join(tmp, "c.ppm")
+    im.save(p3)
+    n_ink = new_dark_ink(p1, p3)
+    print("  %s B4 判据会绿：合成 60 行黑条必须是新暗像素 >= 门限（实测 %d >= %d）"
+          % ("PASS" if n_ink >= PAGE_INK_MIN else "FAIL", n_ink, PAGE_INK_MIN))
+    ok = b1 and not bad and n_white == 0 and n_ink >= PAGE_INK_MIN
+    print("\njs_m3_test --build-only: %s" % ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="", help="逗号分隔站名")
     ap.add_argument("--max", type=int, default=0, help="只跑前 N 站")
-    ap.add_argument("--port", type=int, default=8790)
+    ap.add_argument("--url", default="", help="临时单站（不写 CSV）")
     ap.add_argument("--build-only", action="store_true")
     args = ap.parse_args()
     if args.build_only:
@@ -282,29 +348,34 @@ def main():
         print("缺 %s（先 bash build64.sh）" % SYSDISK)
         return 2
 
+    if args.url:
+        r = run_site("adhoc", args.url.strip(), want_csv=False)
+        print("[adhoc] %s" % ({k: r[k] for k in FIELDS if k != "url"},))
+        return 0 if r["read"] == "PASS" else 1
+
     want = [x.strip() for x in args.only.split(",") if x.strip()]
     todo = [s for s in SITES if (not want or s[0] in want)]
     if args.max:
         todo = todo[:args.max]
-    print("[m3] 本轮 %d 站" % len(todo))
+    print("[m3] 本轮 %d 站（render 等待上限 %d s / 结算 %d s）"
+          % (len(todo), RENDER_WAIT_S, SETTLE_S))
 
     rows = []
     for i, (name, url) in enumerate(todo, 1):
         t = time.time()
-        r = run_site(name, url, args.port)
-        r["note"] = ("%.0fs " % (time.time() - t)) + r.get("note", "")
+        r = run_site(name, url)
         rows.append(r)
-        print("[%d/%d] %-10s http=%-3s fin=%-7s fp=%-1s read=%s inter=%s js_err=%s sub=%s %s"
-              % (i, len(todo), name, r["http"] or "-", r["fin"] or "-", r["firstpaint"] or "-",
-                 r["read"], r["inter"], r["js_err"] or "-", r["sub_fetch"] or "-", r["note"]))
+        print("[%d/%d] %-10s %5.0fs read=%-4s inter=%-10s http=%-14s %s"
+              % (i, len(todo), name, time.time() - t, r["read"], r["inter"],
+                 r["http"] or "-", r["note"]))
         save(rows)
-        print("        qemu_after=%d"
-              % len([p for p in os.popen('tasklist /FI "IMAGENAME eq qemu-system-x86_64"').read().splitlines()
-                     if "qemu-system-x86_64" in p]))
+        n_q = len([p for p in os.popen('tasklist /FI "IMAGENAME eq qemu-system-x86_64"')
+                  .read().splitlines() if "qemu-system-x86_64" in p])
+        print("        qemu_after=%d" % n_q)
 
     n_read = sum(1 for r in rows if r["read"] == "PASS")
     n_inter = sum(1 for r in rows if r["inter"] == "PASS")
-    print("\nM3 本轮：可读 %d/%d，可动 %d/%d（结果写 %s）"
+    print("\nM3 本轮：可读 %d/%d，可动 %d/%d（写 %s）"
           % (n_read, len(rows), n_inter, len(rows), CSV))
     return 0
 
