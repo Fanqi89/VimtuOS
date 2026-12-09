@@ -1,25 +1,25 @@
 ﻿site,url,http,fin,boxes,max_ink,plot,page_ink,scroll_key,scrolly,read,inter,note
-people,http://www.people.com.cn/,200,8819,3411,64.9,19,14526,code=0xF7 handled=1,331/331,PASS,PASS,read 三证齐（boxes=3411 / [PLOT]=19 / 页墨 14526）；inter=PASS（scroll key handled=1、scroll_diff=0.3221、第二帧页墨 55689）
-xinhua,http://www.xinhuanet.com/,200,20960,3299,73.9,24,36381,(未见 handled=1),,PASS,UNVERIFIED,read 三证齐（boxes=3299 / [PLOT]=24 / 页墨 36381）；inter=UNVERIFIED：两帧确有差异(0.2023)但没取到 scroll key handled=1，不冒充可动
-sina_news,http://news.sina.com.cn/,302,6505,,,,,,,FAIL,UNVERIFIED,302 不自动跟随（M2 边界，本轮不修）→ 拿不到首页正文；按单如实登记，不当作可读
-thepaper,https://www.thepaper.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-cnblogs,https://www.cnblogs.com/,200,86927,16,99.9,11,1852,(未取到 handled=1),,PASS,UNVERIFIED,read 三证齐（boxes=16 / [PLOT]=11 / 页墨 1852）；inter=UNVERIFIED：内容不足一屏（滚动无区间），没有 handled=1 的证据
-csdn,https://www.csdn.net/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-oschina,https://www.oschina.net/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-ruanyf,https://www.ruanyifeng.com/blog/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-gov,http://www.gov.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-moe,http://www.moe.gov.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-tsinghua,https://www.tsinghua.edu.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-pku,https://www.pku.edu.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-zju,https://www.zju.edu.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-zhihu,https://www.zhihu.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-v2ex,https://www.v2ex.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-36kr,https://36kr.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-jd,https://www.jd.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-dangdang,http://www.dangdang.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-163,https://www.163.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-qq,https://www.qq.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-ifeng,https://www.ifeng.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+people,http://www.people.com.cn/,"200,403",776672,3414,0.0,19,14526,code=0xF7 handled=1,431/8240,PASS,PASS,boxes=3414 plot=19 page_ink=14526(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.3217(>=0.01) page2_ink=55634(>=300)
+xinhua,http://www.xinhuanet.com/,200,808100,3300,73.9,24,36373,,,PASS,FAIL,boxes=3300 plot=24 page_ink=36373(>=300) [paint ink 采样=73.9%，仅参考] | scroll_diff=0.2023(>=0.01) page2_ink=796(>=300) | inter=FAIL 已定因（不是没发键、也不是内核路由）：点击后该站自己**新开了 Tab**（`tab switch from=0 to=1 n=2` / `tab new n=2 active=1`），新 Tab 默认焦点在地址栏（`focus addr reason=switch`），于是 PageDown 进了地址栏 —— 日志里是 `addr key code=0xF7 len=49 …`，`page_key()` 一次未调。内核侧 `[EV64] attach pid=26 focus=26` 正常、无 poll FAILED/drops ⇒ 键确实到了浏览器。修法留给下一批（新 Tab 由 JS/target=_blank 打开时应把焦点交给页面，而不是地址栏）。
+sina_news,http://news.sina.com.cn/,"200,302",399752,-1,0.0,0,21,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,302（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=399752、DOM 突变 15875 条、[JS] error 12 —— 说明在解析但没排出来"
+thepaper,https://www.thepaper.cn/,200,919611,-1,0.0,0,20,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=919611、DOM 突变 1761 条、[JS] error 6 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+cnblogs,https://www.cnblogs.com/,200,86927,16,99.9,11,1845,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=16 plot=11 page_ink=1845(>=300) [paint ink 采样=99.9%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
+csdn,https://www.csdn.net/,"200,521",848029,-1,0.0,0,24,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,521（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=848029、DOM 突变 9887 条、[JS] error 3 —— 说明在解析但没排出来"
+oschina,https://www.oschina.net/,200,749894,3,0.0,1,842,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=3 plot=1 page_ink=842(>=300) [paint ink 采样=0.0%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
+ruanyf,https://www.ruanyifeng.com/blog/,,0,16,0.0,11,1893,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=16 plot=11 page_ink=1893(>=300) [paint ink 采样=0.0%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
+gov,http://www.gov.cn/,"200,301",382817,11,0.1,5,1142,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=11 plot=5 page_ink=1142(>=300) [paint ink 采样=0.1%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
+moe,http://www.moe.gov.cn/,200,104721,-1,0.0,0,617,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=104721、DOM 突变 4838 条、[JS] error 1 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+tsinghua,https://www.tsinghua.edu.cn/,200,270478,-1,0.0,0,16,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=270478、DOM 突变 5739 条、[JS] error 19 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+pku,https://www.pku.edu.cn/,200,151752,-1,0.0,0,33,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=151752、DOM 突变 7576 条、[JS] error 0 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+zju,https://www.zju.edu.cn/,"200,403",1307856,-1,0.0,0,19,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,403（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=1307856、DOM 突变 1776 条、[JS] error 5 —— 说明在解析但没排出来"
+zhihu,https://www.zhihu.com/,"200,302",226554,-1,0.0,0,37,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,302（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=226554、DOM 突变 884 条、[JS] error 7 —— 说明在解析但没排出来"
+v2ex,https://www.v2ex.com/,,0,29,3.9,9,4153,code=0xF7 handled=1,7/7,PASS,PASS,boxes=29 plot=9 page_ink=4153(>=300) [paint ink 采样=3.9%，仅参考] | scroll_diff=0.0210(>=0.01) page2_ink=4154(>=300)
+36kr,https://36kr.com/,200,25361,26,1.0,7,1638,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=26 plot=7 page_ink=1638(>=300) [paint ink 采样=1.0%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
+jd,https://www.jd.com/,200,475551,-1,0.0,0,18,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=475551、DOM 突变 4363 条、[JS] error 10 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+dangdang,http://www.dangdang.com/,200,218734,-1,0.0,0,6,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=218734、DOM 突变 70 条、[JS] error 0 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+163,https://www.163.com/,200,964301,-1,0.0,0,11,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=964301、DOM 突变 11650 条、[JS] error 6 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+qq,https://www.qq.com/,200,249211,-1,0.0,0,26,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=249211、DOM 突变 121 条、[JS] error 0 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+ifeng,https://www.ifeng.com/,200,566700,-1,0.0,0,27,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=566700、DOM 突变 7074 条、[JS] error 2 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
 baidu,https://www.baidu.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
 so,https://www.so.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
 chinanews,http://www.chinanews.com.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）

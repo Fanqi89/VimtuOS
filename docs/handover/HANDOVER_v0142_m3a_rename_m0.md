@@ -116,3 +116,69 @@
 * PowerShell 脚本一律 ASCII 注释（中文会被 PS5.1 当 ANSI，尾字节吃掉引号/续行）。
 * commit message 用 `Write` 工具生成并核前三字节不是 `EF BB BF`。
 * 版本仍 0.14.1，不打 tag、不发 Release、不动软件库仓库。
+
+---
+
+## 5. 本轮追加（M3 收尾第 1 步：对账 + xinhua 定因）
+
+### 5.1 扫描进度与口径对齐
+
+* 30 站扫描用判据 v2（三证：`render boxes>0` + `[PLOT]>=1` + 截图新暗像素 >=300；
+  `RENDER_WAIT_S=600`）。写 CSV 的时机 = **每站跑完立刻 `save()`**，
+  所以"日志第 N 行"与"CSV 已填行数"天然应该相等，不存在两套口径。
+* 本轮新增对账脚本（scratch `m3_reconcile.py`）：逐站比 `log read/inter` vs `CSV read/inter`，
+  并检查是否还残留"作废"占位行。最新结果：**log_sites=21、不一致=0、旧行未覆盖=0**
+  （未扫描的 9 站仍是占位行，标"判据 v2 未测"）。
+  ★ 坑：后台扫描日志是 PowerShell `*>` 写的，PS 5.1 写 **UTF-16LE** ——
+  第一次对账按 utf-8 读得到 0 行，改成按字节判编码才对上。脚本里已固化。
+* 已扫 21 站的口径：**read PASS 8 / FAIL 13，inter PASS 2**。
+
+### 5.2 xinhua 单独定因（**不是**判据没发键，也**不是**内核输入路由）
+
+日志证据（`m3_xinhua.log`）：
+```
+30769 [EV64] attach pid=26 focus=26           <- 内核侧焦点确实给了浏览器
+30771 [BROWSER] kbd focus request reason=click
+30772 [BROWSER] focus page reason=click-page
+30781 [BROWSER] tab switch from=0 to=1 n=2    <- ★ 点击之后该站自己新开了一个 Tab
+30783 [BROWSER] focus addr reason=switch      <- ★ 新 Tab 默认焦点=地址栏，并被重新打成 addr
+30785 [BROWSER] tab new n=2 active=1
+31130 [BROWSER] addr key code=0xF7 len=49 url=http://www.xinhuanet.com/politics/xxjxs/index.htm
+```
+结论：PageDown **到了浏览器进程**（`addr key code=0xF7` + `key up ignored code=0xF7` 为证），
+但因为"点击 → 该站 window.open/target=_blank 新开 Tab → 新 Tab 激活且焦点在地址栏"，
+键走了 `addr_key()`，`page_key()` 一次没调，所以 `page key code=`/`page scroll key=` 都是 0。
+
+排除法：
+* 不是测试没发键 —— `addr key` 证明键送达；
+* 不是内核没路由 —— `[EV64] attach pid=26 focus=26` 正常，`[EV64] poll FAILED`/`drops` 两份日志都是 0；
+* 也不是滚动修复没生效 —— people 同一版代码 `page scroll key … handled=1`。
+
+**修法（下一批）**：`vimtu_tab_new(url)` 里按"谁开的"分流 —— JS/target=_blank 打开的新 Tab
+（url != NULL）激活后焦点交给页面；用户按"+"（url == NULL）才是地址栏。
+本批**不修**：改它要重建，而 30 站扫描正独占 QEMU（构建/QEMU 必须串行）。
+
+### 5.3 13 个 read=FAIL 的分类（按串口事实，不按"站难"）
+
+* **HTTP 层就断了**：sina_news(302)、zhihu(302)、csdn(521)、zju(403 子资源)。
+  302 跟随本轮按单不修。
+* **600 s 内没排出来**（9 站，thepaper/csdn/moe/tsinghua/pku/zju/jd/dangdang/163/qq/ifeng 里除上面几站）：
+  日志里 HTML 已收（fin_max 104 KB–1.31 MB）、`[HTML] mut evt` 上千条（DOM 在动）、
+  但 `[BROWSER] render boxes=` 一次都没出现，且耗时正好卡在 600 s 上限（734-741 s/站 = 等待+开销）。
+  ⇒ 这台的读盘 ≈160 KB/s（PIO 等 DRQ，DMA 未实现）+ 无并发，门户页在本机就是"跑不动"。
+  **这是能力/性能门槛，不是判据放宽**：判据一条没改，等待上限从 240 s 提到 600 s 也仍然不够。
+
+### 5.4 已交付
+
+* `docs/handover/M3_SITES_v0142.csv`：30 行；已扫行带读数 + 分类注记（含 xinhua 定因原文），
+  未扫行仍是"判据 v2 未测"占位（旧读数已作废，不会混回来）。
+* `docs/handover/M3_EVIDENCE_v0142.md`：逐站证据表（boxes / [PLOT] / 页墨 / fin_max /
+  DOM 突变 / JS err / HTTP / 三张截图是否存在）+ 口径说明。
+* 原始串口日志与 base/page/scroll 三张截图在会话 scratch（`m3_<site>*`），未进仓库。
+
+### 5.5 下一批第一件事
+
+1. 等剩余 9 站（baidu/so/chinanews/cnbeta/solidot/sspai/ithome/hupu/douban）跑完，重跑对账脚本到 0 不一致。
+2. 修 `vimtu_tab_new` 的焦点分流（xinhua 类"新 Tab 抢焦点"），然后用 `--only xinhua,v2ex` 复验 inter。
+3. 再评估"≥18 站可读可动"：以现在的能力，**只有小页能过**（8 站可读、2 站可动），
+   要达标必须先解决"大页在本机排不完"（本质是读盘/CPU，回到 DMA 那条线）。
