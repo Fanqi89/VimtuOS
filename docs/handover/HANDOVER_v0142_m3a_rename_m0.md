@@ -182,3 +182,101 @@
 2. 修 `vimtu_tab_new` 的焦点分流（xinhua 类"新 Tab 抢焦点"），然后用 `--only xinhua,v2ex` 复验 inter。
 3. 再评估"≥18 站可读可动"：以现在的能力，**只有小页能过**（8 站可读、2 站可动），
    要达标必须先解决"大页在本机排不完"（本质是读盘/CPU，回到 DMA 那条线）。
+
+---
+
+## 6. 收尾交接（四块齐全，压缩后只读这一节就能开工）
+
+> 口径声明：本节数字都是**跑完之后**读出来的。任务书里写的"22/30、后台仍在补跑、预计 1–1.5 h"
+> 是写任务书那一刻的快照；收尾时 30 站**已全部跑完**（`M3 本轮：可读 13/30，可动 4/30`，qemu=0）。
+
+### 6.1 当前状态
+
+| 项 | 值 |
+|---|---|
+| HEAD | **`f539fa21`**（本地 `main`）；★ `origin/main` 仍停在 **`cc518093`**，即本地领先 3 个提交、**未 push** |
+| 版本真源 | `build64.sh:106` = **`"0.14.1"`**（未 bump） |
+| tag / Release | **未打、未发**；已发布附件与软件库仓库未动 |
+| `qemu-system-x86_64` | **0**（30 站扫描已结束，无残留） |
+| 工作区 | 只剩 ` D res/wallpapers/5.jpg` + `?? Fonts/*`（历史遗留，不提交）；CSV/证据表已落库 |
+| M2 | **已收口 17/17**（`js_m2_test --glue console,xhr,fetch,storage,raf,io,history`） |
+| M3 | **30/30 跑完**：read PASS **13** / FAIL **17**；inter PASS **4** ⇒ **≥18 站"可读可动"未达标** |
+| 落库文件 | `docs/handover/M3_SITES_v0142.csv`（30 行）、`docs/handover/M3_EVIDENCE_v0142.md`（逐站证据表 + 口径说明） |
+| 对账 | 日志 vs CSV：**log_sites=30、不一致 0、旧"作废"行 0**（`scratch/m3_reconcile.py`） |
+
+**逐站终值**（read / inter）：
+* read PASS 13：people、xinhua、cnblogs、oschina、ruanyf、gov、v2ex、36kr、chinanews、cnbeta、solidot、sspai、hupu
+* read FAIL 17：sina_news、thepaper、csdn、moe、tsinghua、pku、zju、zhihu、jd、dangdang、163、qq、ifeng、baidu、so、ithome、douban
+* inter PASS 4：people、v2ex、cnbeta、solidot｜inter UNVERIFIED 6（无可滚区间）：cnblogs、oschina、ruanyf、gov、36kr、hupu
+* inter FAIL：其余（含 xinhua/chinanews/sspai 属"有焦点但键没进页面"，见 §6.2）
+
+**证据存放**：逐站串口与三张截图在会话 scratch —— `m3_<site>.log`、`m3_<site>_base.ppm` / `_page.ppm` / `_scroll.ppm`；
+扫描总日志 `m3_all_v2.log`（★ 是 PowerShell `*>` 写的 **UTF-16LE**，按 utf-8 读会得到 0 行）。
+
+### 6.2 被推翻的旧结论（逐条留痕，防重走弯路）
+
+1. **试点「可读 5/6」是判据假绿**：6 站串口里 `[BROWSER] paint … ink=0.0%`、`[PLOT]` **0 条**，
+   一帧内容都没画。"差异"只是"浏览器白底 vs 桌面壁纸"。真因是没等转换完成（example.com 1963 B 也要 26 s）。
+2. **「点击后 ink=0.0% 是重绘把内容清空」不成立**：`ink=0.0%` 从第 1 帧就是 0；
+   点击那条只是第 10 帧恰好被抽样。`paint ink=` 只在前 10 帧与每 30 帧打印，**不能参与判定**。
+3. **xinhua「键没送到浏览器 / 内核路由丢了」不成立**：点击后该站自己**新开 Tab**
+   （`tab switch from=0 to=1 n=2` → `focus addr reason=switch`），新 Tab 焦点在地址栏，
+   PageDown 被地址栏吃掉（`addr key code=0xF7 len=49 …`），`page_key()` 一次没调。
+   内核侧 `[EV64] attach pid=26 focus=26` 正常、无 `poll FAILED`/`drops`。
+4. **定时器 `(cb,p)` 嫌疑排除**：真阻断是 libcss 不许同一份 DOM 二次选样式（`assert(old_node_data == NULL)`），
+   解法 = 第二趟 `dom_to_box()` 前 `nscss_clear_libcss_node_data()`（`?clear=0` 是反向对照）。
+5. **`code=139` 是内核 `sigdemo` 自检**（坏指针验 SIGSEGV），不是浏览器崩。
+6. **D2 填充色 R/B 互换已修**在 `user/browser/vimtu_plot.c` 的 `ns_col()`（`?rgbsw=0` 反向）；
+   **D1 classList 缓存已修**（`tools/libdom_patch_classes.py`，幂等 + `--revert`）；
+   **M1-4 querySelector(All) 胶水已验通**（不动 .bnd/nsgenbind）；**判据③ `/m1late` 重建→重排→重绘已像素绿**。
+7. **M2 三个真 bug 已修**：XHR 相对 URL 改用 `nsurl_join`、状态码改读 `fetch_http_code`、
+   内核 `rename` 覆盖已存在目标（`vpm64_test` **141/141** 回归过，`via=rename` ×6 / `via=copy` 0）；
+   **10 s 超时已收**（js64 J4d：`[JS] timeout ms=10000`）。
+8. **读盘「本质就是 160 KB/s」目前是归因、不是对照实验**（PIO `drq_cyc` 占 93.7%），
+   **不许写成已证定论**；批大小与 READ MULTIPLE 已证伪；**DMA 未实现**。
+9. **"vpm 全绿就说明 rename 替换没问题"不成立**：`vp_db.c` 有 copy 兜底，必须看 `via=rename` 且
+   `via=copy`/`downgrade` 计数为 0。
+10. **`document.title` 不是"只差一行打点"**：`content__set_title()` 不发通知 +
+    `dom_event.c:724-731` 要求 `htmlc->title == node`，而 `document.title=` 换的是文本子节点 ⇒ 永不匹配。
+
+### 6.3 唯一待执行入口（照这个顺序做，别自己加塞）
+
+① **M3 登记为"未达标"并交最终数**：30 站表已在库（CSV + 证据表），终值
+   **read 13 / FAIL 17 / inter 4**，三证判据一条没改（`render boxes>0` + `[PLOT]≥1` + 屏幕新暗像素≥300；
+   可动另加"滚动键 handled=1 且 scrolly 变化 + 两帧差异 ≥1% + 第二帧仍是页面"）。
+   没有 ≥18 就是没有，**不降门限、不挑站、不拿旧数凑**。
+② **补一条最小对照再定论**：12 个"600 s 没出 render boxes"的站，究竟卡在读盘还是布局 ——
+   在"同页本地夹具 / 同样内容的小页 / DMA 探针 `copy_ms`"三选一里挑**一条**做完，
+   做完才能把"读盘慢是主因"从归因升级成结论。
+③ **FAIL 分类留痕（按串口事实）**：
+   · HTTP 层断 5 站：sina_news(302)、zhihu(302)、csdn(521)、zju(403 子资源)、douban(404)；
+   · 600 s 内未出 `render boxes=` 12 站：thepaper、moe、tsinghua、pku、jd、dangdang、163、qq、ifeng、baidu、so、ithome
+     —— HTML 已收 `fin_max` 104 KB–1.31 MB、`[HTML] mut evt` 上千条，耗时卡在 734-758 s/站。
+④ **以下留下一批，本轮不碰**：
+   · `vimtu_tab_new` 焦点分流（JS/target=_blank 开的新 Tab 应把焦点交给页面；修时带 people/v2ex/cnbeta/solidot 不退化）；
+   · `document.title`（要给 `tools/netsurf_patch_html.py` 加 hunk：父节点是 `htmlc->title` 时也 `html_process_title()`）；
+   · 10 Tab × 1 MiB（前端无"开第 N 个 Tab"入口，`browsertab64_test` 只到 2 个）；
+   · sina 302 / TLS 跟随。
+⑤ **顺序待用户定，别自己排**：「M3 登记未达标 → 再开 DMA」还是「先 DMA 再回扫 M3」
+   （DMA 可能正是 M3 达标的前置）。
+
+### 6.4 硬纪律
+
+* QEMU **独占串行**；每项各自整构建；失败保持当前可用镜像（`build64/sysdisk.img` + `vimtu64-64.iso`）。
+* 每步只回一行现象；覆盖旧版四方对账 / 三档自评契约。
+* 版本仍 **0.14.1**，不打 tag、不发 Release、不碰已发布附件、不动软件库仓库
+  （https://github.com/Fanqi89/VimtuOS-Software）。
+* **禁止编造串口/像素/PASS 数**；未知写 UNVERIFIED；**禁止改期望值凑绿**（只许修"测错了什么"）。
+* 判据必须能被反向对照证明会红：M3 的 `--build-only` 已有 B3（两张纯白图 → 新暗像素 0）与
+  B4（合成 60 行黑条 → 73980 ≥ 300）。
+* 后台任务日志是 PowerShell `*>` 写的 **UTF-16LE**；用 Python 读要按字节判编码（`m3_reconcile.py` 已固化）。
+* `Edit` 的 `PUT` 行号会漂（本批又踩 3 次）；每次 PUT 前先 Read 目标区，改完 `py -m py_compile` + 通读。
+* commit message 用 Write 生成并核前三字节不是 `EF BB BF`；`git push` 断 `github.com:443` 时走
+  Git Data API（技能 `github-api-push-fallback-when-git-blocked`）。
+* 附的 GitHub 首页（停在 `eee9a36`）/ 旧 Release 页 / 软件库 README / bing 页脚都是过期快照，
+  **只作背景、不作现状**。
+
+### 6.5 恢复后第一件事
+
+不要重跑、不要重开构建抢 QEMU（扫描已结束、`qemu=0`）。先读
+`docs/handover/M3_EVIDENCE_v0142.md` 的合计行与 §6.3，再按用户对 ⑤ 的选择开工。

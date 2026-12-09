@@ -7,45 +7,47 @@
 
 | # | 站 | read | inter | boxes | [PLOT] | 页墨(新暗像素) | fin_max | DOM 突变 | JS err | HTTP | 截图 |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 | people | **PASS** | PASS | 3414 | 19 | 14526 | 776672 | 7910 | 130 | 200,403 | bps |
-| 2 | xinhua | **PASS** | FAIL | 3300 | 24 | 36373 | 808100 | 8406 | 5 | 200 | bps |
-| 3 | sina_news | **FAIL** | FAIL | - | 0 | 21 | 399752 | 15875 | 12 | 200,302 | bps |
-| 4 | thepaper | **FAIL** | FAIL | - | 0 | 20 | 919611 | 1761 | 6 | 200 | bps |
-| 5 | cnblogs | **PASS** | UNVERIFIED | 16 | 11 | 1845 | 86927 | 5053 | 1 | 200 | bps |
-| 6 | csdn | **FAIL** | FAIL | - | 0 | 24 | 848029 | 9887 | 3 | 200,521 | bps |
-| 7 | oschina | **PASS** | UNVERIFIED | 3 | 1 | 842 | 749894 | 155 | 4 | 200 | bps |
-| 8 | ruanyf | **PASS** | UNVERIFIED | 16 | 11 | 1893 | 0 | 67 | 0 | - | bps |
-| 9 | gov | **PASS** | UNVERIFIED | 11 | 5 | 1142 | 382817 | 3603 | 8 | 200,301 | bps |
-| 10 | moe | **FAIL** | FAIL | - | 0 | 617 | 104721 | 4838 | 1 | 200 | bps |
-| 11 | tsinghua | **FAIL** | FAIL | - | 0 | 16 | 270478 | 5739 | 19 | 200 | bps |
-| 12 | pku | **FAIL** | FAIL | - | 0 | 33 | 151752 | 7576 | 0 | 200 | bps |
-| 13 | zju | **FAIL** | FAIL | - | 0 | 19 | 1307856 | 1776 | 5 | 200,403 | bps |
-| 14 | zhihu | **FAIL** | FAIL | - | 0 | 37 | 226554 | 884 | 7 | 200,302 | bps |
-| 15 | v2ex | **PASS** | PASS | 29 | 9 | 4153 | 0 | 26 | 0 | - | bps |
-| 16 | 36kr | **PASS** | UNVERIFIED | 26 | 7 | 1638 | 25361 | 123 | 1 | 200 | bps |
-| 17 | jd | **FAIL** | FAIL | - | 0 | 18 | 475551 | 4363 | 10 | 200 | bps |
-| 18 | dangdang | **FAIL** | FAIL | - | 0 | 6 | 218734 | 70 | 0 | 200 | bps |
-| 19 | 163 | **FAIL** | FAIL | - | 0 | 11 | 964301 | 11650 | 6 | 200 | bps |
-| 20 | qq | **FAIL** | FAIL | - | 0 | 26 | 249211 | 121 | 0 | 200 | bps |
-| 21 | ifeng | **FAIL** | FAIL | - | 0 | 27 | 566700 | 7074 | 2 | 200 | bps |
-| 22 | baidu | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 23 | so | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 24 | chinanews | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 25 | cnbeta | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 26 | solidot | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 27 | sspai | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 28 | ithome | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 29 | hupu | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
-| 30 | douban | UNVERIFIED | UNVERIFIED | – | – | – | – | – | – | – | 未扫描 |
+|  | people | **PASS** | PASS | 3414 | 19 | 14526 | 776672 | 7910 | 130 | 200,403 | bps |
+|  | xinhua | **PASS** | FAIL | 3300 | 24 | 36373 | 808100 | 8406 | 5 | 200 | bps |
+|  | sina_news | **FAIL** | FAIL | - | 0 | 21 | 399752 | 15875 | 12 | 200,302 | bps |
+|  | thepaper | **FAIL** | FAIL | - | 0 | 20 | 919611 | 1761 | 6 | 200 | bps |
+|  | cnblogs | **PASS** | UNVERIFIED | 16 | 11 | 1845 | 86927 | 5053 | 1 | 200 | bps |
+|  | csdn | **FAIL** | FAIL | - | 0 | 24 | 848029 | 9887 | 3 | 200,521 | bps |
+|  | oschina | **PASS** | UNVERIFIED | 3 | 1 | 842 | 749894 | 155 | 4 | 200 | bps |
+|  | ruanyf | **PASS** | UNVERIFIED | 16 | 11 | 1893 | 0 | 67 | 0 | - | bps |
+|  | gov | **PASS** | UNVERIFIED | 11 | 5 | 1142 | 382817 | 3603 | 8 | 200,301 | bps |
+|  | moe | **FAIL** | FAIL | - | 0 | 617 | 104721 | 4838 | 1 | 200 | bps |
+|  | tsinghua | **FAIL** | FAIL | - | 0 | 16 | 270478 | 5739 | 19 | 200 | bps |
+|  | pku | **FAIL** | FAIL | - | 0 | 33 | 151752 | 7576 | 0 | 200 | bps |
+|  | zju | **FAIL** | FAIL | - | 0 | 19 | 1307856 | 1776 | 5 | 200,403 | bps |
+|  | zhihu | **FAIL** | FAIL | - | 0 | 37 | 226554 | 884 | 7 | 200,302 | bps |
+|  | v2ex | **PASS** | PASS | 29 | 9 | 4153 | 0 | 26 | 0 | - | bps |
+|  | 36kr | **PASS** | UNVERIFIED | 26 | 7 | 1638 | 25361 | 123 | 1 | 200 | bps |
+|  | jd | **FAIL** | FAIL | - | 0 | 18 | 475551 | 4363 | 10 | 200 | bps |
+|  | dangdang | **FAIL** | FAIL | - | 0 | 6 | 218734 | 70 | 0 | 200 | bps |
+|  | 163 | **FAIL** | FAIL | - | 0 | 11 | 964301 | 11650 | 6 | 200 | bps |
+|  | qq | **FAIL** | FAIL | - | 0 | 26 | 249211 | 121 | 0 | 200 | bps |
+|  | ifeng | **FAIL** | FAIL | - | 0 | 27 | 566700 | 7074 | 2 | 200 | bps |
+|  | baidu | **FAIL** | FAIL | - | 0 | 18 | 26009 | 140 | 0 | 200 | bps |
+|  | so | **FAIL** | FAIL | - | 0 | 12 | 267871 | 986 | 1 | 200 | bps |
+|  | chinanews | **PASS** | FAIL | 3480 | 21 | 12045 | 489451 | 10507 | 288 | 200,301 | bps |
+|  | cnbeta | **PASS** | PASS | 29 | 9 | 4154 | 0 | 26 | 0 | - | bps |
+|  | solidot | **PASS** | PASS | 2231 | 13 | 812 | 136925 | 5873 | 2 | 200,301,403 | bps |
+|  | sspai | **PASS** | FAIL | 1322 | 16 | 1436 | 116213 | 7392 | 5 | 200,403 | bps |
+|  | ithome | **FAIL** | FAIL | - | 0 | 10 | 143837 | 9761 | 3 | 200 | bps |
+|  | hupu | **PASS** | UNVERIFIED | 16 | 11 | 1836 | 0 | 10176 | 0 | 200 | bps |
+|  | douban | **FAIL** | FAIL | - | 0 | 17 | 173875 | 224 | 2 | 200,404 | bps |
 
-**合计（30 站表）**：read PASS **8** / FAIL **13** / UNVERIFIED **9**；inter PASS **2**。
+**合计（30 站表）**：read PASS **13** / FAIL **17** / UNVERIFIED **0**；inter PASS **4**。
 
 分类（按串口事实，不是按站"难易"）：
-- **可读且可动**：people、v2ex。
-- **可读但内容不足一屏**（无滚动区间 → inter 记 UNVERIFIED，不冒充可动）：cnblogs、oschina、ruanyf、gov、36kr。
-- **600 s 内没排出来**（HTML 已收、DOM 在突变，但 `render boxes>0` 始终没出现；本机读盘 ≈160 KB/s、无 DMA）：thepaper、csdn、moe、tsinghua、pku、zju、jd、dangdang、163、qq、ifeng。
-- **HTTP 层就断了**：sina_news（302）、zhihu（302）、csdn（521）、zju（403 子资源）。
-- **未扫描**：见上表"未扫描"行。
+- **可读且可动（inter=PASS 4 站）**：people、v2ex、cnbeta、solidot。
+- **可读但内容不足一屏**（无可滚区间 → inter 记 UNVERIFIED，不冒充可动）：cnblogs、oschina、ruanyf、gov、36kr、hupu。
+- **可读但 inter=FAIL**：xinhua（新 Tab 抢焦点，`addr key` 吃掉 PageDown）、chinanews、sspai（需逐站再定因）。
+- **read=FAIL 17 站**，分两类：
+  · **HTTP 层断 5 站**：sina_news(302)、zhihu(302)、csdn(521)、zju(403 子资源)、douban(404)；
+  · **600 s 内没出 `render boxes>` 12 站**：thepaper、moe、tsinghua、pku、jd、dangdang、163、qq、ifeng、baidu、so、ithome —— HTML 已收（fin_max 104 KB–1.31 MB）、`[HTML] mut evt` 上千条，耗时正好卡在 600 s 上限（734-758 s/站）。
+- 判据一条没改；等待上限 240 s→600 s 仍不够 ⇒ 这是本机能力门槛，不是判据放宽。
 
 ## 口径说明（别把这几项读成产品结论）
 

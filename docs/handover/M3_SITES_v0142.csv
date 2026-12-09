@@ -1,31 +1,31 @@
 ﻿site,url,http,fin,boxes,max_ink,plot,page_ink,scroll_key,scrolly,read,inter,note
 people,http://www.people.com.cn/,"200,403",776672,3414,0.0,19,14526,code=0xF7 handled=1,431/8240,PASS,PASS,boxes=3414 plot=19 page_ink=14526(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.3217(>=0.01) page2_ink=55634(>=300)
-xinhua,http://www.xinhuanet.com/,200,808100,3300,73.9,24,36373,,,PASS,FAIL,boxes=3300 plot=24 page_ink=36373(>=300) [paint ink 采样=73.9%，仅参考] | scroll_diff=0.2023(>=0.01) page2_ink=796(>=300) | inter=FAIL 已定因（不是没发键、也不是内核路由）：点击后该站自己**新开了 Tab**（`tab switch from=0 to=1 n=2` / `tab new n=2 active=1`），新 Tab 默认焦点在地址栏（`focus addr reason=switch`），于是 PageDown 进了地址栏 —— 日志里是 `addr key code=0xF7 len=49 …`，`page_key()` 一次未调。内核侧 `[EV64] attach pid=26 focus=26` 正常、无 poll FAILED/drops ⇒ 键确实到了浏览器。修法留给下一批（新 Tab 由 JS/target=_blank 打开时应把焦点交给页面，而不是地址栏）。
-sina_news,http://news.sina.com.cn/,"200,302",399752,-1,0.0,0,21,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,302（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=399752、DOM 突变 15875 条、[JS] error 12 —— 说明在解析但没排出来"
-thepaper,https://www.thepaper.cn/,200,919611,-1,0.0,0,20,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=919611、DOM 突变 1761 条、[JS] error 6 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
+xinhua,http://www.xinhuanet.com/,200,808100,3300,73.9,24,36373,,,PASS,FAIL,boxes=3300 plot=24 page_ink=36373(>=300) [paint ink 采样=73.9%，仅参考] | scroll_diff=0.2023(>=0.01) page2_ink=796(>=300)
+sina_news,http://news.sina.com.cn/,"200,302",399752,-1,0.0,0,21,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=21(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0003(>=0.01) page2_ink=30(>=300)
+thepaper,https://www.thepaper.cn/,200,919611,-1,0.0,0,20,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=20(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=20(>=300)
 cnblogs,https://www.cnblogs.com/,200,86927,16,99.9,11,1845,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=16 plot=11 page_ink=1845(>=300) [paint ink 采样=99.9%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
-csdn,https://www.csdn.net/,"200,521",848029,-1,0.0,0,24,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,521（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=848029、DOM 突变 9887 条、[JS] error 3 —— 说明在解析但没排出来"
+csdn,https://www.csdn.net/,"200,521",848029,-1,0.0,0,24,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=24(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0003(>=0.01) page2_ink=34(>=300)
 oschina,https://www.oschina.net/,200,749894,3,0.0,1,842,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=3 plot=1 page_ink=842(>=300) [paint ink 采样=0.0%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
 ruanyf,https://www.ruanyifeng.com/blog/,,0,16,0.0,11,1893,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=16 plot=11 page_ink=1893(>=300) [paint ink 采样=0.0%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
 gov,http://www.gov.cn/,"200,301",382817,11,0.1,5,1142,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=11 plot=5 page_ink=1142(>=300) [paint ink 采样=0.1%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
-moe,http://www.moe.gov.cn/,200,104721,-1,0.0,0,617,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=104721、DOM 突变 4838 条、[JS] error 1 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-tsinghua,https://www.tsinghua.edu.cn/,200,270478,-1,0.0,0,16,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=270478、DOM 突变 5739 条、[JS] error 19 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-pku,https://www.pku.edu.cn/,200,151752,-1,0.0,0,33,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=151752、DOM 突变 7576 条、[JS] error 0 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-zju,https://www.zju.edu.cn/,"200,403",1307856,-1,0.0,0,19,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,403（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=1307856、DOM 突变 1776 条、[JS] error 5 —— 说明在解析但没排出来"
-zhihu,https://www.zhihu.com/,"200,302",226554,-1,0.0,0,37,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTTP 里出现 200,302（主文档/子资源被重定向或拒绝，302 跟随本轮不修）；HTML 已收 fin_max=226554、DOM 突变 884 条、[JS] error 7 —— 说明在解析但没排出来"
+moe,http://www.moe.gov.cn/,200,104721,-1,0.0,0,617,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=617(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=617(>=300)
+tsinghua,https://www.tsinghua.edu.cn/,200,270478,-1,0.0,0,16,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=16(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0003(>=0.01) page2_ink=28(>=300)
+pku,https://www.pku.edu.cn/,200,151752,-1,0.0,0,33,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=33(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=33(>=300)
+zju,https://www.zju.edu.cn/,"200,403",1307856,-1,0.0,0,19,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=19(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0003(>=0.01) page2_ink=26(>=300)
+zhihu,https://www.zhihu.com/,"200,302",226554,-1,0.0,0,37,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=37(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0004(>=0.01) page2_ink=51(>=300)
 v2ex,https://www.v2ex.com/,,0,29,3.9,9,4153,code=0xF7 handled=1,7/7,PASS,PASS,boxes=29 plot=9 page_ink=4153(>=300) [paint ink 采样=3.9%，仅参考] | scroll_diff=0.0210(>=0.01) page2_ink=4154(>=300)
 36kr,https://36kr.com/,200,25361,26,1.0,7,1638,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=26 plot=7 page_ink=1638(>=300) [paint ink 采样=1.0%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
-jd,https://www.jd.com/,200,475551,-1,0.0,0,18,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=475551、DOM 突变 4363 条、[JS] error 10 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-dangdang,http://www.dangdang.com/,200,218734,-1,0.0,0,6,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=218734、DOM 突变 70 条、[JS] error 0 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-163,https://www.163.com/,200,964301,-1,0.0,0,11,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=964301、DOM 突变 11650 条、[JS] error 6 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-qq,https://www.qq.com/,200,249211,-1,0.0,0,26,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=249211、DOM 突变 121 条、[JS] error 0 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-ifeng,https://www.ifeng.com/,200,566700,-1,0.0,0,27,,,FAIL,FAIL,"600 s 内没等到 render boxes>0；HTML 已收 fin_max=566700、DOM 突变 7074 条、[JS] error 2 ⇒ 页面在解析/排版但本机 600 s 内没完成（读盘 ≈160 KB/s、无 DMA），属""跑不动""而非判据宽松"
-baidu,https://www.baidu.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-so,https://www.so.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-chinanews,http://www.chinanews.com.cn/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-cnbeta,https://www.cnbeta.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-solidot,https://www.solidot.org/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-sspai,https://sspai.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-ithome,https://www.ithome.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-hupu,https://bbs.hupu.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
-douban,https://www.douban.com/,,,,,,,,,UNVERIFIED,UNVERIFIED,判据 v2 未测（旧版读数作废：旧判据只看整屏差异，会把白页判成可读）
+jd,https://www.jd.com/,200,475551,-1,0.0,0,18,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=18(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=18(>=300)
+dangdang,http://www.dangdang.com/,200,218734,-1,0.0,0,6,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=6(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=6(>=300)
+163,https://www.163.com/,200,964301,-1,0.0,0,11,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=11(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=11(>=300)
+qq,https://www.qq.com/,200,249211,-1,0.0,0,26,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=26(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0003(>=0.01) page2_ink=26(>=300)
+ifeng,https://www.ifeng.com/,200,566700,-1,0.0,0,27,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=27(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0003(>=0.01) page2_ink=37(>=300)
+baidu,https://www.baidu.com/,200,26009,-1,0.0,0,18,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=18(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=18(>=300)
+so,https://www.so.com/,200,267871,-1,0.0,0,12,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=12(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=12(>=300)
+chinanews,http://www.chinanews.com.cn/,"200,301",489451,3480,0.0,21,12045,,,PASS,FAIL,boxes=3480 plot=21 page_ink=12045(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0577(>=0.01) page2_ink=713(>=300)
+cnbeta,https://www.cnbeta.com/,,0,29,3.9,9,4154,code=0xF7 handled=1,7/7,PASS,PASS,boxes=29 plot=9 page_ink=4154(>=300) [paint ink 采样=3.9%，仅参考] | scroll_diff=0.0211(>=0.01) page2_ink=4152(>=300)
+solidot,https://www.solidot.org/,"200,301,403",136925,2231,2.4,13,812,code=0xF7 handled=1,431/10399,PASS,PASS,boxes=2231 plot=13 page_ink=812(>=300) [paint ink 采样=2.4%，仅参考] | scroll_diff=0.0215(>=0.01) page2_ink=4154(>=300)
+sspai,https://sspai.com/,"200,403",107679,1322,3.4,16,1436,,,PASS,FAIL,boxes=1322 plot=16 page_ink=1436(>=300) [paint ink 采样=3.4%，仅参考] | scroll_diff=0.0106(>=0.01) page2_ink=736(>=300)
+ithome,https://www.ithome.com/,200,143837,-1,0.0,0,10,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=10(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0000(>=0.01) page2_ink=10(>=300)
+hupu,https://bbs.hupu.com/,200,0,16,0.0,11,1836,code=0xF7 handled=0,0/0,PASS,UNVERIFIED,boxes=16 plot=11 page_ink=1836(>=300) [paint ink 采样=0.0%，仅参考] | 无可滚区间（scrolly=0/0 reason=no-scroll-range）
+douban,https://www.douban.com/,"200,404",173875,-1,0.0,0,17,,,FAIL,FAIL,boxes=-1 plot=0 page_ink=17(>=300) [paint ink 采样=0.0%，仅参考] | scroll_diff=0.0003(>=0.01) page2_ink=21(>=300)
