@@ -44,10 +44,19 @@
 - **可读且可动（inter=PASS 4 站）**：people、v2ex、cnbeta、solidot。
 - **可读但内容不足一屏**（无可滚区间 → inter 记 UNVERIFIED，不冒充可动）：cnblogs、oschina、ruanyf、gov、36kr、hupu。
 - **可读但 inter=FAIL**：xinhua（新 Tab 抢焦点，`addr key` 吃掉 PageDown）、chinanews、sspai（需逐站再定因）。
-- **read=FAIL 17 站**，分两类：
-  · **HTTP 层断 5 站**：sina_news(302)、zhihu(302)、csdn(521)、zju(403 子资源)、douban(404)；
-  · **600 s 内没出 `render boxes>` 12 站**：thepaper、moe、tsinghua、pku、jd、dangdang、163、qq、ifeng、baidu、so、ithome —— HTML 已收（fin_max 104 KB–1.31 MB）、`[HTML] mut evt` 上千条，耗时正好卡在 600 s 上限（734-758 s/站）。
-- 判据一条没改；等待上限 240 s→600 s 仍不够 ⇒ 这是本机能力门槛，不是判据放宽。
+- **read=FAIL 17 站**（★ 2026-12-10 更正：见下方"分类更正"，读完 30 份原始日志后发现真因是浏览器崩溃）：
+  · ~~HTTP 层断 5 站~~：sina_news(302)、zhihu(302)、csdn(521)、zju(403 子资源)、douban(404)
+    —— 状态码是事实，但这 5 站**同时也崩了**，不是失败的唯一解释；
+  · ~~600 s 内没出 `render boxes>` 12 站 ⇒ 读盘慢 / 能力门槛~~：thepaper、moe、tsinghua、pku、jd、
+    dangdang、163、qq、ifeng、baidu、so、ithome —— HTML 已收（fin_max 104 KB–1.31 MB）、
+    `[HTML] mut evt` 上千条，耗时卡在 600 s 上限（734-758 s/站）。
+- **分类更正（2026-12-10，证据见 [M3_DISK_CONTROL_v0142.md](M3_DISK_CONTROL_v0142.md)）**：
+  17 个 `read=FAIL` 站**全部**有 `[SIG64] fault pid=26`（pid 26 = `/bin/browser`）+ `[PROC64] exit …
+  code=139 sig=11`；13 个 PASS 站**一个都没有**（脚本核对：`crash-only=[]`、`fail-not-crash=[]`）。
+  ⇒ 失败原因不是"排不完 / 读盘慢"，是**浏览器进程崩溃**；M3 那 600 s 是在等一个已经死掉的进程。
+  同一页面（moe，宿主抓取副本 104,868 B）走本地卷 `file://` 只 **22.1 s** 就 `render boxes=18`；
+  真站走网络那 611 s 里，t=30 s 之后**读盘恒为 0**（96 次采样）。
+  逐站崩溃签名（err / cr2 / rip）见上表 CSV 的 `crash` / `crash_sig` 两列。
 
 ## 口径说明（别把这几项读成产品结论）
 
