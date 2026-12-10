@@ -683,8 +683,30 @@ static void e64_log_auxv64(uint64_t rsp) {
 }
 // 把 [argc][argv..][NULL][envp NULL][auxv..][NULL] 压到用户栈顶；返回初始 rsp。
 // 布局从**低地址到高地址**依次写；字符串放在数组上方。rsp 16 字节对齐（进入 _start 时 rsp%16==0）。
+// ★ v0.14.2 第十五批：用户栈大小**运行时可回退**的一处（给"撤掉修复必须回到同一崩溃"这条反向对照用）。
+//   默认 = USER64_STACK_BYTES64（252 KiB）；若系统卷上有 `/etc/stack64k.on`，就用老的 64 KiB。
+//   为什么要这个门：栈大小是**编译期常量**，不给门的话"反向对照"就得为每次对照重编一次内核；
+//   有了它，一次构建里两种条件都能跑，且**不带这个文件时产品行为就是修复后的行为**。
+//   `static` 只查一次（ELF 装载每次 exec 都会进来）。
+static uint64_t g_e64_stack_bytes64 = 0;
+static uint64_t e64_stack_bytes64() {
+    if (g_e64_stack_bytes64 == 0) {
+        char probe = 0;
+        const bool legacy = vfs64_read64("/etc/stack64k.on", &probe, 1) > 0;
+        g_e64_stack_bytes64 = legacy ? (64ULL * 1024ULL) : USER64_STACK_BYTES64;
+        dbg64_line_begin64();
+        dbg64_str("[ELF64] stack bytes=");
+        dbg64_dec(g_e64_stack_bytes64);
+        dbg64_str(legacy ? " (legacy gate /etc/stack64k.on)" : " (default)");
+        dbg64_nl();
+        dbg64_line_end64();
+    }
+    return g_e64_stack_bytes64;
+}
+
+
 static uint64_t e64_build_stack64(const char* argv0) {
-    const uint64_t stack_top = USER64_STACK_VA64 + USER64_STACK_BYTES64;
+    const uint64_t stack_top = USER64_STACK_VA64 + e64_stack_bytes64();
     const uint64_t str_va = stack_top - 32;                       // 字符串区（16 字节对齐）
 
     // ★ v0.12.0（SMAP）：这一段**整段在写用户栈**（argv 字符串 + 指针数组 + auxv + AT_RANDOM），
@@ -733,7 +755,7 @@ static uint64_t e64_build_stack64(const char* argv0) {
 // 摆放；指针数组与 auxv 在字符串下方。**不动** e64_build_stack64 的布局 —— 它的
 // st[1] == stack_top-32 被 elf64_selftest64 逐字段断言。
 static uint64_t e64_build_stack_argv64(const char* const* argv, uint32_t argc) {
-    const uint64_t stack_top = USER64_STACK_VA64 + USER64_STACK_BYTES64;
+    const uint64_t stack_top = USER64_STACK_VA64 + e64_stack_bytes64();
     if (argc > 16) argc = 16;
 
     uint64_t argp[16];
@@ -1128,9 +1150,9 @@ static int elf64_load_image64(const char* path, const uint8_t* blob, uint32_t bl
     }
 
 
-    // ---- 2) 用户栈：16KiB（4 页）P|U|W|NX ----
+    // ---- 2) 用户栈：USER64_STACK_BYTES64（默认 252 KiB / 63 页）P|U|W|NX ----
     {
-        const uint32_t stack_pages = (uint32_t)(USER64_STACK_BYTES64 / PAGE_SIZE_64);
+        const uint32_t stack_pages = (uint32_t)(e64_stack_bytes64() / PAGE_SIZE_64);
         g_loaded64.range[g_loaded64.nrange].va = USER64_STACK_VA64;
         g_loaded64.range[g_loaded64.nrange].pages = stack_pages;
         g_loaded64.nrange++;
@@ -1626,7 +1648,7 @@ int elf64_selftest64() {
         const uint64_t* st = (const uint64_t*)(uintptr_t)g_loaded64.user_rsp;
         if (g_loaded64.user_rsp % 16u) fail |= 4;                                                       // ABI 对齐
         if (st[0] != 1) fail |= 4;                                                                      // argc
-        if (st[1] != USER64_STACK_VA64 + USER64_STACK_BYTES64 - 32) fail |= 4;                          // argv[0] 指针
+        if (st[1] != USER64_STACK_VA64 + e64_stack_bytes64() - 32) fail |= 4;                          // argv[0] 指针
         if (st[2] != 0 || st[3] != 0) fail |= 4;                                                        // argv/envp 终止
         ISO64_CLAC64();
         // ★ A3：auxv 逐条核对（不止 AT_ENTRY/AT_NULL）—— 号错/缺项在这里立刻暴露。

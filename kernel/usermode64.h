@@ -59,11 +59,16 @@ static const uint64_t USER64_WINDOW_BYTES64 = 1008ULL * 1024ULL * 1024ULL; // 1G
 //   远超 16 KiB —— 握手阶段会叠 record 解析帧、x509 链校验帧、bignum 临时量。
 //   不放大就会在握手深处 ring3 #PF（cr2 正好落在这 16 KiB 的底边外侧），
 //   现场看起来像"TLS 实现不对"，其实是栈不够。
-//   空间够不够：栈紧随 [USER64_STACK_VA64, +64KiB) = 4GiB+64KiB..+128KiB，
-//   而 brk 固定区在 4GiB+256KiB（USER64_BRK_VA64），中间还空着 128 KiB；
-//   syscall64_selftest64 的 bit0 会核对"栈顶 <= 窗口顶、brk 底 > 栈顶"（改常量先跑它）。
-static const uint64_t USER64_STACK_BYTES64  = 64ULL * 1024ULL;        // 用户栈 64KiB = 16 页
-static const uint64_t USER64_BRK_VA64       = 0x0000000100040000ULL;  // 4GiB+256KiB：brk 固定区
+//   空间够不够：v0.14.2 第十五批实测 **不够** —— 浏览器里 Duktape 在这些页面上把 64 KiB 用光，
+//   `[SIG64] fault … cr2=0x10000FFF8 rip=<duktape 序言压栈>` 就是在栈底外侧写的现场。
+//   现在把栈放到**不搬栈底**能给到的上限 252 KiB（63 页，栈顶 4GiB+0x3F000），
+//   同时把 brk 固定区从 4GiB+256KiB 上移到 4GiB+320KiB 腾出这 64 KiB：
+//     syscall64_selftest64 的 bit0 核对「栈顶 < brk 底」（严格大于关系，所以留 4 KiB 余量）、
+//     「brk 底+64KiB <= mmap 起点」（brk 顶正好停在 SH64_MAIL_VA64 = 4GiB+384KiB）。
+//   ★ 改这个常量必须同时改 user/{busybox,tcc,lua,make,micropython}/*drv.c 的 `old_top`
+//     （tools/drv_stack_gate.py 把关，漏改 = 构建直接失败；写错 = ring3 一进去就 #PF）。
+static const uint64_t USER64_STACK_BYTES64  = 252ULL * 1024ULL;       // 用户栈 252KiB = 63 页
+static const uint64_t USER64_BRK_VA64       = 0x0000000100050000ULL;  // 4GiB+320KiB：brk 固定区（原 +256KiB）
 static const uint64_t USER64_BRK_BYTES64    = 64ULL * 1024ULL;        // 64KiB
 static const uint64_t USER64_MMAP_VA64      = 0x0000000100090000ULL;  // 4GiB+576KiB：mmap 起点
 static const uint64_t USER64_MMAP_MIN_BYTES64 = 64ULL * 1024ULL;      // mmap 至少要有这么多可用

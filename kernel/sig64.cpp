@@ -586,6 +586,10 @@ extern "C" int sig64_user_fault64(uint64_t int_no, pt_regs64* r) {
     dbg64_hex64(r->rip);
     dbg64_str(" -> sig=");
     dbg64_dec((uint64_t)sig);
+    // ★ v0.14.2 第十五批：把**用户 rsp** 一起打出来 —— 栈溢出这种故障单看 cr2/rip 只能猜，
+    //   带上 rsp 就能一眼确认「是不是踩到栈底了」（栈底 = USER64_STACK_VA64，见 usermode64.h）。
+    dbg64_str(" rsp=0x");
+    dbg64_hex64(r->rsp);
     dbg64_nl();
     dbg64_line_end64();
     // 注册了 handler 且没被阻塞 -> 交给 handler（Linux 同：handler 能接管 #PF/#GP/...）

@@ -154,10 +154,33 @@ def max_paint_ink(log):
     return max(vals) if vals else -1.0
 
 
+def browser_crash(log):
+    """返回**浏览器进程**的崩溃签名（没崩就返回空串）。
+
+    ★ 为什么要按 pid 取：日志里另有一条 `[SIG64] fault pid=21 … err=0x6 cr2=0x100800000
+      rip=0x100001981`（30 站全有、且在浏览器启动之前）—— 那是内核 `sigdemo` 自检
+      （故意用坏指针验 SIGSEGV）。拿"日志里第一个 fault"当崩溃，就会把 13 个 PASS 站也判成崩。
+    """
+    m = re.search(r"\[APPREG64\] appload exec=/bin/browser pid=(\d+)", log)
+    if not m:
+        return ""
+    pid = m.group(1)
+    f = re.search(r"\[SIG64\] fault pid=%s no=(\d+) #(\w+) err=0x([0-9A-F]+) "
+                  r"cr2=0x([0-9A-F]+) rip=0x([0-9A-F]+) -> sig=(\d+)" % pid, log)
+    if f:
+        return "#%s err=0x%s cr2=0x%s rip=0x%s sig=%s" % (
+            f.group(2), f.group(3), f.group(4), f.group(5), f.group(6))
+    e = re.search(r"\[PROC64\] exit pid=%s code=(\d+)" % pid, log)
+    if e:
+        return "exit code=%s（本日志无对应 fault 行）" % e.group(1)
+    return ""
+
+
 def run_site(name, url, want_csv=True):
     res = {"site": name, "url": url, "http": "", "fin": "", "boxes": "",
            "max_ink": "", "plot": "", "page_ink": "", "scroll_key": "",
-           "scrolly": "", "read": "FAIL", "inter": "UNVERIFIED", "note": ""}
+           "scrolly": "", "read": "FAIL", "inter": "UNVERIFIED", "note": "",
+           "crash": "no", "crash_sig": ""}
     tmp = tempfile.mkdtemp(prefix="vimtu64_m3_%s_" % name)
     disk = os.path.join(tmp, "disk.img")
     shutil.copyfile(SYSDISK, disk)
@@ -194,8 +217,12 @@ def run_site(name, url, want_csv=True):
             return res
 
         # ① 等"排版真的完成"：render boxes=N>0（非 HTML 内容会打 boxes=0 type=…）
+        #   ★ v0.14.2 第十五批：浏览器进程崩了就**立即收表**，不再干等。
+        #     这是修"在等一个已经死掉的进程"这个**测错了**的地方，**门限一字不动**
+        #     （没出 boxes 仍然是 read=FAIL，RENDER_WAIT_S 仍是 600）。
         t0 = time.time()
         boxes = -1
+        crash = ""
         while time.time() - t0 < RENDER_WAIT_S:
             log = vm.log()
             m = re.findall(r"\[BROWSER\] render boxes=(\d+)", log)
@@ -203,8 +230,18 @@ def run_site(name, url, want_csv=True):
                 boxes = max(int(x) for x in m)
                 if boxes > 0:
                     break
+            crash = browser_crash(log)
+            if crash:
+                break
             time.sleep(2.0)
+        waited = time.time() - t0
         res["boxes"] = str(boxes)
+        res["crash"] = "yes" if crash else "no"
+        res["crash_sig"] = crash
+        if crash:
+            res["note"] = ((res["note"] + " | ") if res["note"] else "") + "浏览器崩溃：" + crash
+            print("        [crash] %s；等了 %.0fs 就收表（原来会等满 %d s）"
+                  % (crash, waited, RENDER_WAIT_S))
         time.sleep(SETTLE_S)
 
         p1 = os.path.join(tmp, "page.ppm")
@@ -277,7 +314,7 @@ def run_site(name, url, want_csv=True):
 
 
 FIELDS = ["site", "url", "http", "fin", "boxes", "max_ink", "plot", "page_ink",
-          "scroll_key", "scrolly", "read", "inter", "note"]
+          "scroll_key", "scrolly", "read", "inter", "note", "crash", "crash_sig"]
 
 
 def save(rows):
@@ -330,7 +367,21 @@ def build_only():
     n_ink = new_dark_ink(p1, p3)
     print("  %s B4 判据会绿：合成 60 行黑条必须是新暗像素 >= 门限（实测 %d >= %d）"
           % ("PASS" if n_ink >= PAGE_INK_MIN else "FAIL", n_ink, PAGE_INK_MIN))
-    ok = b1 and not bad and n_white == 0 and n_ink >= PAGE_INK_MIN
+    # B5：「崩溃即停」的检测器必须能红能绿，而且**不许被内核 sigdemo 骗到**
+    sig_sig = ("[SIG64] fault pid=21 no=14 #PF err=0x0000000000000006 "
+               "cr2=0x0000000100800000 rip=0x0000000100001981 -> sig=11\n"
+               "[APPREG64] appload exec=/bin/browser pid=26 kind=elf rc=0\n")
+    b5a = browser_crash(sig_sig) == ""          # 只有 sigdemo -> 不许当成浏览器崩
+    print("  %s B5a 不误停：只有内核 sigdemo 的 fault（pid=21）不许算浏览器崩溃（实测 %r）"
+          % ("PASS" if b5a else "FAIL", browser_crash(sig_sig)))
+    real = sig_sig + ("[SIG64] fault pid=26 no=14 #PF err=0x0000000000000006 "
+                      "cr2=0x000000010000FFF8 rip=0x000000010027BD31 -> sig=11\n")
+    got = browser_crash(real)
+    b5b = "pid" not in got and "cr2=0x000000010000FFF8" in got and "rip=0x000000010027BD31" in got
+    print("  %s B5b 会红：浏览器 pid 真崩时必须取到签名（实测 %r）" % ("PASS" if b5b else "FAIL", got))
+    b5c = browser_crash(sig_sig) == ""
+    print("  %s B5c 反向对照：同一段日志去掉 pid=26 的 fault 就必须回到空串" % ("PASS" if b5c else "FAIL"))
+    ok = b1 and not bad and n_white == 0 and n_ink >= PAGE_INK_MIN and b5a and b5b and b5c
     print("\njs_m3_test --build-only: %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 

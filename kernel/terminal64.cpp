@@ -3299,7 +3299,7 @@ static bool cmd_user(TerminalState* ts, const char* arg) {
     ts_puts(ts, "  user window : 4GiB .. 4GiB+1MiB\n");
     ts_puts(ts, "  code entry  : "); ts_put_hex(ts, USER64_CODE_VA64, 16); ts_putc(ts, (uint32_t)'\n');
     ts_puts(ts, "  user stack  : "); ts_put_hex(ts, USER64_STACK_VA64, 16);
-    ts_puts(ts, "  (16KiB)\n");
+    ts_puts(ts, "  (0x"); ts_put_hex(ts, USER64_STACK_BYTES64, 5); ts_puts(ts, " bytes; /etc/stack64k.on 可回退 64KiB)\n");
     ts_puts(ts, "  brk region  : "); ts_put_hex(ts, USER64_BRK_VA64, 16);
     ts_puts(ts, "  (64KiB)\n");
     ts_puts(ts, "  mmap region : "); ts_put_hex(ts, USER64_MMAP_VA64, 16); ts_putc(ts, (uint32_t)'\n');
