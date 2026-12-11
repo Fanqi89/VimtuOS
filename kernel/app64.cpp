@@ -519,7 +519,12 @@ static const AppRegRec64 kBuiltinApps64[] = {
     { "终端",       "Terminal",       "builtin:term",     "terminal",    "term shell console",            APP_ID_TERM,     1, 0, 0, 0 },
     { "我的电脑",   "My Computer",    "builtin:mypc",     "mypc",        "mypc computer explorer files",  APP_ID_MYPC,     1, 0, 0, 0 },
     { "设置",       "Settings",       "builtin:settings", "settings",    "settings cfg control",          APP_ID_SETTINGS, 1, 0, 0, 0 },
-    { "计算器",     "Calculator",     "builtin:calc",     "calc",        "calc calculator",               APP_ID_CALC,     1, 0, 0, 0 },
+    /* ★ v0.14.2 第十七批：计算器**搬出内核** —— exec 从 builtin:calc 改成用户态 /bin/calc.elf。
+     *   内核里那份 calc64.cpp 暂时保留（共存期），但开始菜单/Dock 走的路径已经是 ring 3；
+     *   反向对照 = 把这一行改回 builtin:calc（或离线改镜像里的 /etc/apps.json）。
+     *   搬走的是"长什么样"的全部（窗口/按钮/命中/状态机/字形），内核只剩
+     *   wl surface + shm + seat 事件这条"传话递东西"的通道。 */
+    { "计算器",     "Calculator",     "/bin/calc.elf",    "calc",        "calc calculator",               APP_ID_CALC,     1, 0, 0, 0 },
     { "扫雷",       "Minesweeper",    "builtin:mines",    "mines",       "mines mine game",               APP_ID_MINES,    1, 0, 0, 0 },
     { "任务管理器", "Task Manager",   "builtin:tmgr",     "tmgr",        "tmgr taskmgr process",          APP_ID_TMGR,     1, 0, 0, 0 },
     { "系统监视器", "System Monitor", "builtin:monitor",  "monitor-app", "monitor perf",                  APP_ID_MONITOR,  1, 0, 0, 0 },

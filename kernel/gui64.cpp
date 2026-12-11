@@ -2288,7 +2288,41 @@ static void dock_app_state64(int app_id, int* nwin, int* nvis, int* all_min) {
     *all_min = (n > 0 && mn == n) ? 1 : 0;
 }
 
+// ★ v0.14.2 第十七批：**注册表优先、内置窗口退居兜底**。
+//   为什么要改这里：下面那 8 个 case 直接调用内核窗口（app_calc_open64 等），**绕过了注册表的
+//   exec** —— 只把 /etc/apps.json 里的 exec 改成 /bin/calc.elf 是没用的（实测：点 Dock 仍然开
+//   内核窗口，串口只有 [APP] calc opened、没有 [CALC] ver=1）。
+//   改法：先按 app_id 查注册表；exec 以 '/' 开头（卷内程序）就走与开始菜单**同一条**启动链
+//   app_launch_exec64 -> appload -> proc64；查不到、或仍是 builtin: 的，才退回内核窗口。
+//   于是"搬走"与"回退"都只改注册表一行（反向对照不必重编内核）。
+static int dock_exec_is_builtin64(const char* s) {
+    static const char k[] = "builtin:";
+    for (int i = 0; k[i]; i++) if (!s || s[i] != k[i]) return 0;
+    return 1;
+}
+
+static int dock_reg_launch64(int app_id) {
+    const int rn = app64_registry_count64();
+    const char* ex = nullptr;
+    for (int i = 0; i < rn; i++) {
+        if (app64_reg_id64(i) != app_id) continue;
+        const char* e = app64_reg_exec64(i);
+        if (e && e[0] == '/' && !dock_exec_is_builtin64(e)) ex = e;
+        break;
+    }
+    if (!ex) return 0;
+    dbg64_line_begin64();
+    dbg64_str("[DOCK64] press app=");
+    dbg64_dec((uint64_t)app_id);
+    dbg64_str(" action=reg-launch exec=");
+    dbg64_str(ex);
+    dbg64_nl();
+    dbg64_line_end64();
+    (void)app_launch_exec64(ex, "dock");
+    return 1;
+}
 static void dock_open_app64(int app_id) {
+    if (dock_reg_launch64(app_id)) return;
     switch (app_id) {
         case APP_ID_MYPC:     app_mypc_open64();     break;
         case APP_ID_RECYCLE:  app_recycle_open64();  break;
