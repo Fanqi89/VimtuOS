@@ -521,7 +521,11 @@ static const AppRegRec64 kBuiltinApps64[] = {
     { "设置",       "Settings",       "builtin:settings", "settings",    "settings cfg control",          APP_ID_SETTINGS, 1, 0, 0, 0 },
     /* ★ v0.14.2 第十七批：计算器**搬出内核** —— exec 从 builtin:calc 改成用户态 /bin/calc.elf。
      *   内核里那份 calc64.cpp 暂时保留（共存期），但开始菜单/Dock 走的路径已经是 ring 3；
-     *   反向对照 = 把这一行改回 builtin:calc（或离线改镜像里的 /etc/apps.json）。
+     *   反向对照（单变量，v0.14.2 第十八批已实机做过）= 只把这一行的 exec 改回 builtin:calc 再重建：
+     *     实测 [APP] calc opened + [DOCK64] press idx=4 app=1 action=open wins=0、无 [CALC] ver=1、
+     *     无 surface create、new_dark_ink=1476（内置窗口真的上屏）。改完必须改回 /bin/calc.elf。
+     *   ★ 反面留痕：**离线改镜像里的 /etc/apps.json 不管用** —— 内置行按 id 优先，文件里同 id 行的
+     *     exec 被 ar_parse64() 丢弃（只覆盖 desktop/x/y）；第十八批实测过，别再当成开关。
      *   搬走的是"长什么样"的全部（窗口/按钮/命中/状态机/字形），内核只剩
      *   wl surface + shm + seat 事件这条"传话递东西"的通道。 */
     { "计算器",     "Calculator",     "/bin/calc.elf",    "calc",        "calc calculator",               APP_ID_CALC,     1, 0, 0, 0 },

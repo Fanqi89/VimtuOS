@@ -2966,6 +2966,8 @@ static void cur_line64(int x0, int y0, int x1, int y1, uint32_t c) {
 //   没有合成器时（内核 GUI 正常桌面）走下面的老路径，一个像素不变。
 extern int wl64_composer_pid64() __attribute__((weak));
 extern int wl64_composite_all64() __attribute__((weak));   // ★ v0.12.12：无合成器时的常驻合成
+// ★ v0.14.2 第十八批：render() 窗口层画完之后，把与脏区相交的 ring3 surface 重贴回来。
+extern uint32_t wl64_replay_dirty64(int x0, int y0, int x1, int y1) __attribute__((weak));
 static void draw_cursor(void) {
     if (wl64_composer_pid64 && wl64_composer_pid64() != 0) {
         static int skip_logged = 0;
@@ -3130,6 +3132,11 @@ static void render(void) {
         }
     }
     rseg64(2, &ts);
+    // ★ v0.14.2 第十八批：ring3 surface **不是** gui64 的 Window —— 上面的 draw_window() 画不到它，
+    //   而下面任何一次脏区重绘都会把壁纸铺到它身上（实测：按键/单击穿透桌面触发一次整屏重绘
+    //   amax=1024000，窗口就永久回到壁纸）。所以窗口层画完之后，把与脏区相交的 surface 重贴回来。
+    //   放在这里（而不是最后）是为了让 Dock/菜单/面板/拖拽幽灵/指针继续压在它上面。
+    if (wl64_replay_dirty64) (void)wl64_replay_dirty64(x0, y0, x1, y1);
     fly_draw64();                // ★ P5：最小化飞向 Dock 的缩略图（窗口之上、Dock 之下）
     // ★ v0.8.0 修：Dock 面板 / 右下角时钟片都没和脏区相交就整段跳过。
     //   为什么：draw_dock() 会把 9 个图标 + 两块毛玻璃 + 两个阴影全重画一遍，只有落在裁剪框内的像素真正写进去；

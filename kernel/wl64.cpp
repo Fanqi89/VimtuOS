@@ -633,6 +633,13 @@ static uint32_t wl64_blit_scaled64(Wl64Surface* s, uint32_t* dst, int dw, int dh
     wl64_end64();
     return written + deco_px + deco_px2;
 }
+// ★ v0.14.2 第十八批：一次合成/重贴可选的**额外裁剪矩形**（屏幕坐标）。
+//   wl64_blit64 的逐行拷贝是裸指针写入，**不走** fb 裁剪；外壳重贴时必须自己能裁，
+//   否则"鼠标在窗口里挪一格"就要重写整块 300x420（实测一次 blit 38~230 ms，一秒几百次）。
+//   g_wl64_blit_quiet64：重贴路径不逐条打 [WL64] blit（否则串口一秒几百行，取证行被淹掉）。
+static int g_wl64_clip64[4] = { 0, 0, 0, 0 };
+static int g_wl64_clip_on64 = 0;
+static int g_wl64_blit_quiet64 = 0;
 static uint32_t wl64_blit64(Wl64Surface* s, uint32_t* dst, int dw, int dh) {
     // ---- 1) damage 矩形（局部）----
     int rx = 0, ry = 0, rw = (int)s->w, rh = (int)s->h;
@@ -656,6 +663,17 @@ static uint32_t wl64_blit64(Wl64Surface* s, uint32_t* dst, int dw, int dh) {
     if (!wl64_rect_isect64(&dxr, &dyr, &dwr, &dhr, vis_x, vis_y, vis_w, vis_h)) return 0;
     // ---- 4) 裁剪：屏幕 ----
     if (!wl64_rect_isect64(&dxr, &dyr, &dwr, &dhr, 0, 0, dw, dh)) return 0;
+    // ---- 4.5) 裁剪：本轮的额外屏幕矩形（外壳重贴时 = 它自己的脏矩形）----
+    //   必须放在 4) 之后、局部坐标平移之前：平移是"dst 裁掉了多少，src 就跟着挪多少"。
+    if (g_wl64_clip_on64) {
+        if (!wl64_rect_isect64(&dxr, &dyr, &dwr, &dhr,
+                               g_wl64_clip64[0], g_wl64_clip64[1],
+                               g_wl64_clip64[2] - g_wl64_clip64[0],
+                               g_wl64_clip64[3] - g_wl64_clip64[1])) return 0;
+        rx += dxr - (rx + FX);
+        ry += dyr - (ry + FY);
+    }
+
     // 局部坐标随之平移（源矩形与目标矩形要对齐）
     rx += dxr - (rx + FX);
     ry += dyr - (ry + FY);
@@ -716,6 +734,7 @@ static uint32_t wl64_blit64(Wl64Surface* s, uint32_t* dst, int dw, int dh) {
     //   （damage 只在标题带里）也要画。
     uint32_t deco_px2 = deco ? wl64_deco_paint64(s, vis_x, vis_y, vis_w, vis_h, 1) : 0;
     if (written == 0 && deco_px == 0 && deco_px2 == 0) {
+    if (!g_wl64_blit_quiet64) {
         wl64_begin64();
         wl64_puts64("[WL64] blit surf="); wl64_udec64(s->id);
         wl64_puts64(" shm=");             wl64_dec64(s->shm_id);
@@ -726,6 +745,7 @@ static uint32_t wl64_blit64(Wl64Surface* s, uint32_t* dst, int dw, int dh) {
         wl64_puts64(" bytes=0 clip=none");
         wl64_nl64();
         wl64_end64();
+    }
         return 0;
     }
     // ---- 上屏矩形：内容 bbox ∪ 装饰矩形（装饰范围是**整个窗口**，可能远大于这次 damage）----
@@ -743,7 +763,17 @@ static uint32_t wl64_blit64(Wl64Surface* s, uint32_t* dst, int dw, int dh) {
             }
         }
     }
+    // ★ v0.14.2 第十八批：有额外裁剪时，上屏矩形也要收到裁剪框里 ——
+    //   否则"鼠标在窗口里挪一格"会把整块 300x420 从后备缓冲再拷一遍 LFB（实测几十 ms/次）。
+    if (g_wl64_clip_on64 && fx1 > fx0 && fy1 > fy0) {
+        if (fx0 < g_wl64_clip64[0]) fx0 = g_wl64_clip64[0];
+        if (fy0 < g_wl64_clip64[1]) fy0 = g_wl64_clip64[1];
+        if (fx1 > g_wl64_clip64[2]) fx1 = g_wl64_clip64[2];
+        if (fy1 > g_wl64_clip64[3]) fy1 = g_wl64_clip64[3];
+        if (fx1 <= fx0 || fy1 <= fy0) return written;
+    }
     fb_user_flip64(fx0, fy0, fx1 - fx0, fy1 - fy0);   // 组合器自己的提交（不受内核绘制开关影响）
+    if (!g_wl64_blit_quiet64) {
     wl64_begin64();
     wl64_puts64("[WL64] blit surf="); wl64_udec64(s->id);
     wl64_puts64(" shm=");             wl64_dec64(s->shm_id);
@@ -755,6 +785,7 @@ static uint32_t wl64_blit64(Wl64Surface* s, uint32_t* dst, int dw, int dh) {
     wl64_puts64(" clip=ok");
     wl64_nl64();
     wl64_end64();
+    }
     return written;
 }
 // 把提交队列里 pending 的 surface 按 id 升序合成一遍（dispatch 里调用）。
@@ -796,6 +827,88 @@ static uint32_t wl64_flush64(uint32_t* out_bytes) {
         wl64_end64();
     }
     if (out_bytes) *out_bytes = bytes;
+    return n;
+}
+
+// ==================== ★ v0.14.2 第十八批：桌面重绘之后的 ring3 surface 重贴 ====================
+// 现场（本批实测：串口 + 像素，见 docs/handover/M3_REPLAY_FIX_v0142.md）：
+//   点 Dock 起 /bin/calc.elf → attach/commit → wl64_flush64 贴**一次** → 窗口**真的上屏了**
+//   （窗口矩形内 31,500 个采样点里 31,317 个变了 = 99.4%，中心像素 = 程序自己的 CO_BG
+//     (27,31,39)，且此后 13.5 秒连拍 9 张全部保持）。
+//   但同一次点击也被桌面当成"空白单击"吃了一遍（紧跟着 `[DESK64] selbox … glass=1`），
+//   随之而来是一次**整屏**重绘（`[UI] perf … full=1/3` + `[UI] rseg … amax=1024000` = 1280x800）。
+//   而 render() 的图层序列里**没有** ring3 surface（它不是 gui64 的 Window），壁纸一铺就把窗口
+//   盖回壁纸；用户态应用只在按键时 commit，没人替它重贴 → 窗口从此消失，直到下次按键才闪一下。
+//   ★ 稳态每秒只脏 12,600 px（Dock 时钟片）、不含窗口 —— 所以"消失"不是每秒重绘造成的，
+//     是那次整屏重绘。交接单里"~1 fps 重绘每帧盖回壁纸"的猜测**至此被实测收窄**。
+// 修法：给外壳一个"按脏矩形重贴"的入口（**不能**每帧无脑重贴：一次 blit 实测 38~230 ms）。
+//   只贴**与脏区相交**的 surface，按 id 升序（后创建在上）；过滤口径与 wl64_composite_all64 一致
+//   （只贴"真窗口"：有装饰位，或比租用面板更大），否则开机遗留的小面板会被铺出来盖住桌面。
+// 反向对照：系统卷上有 `/etc/noreplay64.on` 时这里直接返回 0（等价于撤掉本修复，判据必须回到 113）。
+static int g_wl64_replay_gate64 = -1;     // -1 未查 / 0 正常 / 1 = 门文件（回退）
+static uint32_t g_wl64_replay_calls64 = 0;
+uint32_t wl64_replay_dirty64(int x0, int y0, int x1, int y1) {
+    if (g_wl64_wm_pid64 != 0) return 0;                 // 有 ring3 合成器：内核一个像素都不许画
+    if (g_wl64_replay_gate64 < 0) {
+        char probe = 0;
+        const bool off = vfs64_read64("/etc/noreplay64.on", &probe, 1) > 0;
+        g_wl64_replay_gate64 = off ? 1 : 0;
+        wl64_begin64();
+        wl64_puts64("[WL64] replay gate=");
+        wl64_puts64(off ? "/etc/noreplay64.on (off)" : "default (on)");
+        wl64_nl64();
+        wl64_end64();
+    }
+    if (g_wl64_replay_gate64) return 0;
+    uint32_t* dst = fb_surface64(nullptr, nullptr);
+    const int dw = fb_width(), dh = fb_height();
+    if (!dst || dw <= 0 || dh <= 0) return 0;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    uint32_t n = 0, bytes = 0;
+    const uint64_t t0 = wl64_rdtsc64();
+    uint32_t last_id = 0;
+    int have_last = 0;
+    // 只贴**脏区那一块**：把本轮脏矩形当额外裁剪，逐行拷贝与上屏都收到它里面。
+    //   不加这一层，鼠标在窗口里挪一格就要重写整块 300x420（实测一次 38~230 ms，一秒几百次）。
+    g_wl64_clip64[0] = x0; g_wl64_clip64[1] = y0;
+    g_wl64_clip64[2] = x1; g_wl64_clip64[3] = y1;
+    g_wl64_clip_on64 = 1;
+    g_wl64_blit_quiet64 = 1;
+    for (;;) {
+        Wl64Surface* pick = nullptr;
+        for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
+            Wl64Surface* s = &g_wl64_surfs[i];
+            if (!s->used || !s->content || !s->shm_id || !g_wl64_panel_ok64) continue;
+            if (!(s->decor & WL64_DECOR_F_WINDOW64) &&
+                s->w <= g_wl64_pw64 && s->h <= g_wl64_ph64) continue;      // 只贴"真窗口"
+            if (have_last && s->id <= last_id) continue;                   // 完成标记（防重复取同一条）
+            if (!pick || s->id < pick->id) pick = s;
+        }
+        if (!pick) break;
+        last_id = pick->id;
+        have_last = 1;
+        int fx = 0, fy = 0, fw = 0, fh = 0;
+        wl64_frame64(pick, &fx, &fy, &fw, &fh);
+        if (fw <= 0 || fh <= 0) continue;
+        if (fx >= x1 || fy >= y1 || fx + fw <= x0 || fy + fh <= y0) continue;   // 与脏区不相交：不贴
+        bytes += wl64_blit64(pick, dst, dw, dh);
+        n++;
+    }
+    g_wl64_clip_on64 = 0;                 // 只在本函数内有效，出去立刻还原
+    g_wl64_blit_quiet64 = 0;
+    g_wl64_replay_calls64++;
+    if (n && (g_wl64_replay_calls64 <= 6 || (g_wl64_replay_calls64 % 240) == 0)) {
+        const uint32_t us = wl64_us64(wl64_rdtsc64() - t0);
+        wl64_begin64();
+        wl64_puts64("[WL64] replay n="); wl64_udec64(n);
+        wl64_puts64(" calls=");          wl64_udec64(g_wl64_replay_calls64);
+        wl64_puts64(" dirty=");          wl64_dec64(x0); wl64_puts64(","); wl64_dec64(y0);
+        wl64_puts64(",");                wl64_dec64(x1 - x0); wl64_puts64(","); wl64_dec64(y1 - y0);
+        wl64_puts64(" bytes=");          wl64_udec64(bytes);
+        wl64_puts64(" us=");             wl64_udec64(us);
+        wl64_nl64();
+        wl64_end64();
+    }
     return n;
 }
 

@@ -372,6 +372,10 @@ int64_t wl64_seat_post64(uint64_t out_ev_uptr);                  // 26
 int     wl64_composer_pid64();
 // ★ v0.12.12：没有合成器时由外壳每帧调一次 —— 把活着的客户 surface 全部重新贴到 framebuffer。
 int     wl64_composite_all64();                                   // 当前注册的合成器（0 = 没有）
+// ★ v0.14.2 第十八批：外壳每次重绘后按**脏矩形**把相交的 ring3 surface 重贴一遍
+//   （render() 的图层里没有 surface，壁纸一铺就把窗口盖回壁纸）。返回重贴的 surface 数。
+//   有 ring3 合成器 / 系统卷上有 `/etc/noreplay64.on` 时返回 0。
+uint32_t wl64_replay_dirty64(int x0, int y0, int x1, int y1);
 // ★ v0.11.3：Dock × 窗口生命周期 —— 当前"活动窗口"（最高 id 的、有内容且未最小化的 surface；0 = 没有）。
 //   Dock 用它给那条运行项画高亮（活动窗口切换 -> 高亮跟着换，有像素判据）。
 int     wl64_active_surface64();
