@@ -999,6 +999,47 @@ assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+
 print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
 PYMINES
 echo "    /bin/mines.elf = $(stat -c%s "$BUILD/mines.elf") B（**不内嵌**：随 fontvol 装进系统卷）"
+echo "==> ★ 第二十一批：/bin/notepad.elf（内核记事本搬用户态；**不内嵌**内核）"
+NOTEPAD_DIR="$BUILD/uapps/notepad"
+mkdir -p "$NOTEPAD_DIR"
+clang $EVSHM_UCFLAGS -c user/apps/notepad.c -o "$NOTEPAD_DIR/notepad.o"
+$LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/apps/evshm_demo.ld \
+    -o "$BUILD/notepad.elf" $FONTDEMO_OBJS "$NOTEPAD_DIR/notepad.o"
+"$PY" - "$BUILD/notepad.elf" notepad <<'PYNPAD'
+import struct, sys
+path, name = sys.argv[1], sys.argv[2]
+d = open(path, "rb").read()
+assert d[:4] == b"\x7fELF" and d[4] == 2 and d[5] == 1, "%s 不是 ELF64 小端" % name
+e_phoff, = struct.unpack_from("<Q", d, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", d, 54)
+LO, HI = 0x100000000, 0x100010000
+entry, = struct.unpack_from("<Q", d, 24)
+nload = 0
+first_off = None
+segs = []
+for i in range(e_phnum):
+    poff = e_phoff + i * e_phentsize
+    ptype, = struct.unpack_from("<I", d, poff)
+    p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from("<QQQQQQ", d, poff + 8)
+    if ptype == 3:
+        raise SystemExit("ERROR: %s 出现 PT_INTERP（内核只做静态装载）" % name)
+    if ptype == 2:
+        raise SystemExit("ERROR: %s 出现 PT_DYNAMIC（静态链接不该有）" % name)
+    if ptype != 1:
+        continue
+    nload += 1
+    if first_off is None:
+        first_off, first_filesz = p_offset, p_filesz
+    assert p_memsz >= p_filesz and p_offset + p_filesz <= len(d), "%s 段文件范围越界" % name
+    assert LO <= p_vaddr and p_vaddr + p_memsz <= HI, "%s PT_LOAD 越出装载区（va=0x%x memsz=0x%x）" % (name, p_vaddr, p_memsz)
+    assert (p_vaddr + p_memsz + 0xFFF) & ~0xFFF <= HI, "%s PT_LOAD 页对齐后压到用户栈区" % name
+    segs.append((p_vaddr, p_memsz))
+assert nload and any(va <= entry < va + msz for va, msz in segs), "%s 入口不在任何 PT_LOAD 内" % name
+assert first_off == 0 and e_phoff + e_phnum * e_phentsize <= first_filesz, "%s 程序头表不在首个 PT_LOAD 内" % name
+assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+64KiB 的上限）" % name
+print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
+PYNPAD
+echo "    /bin/notepad.elf = $(stat -c%s "$BUILD/notepad.elf") B（**不内嵌**：随 fontvol 装进系统卷）"
 echo "==> ★ A4-5：信号投递演示程序（user/apps/sig64_demo.c -> build64/sig64.elf -> **卷交付**）"
 # 交付方式与 /evshm.elf 完全同构（复用同一批 user/lib 目标文件 EVSHM_OBJS，只是多编一个 .c）：
 # 静态 ELF64（链接脚本 user/apps/evshm_demo.ld）-> **不内嵌内核**；
@@ -1677,7 +1718,7 @@ FONT_VOL_IN="$BUILD/soundvol.img"
 if [ -f "$FONT_VOL_IN" ] && [ -f "$BUILD/fontdemo.elf" ]; then
     "$PY" tools/fontdemo_pack_win.py --vol-in "$FONT_VOL_IN" --vol-out "$BUILD/fontvol.img" \
           --fontdemo "$BUILD/fontdemo.elf" --wm "$BUILD/wm.elf" --calc "$BUILD/calc.elf" \
-          --mines "$BUILD/mines.elf" --fonts-dir "$RES" \
+          --mines "$BUILD/mines.elf" --notepad "$BUILD/notepad.elf" --fonts-dir "$RES" \
           --system "$BUILD/system.img" --disk "$BUILD/sysdisk.img"
 else
     echo "ERROR: 缺少 $FONT_VOL_IN 或 $BUILD/fontdemo.elf —— 文字栈没装进系统卷" >&2

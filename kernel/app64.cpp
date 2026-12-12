@@ -541,7 +541,7 @@ static const AppRegRec64 kBuiltinApps64[] = {
     { "文本编辑器", "Text Editor",    "/bin/edit",        "files",       "edit editor text file tcc",     -1,              1, 0, 0, 0 },
     //  ★ v0.14.0：记事本 = **内核窗口**（builtin:notepad）。文本/代码文件双击也直接进它
     //    （可编辑 + Ctrl+S 保存）；老的那条 /bin/edit 是**终端里的** TUI 编辑器，两者并存，别混。
-    { "记事本",     "Notepad",        "builtin:notepad",  "files",       "notepad text edit write save",  APP_ID_NOTEPAD,  1, 0, 0, 0 },
+    { "记事本",     "Notepad",        "/bin/notepad.elf",  "files",       "notepad text edit write save",  APP_ID_NOTEPAD,  1, 0, 0, 0 },   // 第二十一批：搬到 /bin/notepad.elf（反向对照改回 builtin:notepad）
     { "网络工具",   "Network Tools",  "/bin/netd",        "globe",       "netd network dhcp dns tcp",     -1,              1, 0, 0, 0 },
 };
 #define APPREG64_BUILTIN_N ((int)(sizeof(kBuiltinApps64) / sizeof(kBuiltinApps64[0])))
