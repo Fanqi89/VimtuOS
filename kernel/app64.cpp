@@ -530,7 +530,7 @@ static const AppRegRec64 kBuiltinApps64[] = {
      *   wl surface + shm + seat 事件这条"传话递东西"的通道。 */
     { "计算器",     "Calculator",     "/bin/calc.elf",    "calc",        "calc calculator",               APP_ID_CALC,     1, 0, 0, 0 },
     { "扫雷",       "Minesweeper",    "/bin/mines.elf",   "mines",       "mines mine game",               APP_ID_MINES,    1, 0, 0, 0 },   // 第十九批：搬到 /bin/mines.elf（反向对照改回 builtin:mines）
-    { "任务管理器", "Task Manager",   "builtin:tmgr",     "tmgr",        "tmgr taskmgr process",          APP_ID_TMGR,     1, 0, 0, 0 },
+    { "任务管理器", "Task Manager",   "/bin/taskmgr.elf",     "tmgr",        "tmgr taskmgr process",          APP_ID_TMGR,     1, 0, 0, 0 },   // 第二十二批：搬到 /bin/taskmgr.elf（反向对照改回 builtin:tmgr）
     { "系统监视器", "System Monitor", "builtin:monitor",  "monitor-app", "monitor perf",                  APP_ID_MONITOR,  1, 0, 0, 0 },
     { "关于",       "About VimtuOS",  "builtin:about",    "about",       "about version",                 APP_ID_ABOUT,    1, 0, 0, 0 },
     { "回收站",     "Recycle Bin",    "builtin:recycle",  "recycle",     "recycle trash bin",             APP_ID_RECYCLE,  1, 0, 0, 0 },

@@ -245,6 +245,7 @@ static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
 #include "rand64.h"        // ★ v0.12.3：密码学级 CSPRNG（getrandom 318 的真正落点）
 #include "fb.h"             // 屏幕输出（fb_draw_text / fb_flip_region）
 #include "font.h"            // ★ v0.12.14：34 text_raster64（font_select / font_raster_text64）
+#include "vimtufiles64.h"    // ★ 第二十二批：/proc/vimtu/{tasks,proc<i>,meminfo,sysinfo} 只读渲染器
 #include "proc64.h"         // 批次 C：进程/地址空间（fork/execve/wait4/kill/每进程 brk&mmap/FS 基址）
 // ★ 系统音效：音频 ABI（49 audio_play）**只转发**给 hda64 驱动（不新增驱动能力）。
 //   ★ hda64.cpp 只链进**系统内核**（安装介质内核的 SRCS 里没有它）—— 所以这里必须用**弱引用**
@@ -1023,6 +1024,23 @@ static int lx64_proc_mounts64(char* t, int cap) {
 static int lx64_vmtu_features64(char* t, uint32_t cap);
 static int lx64_vmtu_journal64(char* t, uint32_t cap);
 static int lx64_vmtu_snaps64(char* t, uint32_t cap);
+// ★ 第二十二批：/proc/vimtu/proc<slot> 的**前缀**匹配 —— 合成层只做等值比较，
+//   逐槽文件（单文件 512 B 装不下 128 行）必须在这里自己把下标解析出来。
+//   返回 0..4095 = 槽位；-1 = 不是这个名字 / 尾巴不是纯数字 / 越界。
+static int lx64_proc_slot_index64(const char* nm) {
+    const char* p = "vimtu/proc";
+    int i = 0;
+    for (; p[i]; i++) if (nm[i] != p[i]) return -1;
+    const char* d = nm + i;
+    if (!d[0]) return -1;
+    int v = 0;
+    for (int k = 0; d[k]; k++) {
+        if (d[k] < '0' || d[k] > '9') return -1;
+        v = v * 10 + (d[k] - '0');
+        if (v > 4095) return -1;
+    }
+    return v;
+}
 static int64_t lx64_proc_open64(const char* path, int flags) {
     if (!lx64_proc_is64(path)) return -9999;                    // 不是 /proc：交回原路径
     if (flags & (0x1 | 0x40 | 0x200 | 0x400)) return -13;       // 只读：O_WRONLY/O_CREAT/O_TRUNC -> EACCES
@@ -1110,6 +1128,33 @@ static int64_t lx64_proc_open64(const char* path, int flags) {
         //   零拷贝搬了多少字节" —— 一条 open/read 就够，零 ABI 成本。
         char t[LX64_PROC_MAX];
         if (r3drv64_render64(t, (uint32_t)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+#endif
+#ifndef VIMTU_INSTALLER_MEDIA
+    // ★ 第二十二批：taskmgr 的 4 组**只读**前置合成文件（渲染器在 kernel/vimtufiles64.cpp）。
+    //   为什么逐槽一文件：单文件 LX64_PROC_MAX = 512 B 装不下 128 行；而名字必须是**固定可拼**的
+    //   （本合成层没有目录枚举、没有 /proc/<pid> 通配 —— 这条事实别删）。
+    //   为什么不再加 syscall：taskmgr 只需要 open/read 就够，零 ABI 成本，也不碰任何写路径。
+    else if (lx64_proc_streq64(f->name, "vimtu/tasks")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_tasks64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/meminfo")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_meminfo64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/sysinfo")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_sysinfo64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_slot_index64(f->name) >= 0) {
+        char t[LX64_PROC_MAX];
+        // 空槽：渲染器返回 0 且不写内容 -> 0 字节文件（应用侧据此跳行，不当错误）
+        if (vimtu_procslot64(lx64_proc_slot_index64(f->name), t, (unsigned)sizeof(t)) <= 0) t[0] = 0;
         lx64_proc_fill64(f, t);
     }
 #endif
@@ -4142,6 +4187,11 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     case 6: {                                                   // open(path)：本轮接真 FD 层（只读）
         char path[LX64_PATH_MAX];
         if (lx64_user_str64(a1, path, LX64_PATH_MAX) != 0) { ret = -1; break; }
+        {   // ★ 第二十二批：/proc 合成文件在**自有 ABI** 这条路上也要能开（同 7/8 号的理由：
+            //   user/lib 的 open() 在只读且不带 CREAT/TRUNC 时走 6 号，不到 LX 2 号）
+            const int64_t pv = lx64_proc_open64(path, 0);
+            if (pv != -9999) { ret = pv; break; }
+        }
         const int f = fd64_open64(path, 0);
         ret = (f < 0) ? -1 : (int64_t)f;
         break;
@@ -4152,6 +4202,11 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
         uint64_t len = a3;
         if (len > LX64_READ_MAX) len = LX64_READ_MAX;
         if (!user64_range_ok64(a2, len)) { ret = -1; break; }
+        {   // ★ 第二十二批：ring-3 的 read() 包装在只读时走**自有 7 号**、到不了 LX 0 号；
+            //   不补这一句，taskmgr 开了 /proc 合成文件后读回来是 -1（fd64 不认 900.. 号段）。
+            const int64_t pr = lx64_proc_read64((int)a1, (void*)(uintptr_t)a2, len);
+            if (pr != -9999) { ret = pr; break; }
+        }
         const int n = fd64_read64((int)a1, g_lx_readbuf64, (int)len);
         if (n < 0) { ret = -1; break; }
         if (n > 0) lx64_copy_to_user64(a2, g_lx_readbuf64, (uint64_t)n);
@@ -4160,6 +4215,10 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     }
 
     case 8:                                                     // close(fd)
+        {   // ★ 第二十二批：/proc 合成文件的 fd 先还给合成层（fd 号段 900..）
+            const int64_t pc = lx64_proc_close64((int)a1);
+            if (pc != -9999) { ret = pc; break; }
+        }
         ret = (fd64_close64((int)a1) == 0) ? 0 : -1;
         break;
 
