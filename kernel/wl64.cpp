@@ -158,6 +158,44 @@ static uint32_t    g_wl64_next_id64 = 1;
 static uint32_t    g_wl64_live64    = 0;      // 活着的 surface 数（打点/诊断）
 static uint32_t    g_wl64_created64 = 0;      // 累计创建（槽位 = created % WL64_MAX_SLOTS64）
 
+// ==================== ★ v0.14.2 第十八批（扩表批）：三张表上限的运行时反向门 ====================
+// 现场：`WL64_MAX_SLOTS64` 只有 2 时，第 3 个 surface 起 `slot` 就回绕（0,1,0,1…），
+//   ① 面板内小块（wmclock/wmpanel 那类）与 ② 大窗口的落点都被压成两种，
+//   ③ 映射窗 VA 也只有一个 4 MiB 窗给两条 surface 用（ring3 合成器在跑时 VA 别名 → 串图）。
+//   交接单把它记成"迁到第 4 个常驻窗口前必须先扩"。
+// 门：系统卷上有 `/etc/tbl_small.on` ⇒ 槽位回到 2、surface 表扫描上限回到 8、
+//     大窗口落点回到"纯居中"（不带级联）——等价于撤掉这次扩表；
+//     不带这个文件时产品行为就是扩表后的行为。口径同 `/etc/stack64k.on`、`/etc/noreplay64.on`。
+//   ★ 同一个门文件在 kernel/proc64.cpp 的 shm64_cap64() 里也读（SHM 对象 16 -> 8），
+//     三张表要一起回到旧上限，否则"撤掉扩表"只是半个对照。
+static int g_wl64_small_tables64 = -1;
+static int wl64_small_tables64() {
+    if (g_wl64_small_tables64 < 0) {
+        char probe = 0;
+        g_wl64_small_tables64 = (vfs64_read64("/etc/tbl_small.on", &probe, 1) > 0) ? 1 : 0;
+    }
+    return g_wl64_small_tables64;
+}
+static uint32_t wl64_slots64()    { return wl64_small_tables64() ? 2u : WL64_MAX_SLOTS64; }
+static uint32_t wl64_surf_max64() { return wl64_small_tables64() ? 8u : WL64_MAX_SURFACES64; }
+
+// ★ 第十八批（扩表批）：挂载之后补一行"有效上限"。
+//   为什么不在 [WL64] init 里打：init 在系统卷挂载**之前**跑，探门会触发一条 VFS 提示并
+//   把拼了一半的 init 行切成两行（实测踩到）。这条只打一次（第一次建 surface 时）。
+static void wl64_tables_log64() {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    const int small = wl64_small_tables64();
+    wl64_begin64();
+    wl64_puts64("[WL64] tables gate=");
+    wl64_puts64(small ? "/etc/tbl_small.on (small)" : "default (expanded)");
+    wl64_puts64(" slots=");    wl64_udec64((uint64_t)wl64_slots64());
+    wl64_puts64(" surf_max="); wl64_udec64((uint64_t)wl64_surf_max64());
+    wl64_puts64(" shm_objs="); wl64_udec64((uint64_t)(small ? 8 : 16));
+    wl64_nl64();
+    wl64_end64();
+}
 // 面板（可见区域）几何：init 里按当前屏幕算一次
 static int  g_wl64_px64 = 0, g_wl64_py64 = 0, g_wl64_pw64 = 0, g_wl64_ph64 = 0;
 static int  g_wl64_panel_ok64 = 0;            // 1 = 面板可用（fb 已初始化且放得下）
@@ -332,7 +370,10 @@ static void wl64_layout64() {
 }
 // 槽位 -> 屏幕位置（surface 创建时定死；组合器策略，见 wl64.h 第 6 条）
 static void wl64_place64(Wl64Surface* s, uint32_t slot) {
-    s->slot = slot % WL64_MAX_SLOTS64;
+    // ★ 第十八批（扩表批）：槽位数走运行时门（默认 WL64_MAX_SLOTS64=6，带 /etc/tbl_small.on 时 2）。
+    const uint32_t nslots = wl64_slots64();
+    wl64_tables_log64();      // 只打一次：挂载后的**有效**上限（gate 状态 + 三项表大小）
+    s->slot = slot % nslots;
     // ★ v0.5.0（大窗口）+ ★ v0.9.7（判据修正）：比**面板区**大的 surface 改为**屏幕居中**。
     //   面板区是给 256x60 这类小面板设计的（右下角 320x200 里两块故意重叠），把 896x560 的浏览器
     //   窗口塞进槽位会被裁成一条 —— 所以"大"的要居中。
@@ -342,19 +383,43 @@ static void wl64_place64(Wl64Surface* s, uint32_t slot) {
     //     而 wl64_blit64 又把小 surface 的可见区裁到右下角外部面板区（948,516,320,200）
     //     -> 交集为空 -> 一个像素都不画（屏幕纯黑）+ `[WM] frame … blends=[0,0]`。
     //   正确判据要和 blit 的裁剪判据**同一把尺子**：比面板（320x200）大才算大 surface。
+    // ★ v0.14.2 第十八批：大 surface 从"纯居中"改成"居中 + **按槽位斜向铺开**"。
+    //   为什么必须改：只居中时 4 个常驻大窗口全都落在屏幕正中（calc 300x420 -> 490,190；
+    //   viewer 762x541 -> 259,129；store 900x560 -> 190,120；browser 960x540 -> 160,130），
+    //   **互相完整压住**，用户只看得到最后打开的那一个 —— 这就是交接单里
+    //   "第 4 个常驻窗口开不了"的真实现场（不是崩溃，是位置全撞在一起）。
+    //   铺开公式用"半个余量均分"而不是固定步长：余量 = 屏 - 窗口，第 k 槽偏移 = 余量*k/(2*(n-1))，
+    //   于是 k=0 仍是正中、k=n-1 正好贴右/下边，**任何尺寸都不会被裁**、任意两槽落点必然不同。
+    //   反向门：带 /etc/tbl_small.on 时这一项不算（回到纯居中，等价于撤掉扩表）。
     {
         const int fw = fb_width(), fh = fb_height();
         // 面板还没算好（panel_ok=0）时按常量判（布局前创建的 surface 才不会全被当成"大"）
         const int pw_ = g_wl64_panel_ok64 ? (int)g_wl64_pw64 : (int)WL64_PANEL_W64;
         const int ph_ = g_wl64_panel_ok64 ? (int)g_wl64_ph64 : (int)WL64_PANEL_H64;
         if (fw > 0 && fh > 0 && ((int)s->w > pw_ || (int)s->h > ph_)) {
-            const int cx = (fw - (int)s->w) / 2;
-            const int cy = (fh - (int)s->h) / 2;
-            s->x = (cx > 0) ? cx : 0;
-            s->y = (cy > 0) ? cy : 0;
+            int cx = (fw - (int)s->w) / 2;
+            int cy = (fh - (int)s->h) / 2;
+            if (nslots > 1 && !wl64_small_tables64()) {
+                const int slack_x = fw - (int)s->w;
+                const int slack_y = fh - (int)s->h;
+                const int den = 2 * (int)(nslots - 1);
+                if (slack_x > 0) cx += (slack_x * (int)s->slot) / den;
+                if (slack_y > 0) cy += (slack_y * (int)s->slot) / den;
+            }
+            if (cx < 0) cx = 0;
+            if (cy < 0) cy = 0;
+            if (cx + (int)s->w > fw) cx = fw - (int)s->w;
+            if (cy + (int)s->h > fh) cy = fh - (int)s->h;
+            if (cx < 0) cx = 0;
+            if (cy < 0) cy = 0;
+            s->x = cx;
+            s->y = cy;
             return;
         }
     }
+    // 小 surface（<= 面板 320x200）：面板里只安排 2 个落点（slot0/1），其余槽位刻意复用它们 ——
+    //   这是 wl64.h 第 6 条的既有语义（"两块槽位故意重叠，用于验证 z 序"），wl64_test 的
+    //   "槽位不同 + 矩形重叠" 判据依赖它，本批不动。
     s->x = g_wl64_px64 + (int)wl64_slot_dx64(s->slot);
     s->y = g_wl64_py64 + (int)wl64_slot_dy64(s->slot);
 }
@@ -1020,13 +1085,14 @@ int64_t wl64_surface_create64(uint64_t w, uint64_t h, uint64_t format) {
         return WL64_EINVAL64;
     }
     Wl64Surface* free_s = nullptr;
-    for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
+    const uint32_t surf_cap = wl64_surf_max64();   // ★ 第十八批：扩表后 12，带 /etc/tbl_small.on 时 8
+    for (uint32_t i = 0; i < surf_cap; i++) {
         if (!g_wl64_surfs[i].used) { free_s = &g_wl64_surfs[i]; break; }
     }
     if (!free_s) {
         wl64_begin64();
         wl64_puts64("[WL64] surface create FAILED pid="); wl64_dec64(pid);
-        wl64_puts64(" reason=table-full cap=");            wl64_udec64((uint64_t)WL64_MAX_SURFACES64);
+        wl64_puts64(" reason=table-full cap=");            wl64_udec64((uint64_t)surf_cap);
         wl64_puts64(" err=");                              wl64_dec64(-WL64_ENOSPC64);
         wl64_nl64();
         wl64_end64();
@@ -2288,8 +2354,13 @@ void wl64_init64() {
     wl64_puts64("x");                 wl64_udec64((uint64_t)fb_height());
     wl64_puts64(" panel=");           wl64_dec64(g_wl64_px64); wl64_puts64(","); wl64_dec64(g_wl64_py64);
     wl64_puts64(",");                 wl64_dec64(g_wl64_pw64); wl64_puts64(","); wl64_dec64(g_wl64_ph64);
+    // ★ 第十八批（扩表批）：这里只打**编译期表大小**（slots=6 / surf_max=12 / shm_objs=16）——
+    //   为什么不再在这里探门：`[WL64] init` 在系统卷挂载**之前**跑，此时 vfs64_read64 会打一条
+    //   `[VFS64] path component not found`，把这条拼了一半的 init 行切成两行（实测踩到）。
+    //   门的**有效上限**在下一次 surface 创建时由 wl64_tables_log64() 补一行（那时已在挂载后）。
     wl64_puts64(" slots=");           wl64_udec64((uint64_t)WL64_MAX_SLOTS64);
     wl64_puts64(" surf_max=");        wl64_udec64((uint64_t)WL64_MAX_SURFACES64);
+    wl64_puts64(" shm_objs=16");      // = kernel/proc64.cpp 的 SHM64_MAX_OBJS64（TU 内 static，这里复述编译期值）
     wl64_puts64(" out=");             wl64_udec64((uint64_t)(g_wl64_panel_ok64 ? 1 : 0));
     wl64_puts64(" tsc_per_ms=");      wl64_udec64(g_wl64_tsc_per_ms64);
     wl64_nl64();

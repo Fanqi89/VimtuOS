@@ -114,7 +114,9 @@ static const uint64_t USER64_FB_VA64       = 0x0000000140000000ULL;    // 5GiB
 //  （drm64.h 的头注释写着"4 个槽"，但常量是 8 —— 按常量算，不然 wl 窗会压在 slot 4/5 上，
 //    实测 wmfull64_test 会剩一块稳定的 24x14 px 拖影。）
 static const uint64_t USER64_FB_DRM_END64  = 72ULL * 1024ULL * 1024ULL;  // DRM 窗结束偏移
-static const uint64_t USER64_FB_BYTES64    = 88ULL * 1024ULL * 1024ULL;  // = 72 + wl 窗 16 MiB
+// ★ v0.14.2 第十八批（扩表批）：wl 窗 16 MiB -> **24 MiB**（槽位 2 -> 6，每槽 4 MiB），
+//   所以 FB 映射区总长 88 -> **96 MiB**。上方到 KPTI(6 GiB) 还有 936 MiB 空隙，不动别的区。
+static const uint64_t USER64_FB_BYTES64    = 96ULL * 1024ULL * 1024ULL;  // = 72 + wl 窗 24 MiB
 // ★ v0.9.42：编译期把"窗口顶严格低于 FB 底、且窗口不越出 PDPT[4] 的 1 GiB"钉死。
 //   两条都是硬约束：前者两条自检（proc64 selftest bit3 / syscall64 selftest bit0）只看运行时，
 //   改常量时若写错就变成开机蓝屏；后者是 PDPT[4] 只覆盖 1 GiB，越过去就踩到 FB 的 PDPT[5]。

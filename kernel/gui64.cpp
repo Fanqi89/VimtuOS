@@ -1897,7 +1897,7 @@ static const uint64_t GUI_CTL_MIN2DOCK64 = 4;
 static const uint64_t GUI_CTL_RESTORE64  = 5;
 int     wl64_active_surface64() __attribute__((weak));
 
-#define DOCK_EXT_MAX 8
+#define DOCK_EXT_MAX 12   /* ★ v0.14.2 第十八批：8 -> 12，与 WL64_MAX_SURFACES64 对齐（Dock 运行项） */
 // ★ v0.11.4：title 40 -> 64 B（中文标题），并记下应用图标 kind（外部窗口的真图标）
 struct DockExt64 { int used; int surf; int icon_kind; char title[64]; int minimized; };
 static DockExt64 g_extw[DOCK_EXT_MAX];

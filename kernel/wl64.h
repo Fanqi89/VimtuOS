@@ -104,8 +104,16 @@
 #include "input64.h"      // 复用 40 B 的 Ev64Event（seat 事件 = 它 + 路由字段）
 
 // ==================== 规模/常量 ====================
-static const uint32_t WL64_MAX_SURFACES64 = 8;    // surface 表槽数（每进程最多这么多，够演示/验收）
-static const uint32_t WL64_MAX_SLOTS64    = 2;    // 可见区域的槽位数（>1 才能演示重叠/z 序）
+static const uint32_t WL64_MAX_SURFACES64 = 12;   // surface 表槽数（v0.14.2 第十八批：8 -> 12，见下）
+static const uint32_t WL64_MAX_SLOTS64    = 6;    // 可见区域的槽位数（第十八批：2 -> 6，见下面映射窗一节）
+// ★ v0.14.2 第十八批（扩表批）——为什么是 12 / 6，不是"随手放大"：
+//   实测需求：`/bin/viewer` + `/bin/browser` + `/bin/calc.elf` + `/bin/store` 四个常驻窗口 = 4 条 surface；
+//   `/bin/store` 还会 fork `/lib/wm.elf`（user/store/store_main.c 的 spawn_wm），桌面期真的会跑到
+//   ring3 合成器那条路；再算上启动期 `/lib/wm` 自建的背景对象与演示残留，8 条已经贴着天花板。
+//   槽位 6 的硬依据是**地址**：每个槽 = 4 MiB（= 单 surface 缓冲上限），映射窗 VA 预留
+//   `USER64_FB_BYTES64 - USER64_FB_DRM_END64 = 96 - 72 = 24 MiB` ⇒ 最多 6 槽，一个不多。
+//   ⚠ 槽位不是"能开几个窗口"的唯一条件：大 surface 的落点见 wl64_place64（按槽级联），
+//     第 7 个窗口会与第 1 个共用槽 0（登记为已知上限，不假装更多）。
 // ★ B-wm：可见区域 = **屏幕右下角的"外部面板区" 320x200**（Ring 3 合成器租用的那块地）。
 //   放不下时按屏幕缩小（两侧各留 MARGIN）；底部给 Dock 让位（Dock 高 60 + 离底边 16 = 76，
 //   再留 8 像素间隙 = BOTTOM 84）。改这两个常量等于改"外部面板区"的位置，验收脚本按 [WL64] init
@@ -312,19 +320,22 @@ static const uint32_t WL64_APP_NAME_MAX64           = 32;    // 应用身份名�
 //   （WL64_MAX_PIXELS64 * 4），否则合成器 map 到一半就 ENOSPC —— 实测 695x541 的
 //   图片窗口（368 页）在旧 64 KiB/槽 的窗口里 page=112 就失败，窗口在那儿但内容全黑。
 // ★ v0.14.1（B7）：步长 2 MiB -> **4 MiB**（跟上 WL64_MAX_PIXELS64 = 1,048,576 px）；
-//   窗总长 = **槽位数**（WL64_MAX_SLOTS64 = 2）× 步长 = **8 MiB**，不再是
-//   WL64_MAX_SURFACES64(8) × 步长（= 32 MiB）。两个理由，都是硬约束不是省：
+//   窗总长 = **槽位数** × 步长，不再是 WL64_MAX_SURFACES64 × 步长。两个理由，都是硬约束不是省：
 //     ① 映射窗 VA 是按 surface 的**槽位**索引的（wl64_surf_win_va64(s->slot)，而
-//        slot = 创建序号 % WL64_MAX_SLOTS64 ∈ {0,1}），所以最多只有 2 块地会被用到；
-//     ② FB 映射区给 wl 窗只留了 16 MiB（usermode64.h：USER64_FB_BYTES64 = 72 + 16 MiB，
-//        且 u64_va_in_user_area64() 只认到 +88MiB）。32 MiB 会越出白名单 -> 高位槽的
-//        surfmap 一律 ENOSPC（窗口全黑），selftest bit4 的"窗在 FB 区内"断言也会红。
+//        slot = 创建序号 % WL64_MAX_SLOTS64），所以只有 WL64_MAX_SLOTS64 块地会被用到；
+//     ② 窗必须整段落在 FB 映射区白名单里（u64_va_in_user_area64 只认到 USER64_FB_BYTES64）。
+// ★ v0.14.2 第十八批（扩表批）：槽位 2 -> **6**，窗总长 8 MiB -> **24 MiB**，
+//   同步把 usermode64.h 的 USER64_FB_BYTES64 由 72+16 = 88 MiB 抬到 72+24 = **96 MiB**
+//   （FB 映射区上方到 KPTI(6 GiB) 还有 936 MiB 空隙，抬 8 MiB 不动任何别的区）。
+//   为什么不是更多：每槽 4 MiB 是"单 surface 缓冲上限"的硬绑定，再想要第 7 块地就得继续抬
+//   USER64_FB_BYTES64 —— 那会顺带放宽 fb_map 的页上限（syscall64.cpp:614 直接拿它当上限），
+//   本批不动，登记为已知上限。
 //   下面的自检把"总长 == 槽位数 × 步长""步长 >= 像素上限 × 4""窗尾不越出 FB 映射区"三条
-//   同时钉住，所以这条缩窄没有削弱任何断言。
-static const uint32_t WL64_SURF_WIN_SLOTS64  = WL64_MAX_SLOTS64;              // 映射窗个数 = 槽位数
+//   同时钉住，所以这次放大没有削弱任何断言。
+static const uint32_t WL64_SURF_WIN_SLOTS64  = WL64_MAX_SLOTS64;              // 映射窗个数 = 槽位数（6）
 static const uint64_t WL64_SURF_WIN_STRIDE64 = 4096ULL * 1024ULL;             // 4 MiB = 单 surface 缓冲上限
 static const uint64_t WL64_SURF_WIN_BYTES64  =
-    (uint64_t)WL64_SURF_WIN_SLOTS64 * WL64_SURF_WIN_STRIDE64;    // 2 * 4 MiB = 8 MiB（FB 区里留了 16 MiB）
+    (uint64_t)WL64_SURF_WIN_SLOTS64 * WL64_SURF_WIN_STRIDE64;    // 6 * 4 MiB = 24 MiB（FB 区留了 24 MiB）
 // ★ 窗底 = DRM 映射窗的结束处（不是"FB 区顶端减去窗长"—— 那样会压在 DRM 窗上）。
 static inline uint64_t wl64_surf_win_base64() { return USER64_FB_VA64 + USER64_FB_DRM_END64; }
 static inline uint64_t wl64_surf_win_va64(uint32_t slot) { return wl64_surf_win_base64() + (uint64_t)slot * WL64_SURF_WIN_STRIDE64; }

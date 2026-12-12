@@ -288,7 +288,14 @@ static int p64_free_slot64() {
 //   2) 映射窗在用户窗口（PDPT[4]）**顶部 256 KiB**：仍在用户窗口内（所以验收能断言
 //      \"VA 在用户窗口内、u=1\"），但不与 mmap 的 bump 区（从 4GiB+0x90000 往上）打架；
 //      proc64_mmap64 也显式拒绝落进这一段。
-static const int SHM64_MAX_OBJS64 = 8;      // 同时存在的对象数上限
+static const int SHM64_MAX_OBJS64 = 16;     // 同时存在的对象数上限（v0.14.2 第十八批：8 -> 16）
+// ★ v0.14.2 第十八批（扩表批）：8 -> 16。为什么：
+//   桌面稳态就贴着 8 —— `/lib/wm` 自己开 2 个（整屏背景快照 2x2 MiB），
+//   `/bin/store` 会 fork 一个 wm 再开 2 个，viewer/browser/calc.elf/store 各 1 个；
+//   4 个常驻窗口 + 合成器底盘就已经 6，做双缓冲的应用（wlclient 那种 3 个）一进来就满。
+//   代价只有 .bss：16 x sizeof(Shm64Obj)=8216 B ≈ 128 KiB（原 64 KiB），
+//   内核镜像容量闸门 15 MiB、当前约 3.8 MB，余量足够；找不到空位时的失败日志不变。
+//   反向门见 shm64_cap64()：系统卷上有 /etc/tbl_small.on 时退回 8（与其余两张表同一个门）。
 
 // ★ v0.10.2（帧预算）：shm 的 2 MiB 大页分配**默认关闭**。
 //   为什么关：大页映射本身已验证生效（`[SHM64] map … huge=1 u=1`，物理 2 MiB 对齐、页表项 1 个），
@@ -309,6 +316,26 @@ struct Shm64Obj {
 static Shm64Obj g_shm64[SHM64_MAX_OBJS64];
 static uint32_t g_shm64_next_id = 1;
 static uint32_t g_shm64_live64  = 0;        // 活着的对象数（自检/打点）
+
+// ★ v0.14.2 第十八批（扩表批）：对象表上限的**运行时反向门**。
+//   系统卷上有 /etc/tbl_small.on ⇒ 退回旧上限 8（表本体仍是 16 条，只是扫描上限收到 8）；
+//   不带这个文件时产品行为就是扩表后的行为。口径与 /etc/stack64k.on、/etc/noreplay64.on 一致。
+//   ★ 与 kernel/wl64.cpp 的 wl64_small_tables64() 查的是**同一个门文件**（两张表要一起回到旧上限，
+//     否则"撤掉扩表"就变成了半个对照）。
+static int g_shm64_small_tables64 = -1;
+static int shm64_cap64() {
+    if (g_shm64_small_tables64 < 0) {
+        char probe = 0;
+        g_shm64_small_tables64 = (vfs64_read64("/etc/tbl_small.on", &probe, 1) > 0) ? 1 : 0;
+        dbg64_line_begin64();
+        dbg64_str("[SHM64] cap objs=");
+        dbg64_dec((uint64_t)(g_shm64_small_tables64 ? 8 : SHM64_MAX_OBJS64));
+        dbg64_str(g_shm64_small_tables64 ? " (legacy gate /etc/tbl_small.on)" : " (default)");
+        dbg64_nl();
+        dbg64_line_end64();
+    }
+    return g_shm64_small_tables64 ? 8 : SHM64_MAX_OBJS64;
+}
 
 static Shm64Obj* shm64_find64(uint32_t id) {
     for (int i = 0; i < SHM64_MAX_OBJS64; i++) {
@@ -552,11 +579,12 @@ int64_t proc64_shm_create64(uint64_t size) {
         return SHM64_ENOMEM64;
     }
     Shm64Obj* o = nullptr;
-    for (int i = 0; i < SHM64_MAX_OBJS64; i++) if (!g_shm64[i].used) { o = &g_shm64[i]; break; }
+    const int cap = shm64_cap64();          // ★ 第十八批：扩表后 16，带 /etc/tbl_small.on 时 8
+    for (int i = 0; i < cap; i++) if (!g_shm64[i].used) { o = &g_shm64[i]; break; }
     if (!o) {
         dbg64_line_begin64();
         dbg64_str("[SHM64] create FAILED pid="); dbg64_dec((uint64_t)pid);
-        dbg64_str(" reason=object-table-full cap="); dbg64_dec((uint64_t)SHM64_MAX_OBJS64);
+        dbg64_str(" reason=object-table-full cap="); dbg64_dec((uint64_t)cap);
         dbg64_str(" err="); dbg64_dec((uint64_t)(-SHM64_ENOMEM64));
         dbg64_nl(); dbg64_line_end64();
         return SHM64_ENOMEM64;

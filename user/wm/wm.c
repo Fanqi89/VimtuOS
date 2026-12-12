@@ -62,7 +62,7 @@
 #include "fb.h"
 #include "wmabi.h"
 
-#define WM_MAX_SURF     8
+#define WM_MAX_SURF     12   /* ★ v0.14.2 第十八批：8 -> 12，与内核 WL64_MAX_SURFACES64 对齐 */
 #define WM_FRAME_MS     16u          /* ★ v0.10.2：空闲轮询 = 一帧预算（原来是 40 ms，
                                       *   空闲时光标/窗口修复要等 40 ms 才跟得上） */
 #define WM_PACE_MS      16           /* 帧节拍目标：16 ms ≈ 62.5 Hz（PIT 250 Hz = 4 ms 粒度，
