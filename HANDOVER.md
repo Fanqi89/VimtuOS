@@ -9,6 +9,16 @@
 > 目的：让一个**零上下文**的会话，只读一份文件就能接着干，且不重做已完成的事、不踩已踩过的坑。
 
 ## 1. 交接单列表（最新在最上）
+- **2026-12-13 · v0.14.2（v0.14.1 之后第二十二批）※ 未发版** —— **② 任务管理器 → `/bin/taskmgr.elf`（本批实搬 1 个，② 累计 4/24）+ `/proc` 4 组只读前置** —— [docs/handover/HANDOVER_v0142_taskmgr_port.md](docs/handover/HANDOVER_v0142_taskmgr_port.md)，证据 [docs/handover/M3_TASKMGR_PORT_v0142.md](docs/handover/M3_TASKMGR_PORT_v0142.md)，前置设计 [docs/handover/TASKMGR_PROC_FILES_v0142.md](docs/handover/TASKMGR_PROC_FILES_v0142.md)。
+  *① 第一刀：`/proc` 4 组只读合成文件*：`vimtu/tasks`、`vimtu/proc<i>`（**逐槽一文件**）、`vimtu/meminfo`、`vimtu/sysinfo`；渲染器在新文件 `kernel/vimtufiles64.cpp`（**326 行**，只读、无分配、无日志、零副作用，对 proc64/task64/gui64 取数走 weak 引用）；实测字节 **32 / ≤128 / 301 / 55**，全在单文件 512 B 上限内。
+  *② 第二刀：`/bin/taskmgr.elf`* —— `user/apps/taskmgr.c` **464 行** → **23,424 B**（≤64 KiB 门禁、卷交付、内核零字节）；640×420，每秒重读 4 组 /proc，文字走 34 号 `wl_text_raster`。
+  *③ 接线*：`build64.sh` SRCS + **两个显式链接清单**（`kernel64_os.elf` 与 cr3exp）+ taskmgr 编译·链接·ELF 自检块 + `fontdemo_pack_win.py --taskmgr` 装卷（sha256 回读一致）→ `kernel/app64.cpp` 的 **`APP_ID_TMGR`（任务管理器）** 那一行 exec（唯一开关）。
+  *④ 端到端（`tests/taskmgr_ev.py --expect ring3`，**15/15 PASS**）*：`appload exec=/bin/taskmgr.elf pid=26 size=23424` → `[TMGR] ver=1` → `surface create w=640 h=420 slot=0 pos=320,190` → `src name=vimtu/tasks bytes=32 ok=1`、`sysinfo 55`、`meminfo 301` → `tasks n=7 procs=1 max=128` → `slot i=0 pid=26 kind=proc pages=335` → `new_dark_ink` **1324**、文本区暗像素 **2540** → `[DOCK64] ext-add surf=1 title=任务管理器`。
+  *⑤ 单变量反向对照（`--expect builtin`，**9/9 PASS**）*：只把 TMGR 那行改回 `builtin:tmgr` 重建 ⇒ `[UI] tmgr` **0→387**、无 `[TMGR] ver=1`、新 surface **0**、ink **5363**；验完复原重建出厂镜像复核再 **15/15**。
+  *⑥ 本批真踩的三个坑*：① ring-3 的 `open()/read()/close()` 只读路径走**自有 6/7/8 号**、到不了 LX 2/0/3 → `/proc` 钩子必须同时接进 6/7/8；② 内核是**逐对象显式链接**，只加 `SRCS_DESKTOP` 会报 `undefined symbol: vimtu_tasks64`（要加两个链接清单）；③ `builtin:tmgr`（`[UI] tmgr`）与 `builtin:monitor` 是**两套东西**，本批一度改错行已还原留痕。
+  *⑦ 没做到（如实）*：taskmgr 只是**只读第一版**（无结束进程/无滚动/15 行/行高固定 20）；② 4/24（剩 20 个）；explorer argv 仍 **UNVERIFIED**；`/proc` 四条事实与 VA 余量表原样留。
+  *⑧ 回归（出厂镜像、串行）*：version64 **8/8**、store_min **38/38**、appstore_icon **79/79**、appstore **50/50**、viewer64 **137/137**，每套后 `qemu=0`、`QEMU_LEFT=0`；3 次整构建全 `EXIT=0`（sysdisk 45,667,840 B / taskmgr.elf 23,424 B / ISO 100,636,672 B）；M3 站点判据本轮未跑如实留。
+  *唯一下一步*：继续搬 1 个（剩 20 个里挑无字库/无磁盘依赖、端到端可判的）；本批不碰：③ 地址空间、④ 滚轮、DMA、qq/ifeng/csdn/moe/xinhua/document.title/10Tab/sina，以及「开始菜单自动收编 / Dock 图标 / 弹窗 / 全仓体检」那条大任务。
 - **2026-12-12 · v0.14.2（v0.14.1 之后第二十一批）※ 未发版** —— **② 记事本 → `/bin/notepad.elf`（本批实搬 1 个，② 累计 3/24）+ taskmgr 前置只裁决** —— [docs/handover/HANDOVER_v0142_notepad_port.md](docs/handover/HANDOVER_v0142_notepad_port.md)，证据 [docs/handover/M3_NOTEPAD_PORT_v0142.md](docs/handover/M3_NOTEPAD_PORT_v0142.md)。
   *① 搬了什么*：新增 `user/apps/notepad.c` **728 行** → `/bin/notepad.elf` **27,904 B**（≤64 KiB 门禁，卷交付、内核零字节）；搬走编辑模型 / UTF-8 字符边界 / 视觉行折行 / caret 跟随 / 整窗自绘 / 键盘（含 Ctrl 组合键）/ 滚轮翻页 / Ctrl+S 真写盘；文本走 34 号 `wl_text_raster` 的 8-bit 覆盖率 + 自己按 alpha 合成（汉字真有字形）。
   *② 三处接线*：`build64.sh` 编译·链接·ELF 自检块（+41 行）→ `tools/fontdemo_pack_win.py --notepad` 装卷 → `kernel/app64.cpp` 记事本那行 exec（**唯一开关**）。

@@ -31,7 +31,7 @@
 
 **第二刀：`/bin/taskmgr.elf`**
 
-`user/apps/taskmgr.c`（**464 行**）→ `/bin/taskmgr.elf` **23,424 B**（≤64 KiB 门禁，卷交付、内核零字节）。
+`user/apps/taskmgr.c`（**489 行**）→ `/bin/taskmgr.elf` **23,424 B**（≤64 KiB 门禁，卷交付、内核零字节）。
 640×420 surface，骨架照抄 mines/notepad；文字走 34 号 `wl_text_raster` 的 8-bit 覆盖率自合成；
 每秒（250 tick）重读 4 组 /proc 后重绘。**只读第一版**：不结束任务、不杀进程、无滚动、最多 15 行。
 
