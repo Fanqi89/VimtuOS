@@ -550,7 +550,15 @@ static void sm_sync_apps64() {
             // 卷程序 = 内置表里 exec 以 '/' 开头的那批（/bin/store、/bin/browser、/bin/office…）。
             // 不用 id 判（打点里 id 的十进制打印不可靠，实测 -1 显示成 0）；exec 前缀是**语义真值**。
             const char* exi = app64_reg_exec64(i);
-            const int is_volapp  = (is_builtin && exi && exi[0] == '/') ? 1 : 0;
+            // ★ 第二十三批修正（回归暴露）：卷程序还要**排除"已搬到 /bin/*.elf 的内置窗口"**。
+            //   症状：系统监视器/关于 搬成 /bin/*.elf 后第一档涨到 8 条，固定格（2x4=8）被占满，
+            //   用户安装的 /apps/store.lnk 掉出网格（store_min R1b：38/38 -> 37/38，实测
+            //   `[open] 固定网格里没有 /bin/store（idx=-1）` + 兜底 `via=digit`）。
+            //   语义真值：真卷应用 = 内置表里 id<0（/bin/edit、/bin/netd）；APP_ID_* 是**内置窗口**，
+            //   只是恰好在卷上有 ELF，仍归第三档。万一 id 判定失效 -> 第一档为空 -> 用户应用排最前，
+            //   store 仍在网格里（兜底方向是安全的）。
+            const int is_volapp  = (is_builtin && exi && exi[0] == '/' &&
+                                    app64_reg_id64(i) < 0) ? 1 : 0;
             const int is_user    = (is_builtin == 0) ? 1 : 0;
             const int bucket = is_volapp ? 0 : (is_user ? 1 : 2);
             if (bucket != pass) continue;

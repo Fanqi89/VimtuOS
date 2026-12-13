@@ -13,7 +13,7 @@
 |---|---|---|
 | `/proc/vimtu/tasks` | `tasks n=<N> procs=<M> max=<K> ver=1` | **32 B** |
 | `/proc/vimtu/proc<i>`（逐槽一文件） | `pid=… ppid=… st=… task=… thr=… cpu=… ticks=… sw=… cr3=0x… pages=… name=…` | ≤128 B |
-| `/proc/vimtu/meminfo` | `pages total=… free=… heap_used=… heap_total=… ram_top=0x…` + 每 owner 一行 | **301 B** |
+| `/proc/vimtu/meminfo` | `pages total=… free=… heap_used=… heap_total=… ram_top=0x… ram=<MiB>` + 每 owner 一行 | **301 B** |
 | `/proc/vimtu/sysinfo` | `cpu=<0..100> pct fps=… wins=… ticks=… irq=… pit=<hz>` | **55 B** |
 
 * 新文件 `kernel/vimtufiles64.cpp`（**326 行**）+ `kernel/vimtufiles64.h`（69 行）：纯 freestanding、

@@ -264,6 +264,11 @@ int vimtu_meminfo64(char* out, unsigned cap) {
     vf_kv_dec(&w, " heap_used=", heap_used_64());
     vf_kv_dec(&w, " heap_total=", heap_total_64());
     vf_kv_hex(&w, " ram_top=0x", mem_pool_end_64());
+    // ★ 第二十三批：ram = 物理内存总量（MiB）。为什么加：ring-3 的「关于」/「系统监视器」两个窗口
+    //   在内核版里用 mem_total_ram_64() 直接显示"，而 ring-3 只能读合成文件 —— 不补这一格，
+    //   搬过去就得把"物理内存"那行**悄悄删掉或换成页池**（那是降级，不是等价搬迁）。
+    //   纯追加一个 token，键名解析的旧读者不受影响（taskmgr 只认它要的 key）。
+    vf_kv_dec(&w, " ram=", mem_total_ram_64() / (1024ull * 1024ull));
     vf_str(&w, "\n");
 
     unsigned trunc = 0;

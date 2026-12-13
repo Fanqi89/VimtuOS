@@ -102,7 +102,8 @@ def collect(args):
     # ★ v0.14.2 第十七批：/bin/calc.elf = 内核计算器搬用户态后的替身（同一套 <=64 KiB 门禁）
     for path, arg in (("/bin/fontdemo.elf", args.fontdemo), ("/lib/wm.elf", args.wm),
                       ("/bin/calc.elf", args.calc), ("/bin/mines.elf", args.mines),
-                      ("/bin/notepad.elf", args.notepad), ("/bin/taskmgr.elf", args.taskmgr)):
+                      ("/bin/notepad.elf", args.notepad), ("/bin/taskmgr.elf", args.taskmgr),
+                      ("/bin/monitor.elf", args.monitor), ("/bin/about.elf", args.about)):
         if not os.path.exists(arg):
             sys.stderr.write("找不到 %s（先跑 bash build64.sh）\n" % arg)
             return None
@@ -148,6 +149,8 @@ def main():
     ap.add_argument("--mines", default=os.path.join("build64", "mines.elf"))
     ap.add_argument("--notepad", default=os.path.join("build64", "notepad.elf"))
     ap.add_argument("--taskmgr", default=os.path.join("build64", "taskmgr.elf"))
+    ap.add_argument("--monitor", default=os.path.join("build64", "monitor.elf"))
+    ap.add_argument("--about", default=os.path.join("build64", "about.elf"))
     ap.add_argument("--fonts-dir", default="build")
     ap.add_argument("--system", default=None, help="build64/system.img（拼盘时给）")
     ap.add_argument("--disk", default=None, help="输出完整演示盘（构建期用）")

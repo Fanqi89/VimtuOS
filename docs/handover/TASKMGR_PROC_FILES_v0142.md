@@ -27,7 +27,11 @@
 /proc/vimtu/tasks     一行:  tasks n=<存活槽数> procs=<其中有进程上下文的数量> max=<表上限> ver=1
 /proc/vimtu/proc<i>   一行(每个存活槽一个文件, i=0..max-1, 上限 128 字节):
                             pid=<n> ppid=<n> st=<n> task=<task_id> thr=<n> cpu=<千分比> ticks=<u64> sw=<u64> cr3=0x<hex> pages=<n> name=<ASCII>
-/proc/vimtu/meminfo   第一行: pages total=<n> free=<n> heap_used=<n> heap_total=<n> ram_top=0x<hex>
+/proc/vimtu/meminfo   第一行: pages total=<n> free=<n> heap_used=<n> heap_total=<n> ram_top=0x<hex> ram=<MiB>
+
+> ★ 第二十三批追加：meminfo 首行末尾多了 ` ram=<MiB>`（= `mem_total_ram_64()`，mem_64.h:252，E820 usable 总量，换算成 MiB）。
+> 原因：搬「关于」/「系统监视器」两个窗口时它们要显示「物理内存」，ring-3 只能读合成文件。
+> 这是**纯追加 token**，按 key 解析的旧读者（taskmgr）不受影响；`ram_top` 与 `ram` 语义不同（页池上界地址 vs 装机总量），别混用。
                            其后每行一个归属条目: owner name=<名称> bytes=<n>
                            总长超过 512 字节时，最后一行写 trunc=1 并停
 /proc/vimtu/sysinfo   一行:  cpu=<0..100> pct fps=<n> wins=<n> ticks=<u64> irq=<u64> pit=<hz>
@@ -46,7 +50,7 @@ tasks n=2 procs=1 max=128 ver=1
 pid=3 ppid=0 st=2 task=3 thr=1 cpu=37 ticks=123456 sw=42 cr3=0x41a000 pages=9 name=init
 
 /proc/vimtu/meminfo
-pages total=40192 free=31744 heap_used=1048576 heap_total=50331648 ram_top=0x1f400000
+pages total=40192 free=31744 heap_used=1048576 heap_total=50331648 ram_top=0x1f400000 ram=511
 owner name=kernel bytes=655360
 owner name=gui bytes=196608
 ...（每个归属一行，共 MEM_OWNER_COUNT_64 = 8 行）
