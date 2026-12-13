@@ -355,7 +355,13 @@ int main(void) {
         }
         for (int i = 0; i < n; i++) {
             const struct Wl64SeatEvent* e = &evs[i];
-            if (e->ev.type == V64_WL_EV_CLOSE && e->surf == (uint32_t)g_surf) {
+            /* ★ CLOSE 是**控制类事件**——按 kernel/wl64.cpp:1369 的 v0.14.1「B6」契约，
+               控制类事件的 se.surf **恒为 0**（只有 x/y 是几何量：CLOSE = 窗口位置、
+               RESIZE = 新宽高），内核把窗口从屏上摘掉之后才把 type=7 投给拥有者。
+               所以这里**不能**再要求 `e->surf == g_surf`：旧写法实测后果是——点关闭
+               按钮窗口消失了，但 `[ABOUT] exit` 一行都没有、进程永远留在 dispatch
+               循环里（窗口与进程双泄漏）。一条 type=7 的语义就是「你的窗口被关了」。 */
+            if (e->ev.type == V64_WL_EV_CLOSE) {
                 (void)wl_surface_destroy(g_surf);
                 printf("[ABOUT] exit reason=close frames=%d\n", g_frame - 1);
                 return 0;

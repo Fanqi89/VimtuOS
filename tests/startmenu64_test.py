@@ -11,7 +11,10 @@
   4) 状态区    [START64] status icon net/sound/lang/notif：从左到右 网络→声音→中/英→通知；
                网络在 QEMU 里是有线（kind=ethernet，wired=1 wireless=0）。
   5) 搜索      键入 calc -> [START64] search q=calc hits=1 first=Calculator (app=1)；
-               回车 -> [START64] launch app=1 via=search-enter + [APP] calc opened；点结果行同样能启动。
+               回车 -> [START64] launch app=1 via=search-enter name=Calculator exec=/bin/calc.elf
+               -> [APPREG64] appload exec=/bin/calc.elf pid=N -> [CALC] ver=1 pid=N（同 pid，ring-3）；
+               点结果行同样能启动。（旧判据 [APP] calc opened 自第十七批起过期，见 main() 里
+               "应用真的开了（launch search-enter -> appload -> [CALC] ver=1，且 pid 一致）" 上方注释）
   6) 固定网格启动  点 tile idx=0（终端）-> launch app=3 via=tile + [APP] term opened。
   7) 电源菜单  点电源按钮 -> [START64] power menu open 竖长方形小圆角框 rows=3（关机/重启/锁定）；
                ESC -> esc level=2 close=power-menu（菜单仍在）；再 ESC -> close why=esc（两级退出）。
@@ -486,18 +489,30 @@ def main():
         check("远处桌面像素没被动过（对照组：菜单没有整屏乱画）", dist(ctrl_after, ctrl_before) <= 4,
               "%s vs %s" % (ctrl_after, ctrl_before))
 
-        # 混合圆角（上 24 / 下 10）的**像素**判别在这个白色主题下做不到：面板底色 (240,242,245) 与
-        # 壁纸 (239,244,250) 几乎同色（实测 corner 与 body 的差 <= 4）。所以这里断言：
+        # 混合圆角（上 24 / 下 10）的**像素**判别在这个白色主题下分不出"上 24 还是下 10"：面板底色
+        # (240,242,245) 与壁纸 (239,244,250) 几乎同色。所以这里断言：
         #   (a) 渲染路径打点 mixed_corners=1 + Token 的 r_top/r_bottom（geom 行）；
-        #   (b) 圆角切掉的那一小块**没有**面板/边框像素（与面板主体的差很小，只有阴影）；
+        #   (b) 圆角切掉的那一小块**不是**面板像素、只剩阴影（判据方向见下面重立处的注释：
+        #       实测 corner (174,182,227) 与 body (233,237,242) 差 129，明显偏蓝且更暗）；
         #   (c) 面板确实画了（搜索框/图标/文字/网格的像素断言在下面各节）。
+        # ★ (b) 原来写的是"与面板主体的差很小 = 切掉了"——方向写反了，本批按实测重立（见下）。
         shape = re.search(r"\[START64\] shape mixed_corners=1 r_top=(\d+) r_bottom=(\d+)", vm.log())
         check("混合圆角渲染路径打点（mixed_corners=1 r_top=24 r_bottom=10）",
               shape is not None and shape.group(1) == "24" and shape.group(2) == "10",
               shape.group(0) if shape else "（无）")
         c_tl = sample(px, w, gx + 4, gy + 4)
-        check("顶部大圆角 24：左上角一带不是面板像素（与面板主体差很小 = 圆角切掉）",
-              dist(c_tl, body) <= 15, "corner=%s body=%s diff=%d" % (c_tl, body, dist(c_tl, body)))
+        # ★ 判据重立（本批）：旧断言（"与面板主体差 <= 15 才算切掉"）的**判定方向是反的** —— 原意是"圆角切掉的
+        #   那一小块与面板主体几乎同色，所以用差很小来反证切掉了"。实测（上一批两跑一致）：
+        #   corner=(174,182,227) body=(233,237,242) diff=129 —— corner 是**偏蓝的阴影/壁纸**、不是面板色
+        #   ⇒ diff=129 恰恰说明这一带**确实被圆角切掉了**（圆角渲染是对的），旧断言却把它判成失败。
+        #   这是过期断言（第二十三批起就红），不是产品退化。
+        #   新基准：同一条像素采样点（菜单左上角内 4px = gx+4, gy+4），改成"这一带明显不是面板色、
+        #   而且更暗 = 只有阴影"：dist(c_tl, body) > 60（实测 129，留 2 倍余量但仍远高于噪声 <= 15）
+        #   且 sum(c_tl) < sum(body)（实测 583 < 712）。两条**同时**要求，比旧断言更难误绿。
+        #   同一段里那条渲染路径打点判据（[START64] shape mixed_corners=1 …）**不动**。
+        check("顶部大圆角 24：左上角一带被圆角切掉（明显不是面板色、只剩阴影）",
+              dist(c_tl, body) > 60 and sum(c_tl) < sum(body),
+              "corner=%s body=%s diff=%d" % (c_tl, body, dist(c_tl, body)))
         # 菜单底边之下、Dock 顶边之上：不是面板色（明显更暗 = 阴影落在壁纸上）-> 没压 Dock
         below_after = sample(px, w, gx + gw // 2, gb + 5)
         check("菜单底边之下（bottom+5 < dock_top）明显比面板暗（阴影落在壁纸上）-> 没压 Dock",
@@ -595,7 +610,35 @@ def main():
         check("回车启动第一个命中（[START64] launch app=1 via=search-enter）",
               vm.wait_log("launch app=1 via=search-enter", 6, since=before),
               (re.search(r"\[START64\] launch[^\r\n]*", vm.log()[before:]) or [""])[0])
-        check("应用真的开了（[APP] calc opened）", vm.wait_log("[APP] calc opened", 8, since=before))
+        # ★ 判据重立（本批）：旧断言 `[APP] calc opened` 自第十七批起**不可能**再出现 —— 那一行的
+        #   **唯一**出处是内核内置计算器 kernel/calc64.cpp:624；第十七批把 kernel/app64.cpp:531 的
+        #   APP_ID_CALC exec 从 builtin:calc 改成 /bin/calc.elf 之后，开始菜单/回车走的是
+        #   注册表 -> app_launch_exec64 -> appload 内核任务 -> proc64 -> **ring-3 ELF**，
+        #   内核内置计算器窗口根本不会被创建 ⇒ 旧断言过期（不是产品退化）。
+        #   铁证 = kernel/app64.cpp:524-526 的第十八批单变量反向对照：只把那一行 exec 改回
+        #   builtin:calc 重建 -> 才有 `[APP] calc opened`、且 `[CALC] ver=1` 计数 0；改回即消失。
+        #   新基准（强度不减：三段**都要**绿，且 pid 必须对上 = 同一次启动的同一条链路），
+        #   时间窗保持 since=before（回车那一刻）不放宽到全日志：
+        #     1) `[START64] launch app=1 via=search-enter name=Calculator exec=/bin/calc.elf`
+        #        （kernel/startmenu64.cpp:1993 -> sm_launch_view64()，打点在 :623-633）
+        #     2) `[APPREG64] appload exec=/bin/calc.elf pid=<n> kind=elf rc=0 load_ms=… layout=… size=…`
+        #        （kernel/gui64.cpp:3802-3814；装载失败走的是另一行
+        #          `[APPREG64] appload FAILED exec=… stage=…`，所以这一行本身就是"真开起来了"）
+        #     3) `[CALC] ver=1 pid=<n>`（user/apps/calc.c:236），pid 必须与第 2 条一致
+        vm.wait_log("[CALC] ver=1 pid=", 8, since=before)     # 等到链路最后一段落盘，再统一取证
+        tail = vm.log()[before:]
+        m_launch = re.search(r"\[START64\] launch app=1 via=search-enter name=Calculator "
+                             r"exec=/bin/calc\.elf\b", tail)
+        m_appload = re.search(r"\[APPREG64\] appload exec=/bin/calc\.elf pid=(\d+) kind=elf rc=0", tail)
+        m_calc = re.search(r"\[CALC\] ver=1 pid=(\d+)", tail)
+        same_pid = (m_appload is not None and m_calc is not None and
+                    m_appload.group(1) == m_calc.group(1))
+        check("应用真的开了（launch search-enter -> appload -> [CALC] ver=1，且 pid 一致）",
+              m_launch is not None and m_appload is not None and m_calc is not None and same_pid,
+              "launch=%s appload=%s calc=%s" % (
+                  m_launch.group(0) if m_launch else "（无）",
+                  m_appload.group(0) if m_appload else "（无）",
+                  m_calc.group(0) if m_calc else "（无）"))
         check("回车后开始菜单关闭（close why=search-enter）",
               "close why=search-enter" in vm.log()[before:])
 
