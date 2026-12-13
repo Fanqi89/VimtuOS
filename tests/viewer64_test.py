@@ -774,22 +774,46 @@ def main():
         seg, m = open_item("notes.txt")
         check("④ .txt -> route=text（允许文本编辑器）",
               m is not None and m.group(2) == "text", m.group(0) if m else "")
-        check("④ .txt 真打开成只读文本预览（[UI] explorer preview name=notes.txt）",
+        check("④ .txt 真打开成文本编辑器（[UI] explorer preview name=notes.txt）",
               seg is not None and "preview name=notes.txt" in seg)
-        # ★ 文本预览是**独立窗口**且被 gui64_set_active 置顶，会吃掉后面的回车 ——
-        #   必须真的把它关掉（点它自己的关闭按钮），否则后面每一条路由都是假红。
-        #   关闭按钮命中带（kernel/gui64.cpp 的标题栏按钮）：bx = x+w-BORDER-BTN_W*3，
-        #   b=(mx-bx)/BTN_W，b==2 是关闭；y 命中 [y+BORDER+2, y+TITLE_H)。BORDER=1/TITLE_H=24。
-        mpv = None
+        # ★★ 第二十四批「基准重立」（一句话交代清楚，别当成产品退化）：
+        #   本批把文本双击从**内核内记事本**改成 **ring-3 /bin/notepad.elf**（开关
+        #   kernel/explorer64.cpp 的 EXP_TEXT_RING3）。旧断言只认 `[UI] win geom tag=new`
+        #   —— 那是 **gui64 内核窗口**才有的打点（gui64.cpp:646 log_win_geom64）；
+        #   ring-3 的窗口是 **wl surface**，几何走 `[WL64] surface create … pos=x,y`。
+        #   所以旧断言从这一批起**不可能**再绿（不是产品退化：反向对照镜像把开关撤成 0、
+        #   走内核 notepad64 时，同一条旧断言依然绿 —— 两条路都由第二批的
+        #   tests/explorer_text_ring3_ev.py --expect builtin 单独验证）。
+        #   强度不减：仍然要求"真有一个窗口矩形、且能点它的关闭按钮关掉它"。
+        #   两条几何口径的关闭按钮命中带是**同一个式子**：
+        #     内核（gui64.cpp）：bx = x+w-BORDER-BTN_W*3，b==2 覆盖右起 30px，y ∈ [y+2, y+24)
+        #     wl  （wl64.cpp:1294 wl64_btn_hit64）：bx = fx+fw-1-30*3，b==2 覆盖右起 30px，
+        #          y ∈ [fy+1, fy+DECOR_H-1)；而 wl64_frame64 的 frame 就是 (x, y, w, h)。
+        #   于是 `x + w - 16, y + 12` 在两条路上都落在关闭格上。
+        mpv = None          # 内核记事本/预览的窗口几何
         for mpv in re.finditer(r"\[UI\] win geom tag=new title=\S+ app=\d+ x=(-?\d+) y=(-?\d+) "
                                r"w=(\d+) h=(\d+) client=\d+x\d+ grip=\d+", vm.log()[n_txt:]):
             pass
-        check("④ 文本预览拿到了自己的窗口矩形（[UI] win geom）", mpv is not None,
-              mpv.group(0) if mpv else "")
+        msf = None          # ring-3 记事本的 wl surface 矩形
+        for msf in re.finditer(r"\[WL64\] surface create id=(\d+) w=(\d+) h=(\d+) shm=\d+ "
+                               r"pid=\d+ px=\d+ fmt=\d+ slot=\d+ pos=(-?\d+),(-?\d+)",
+                               vm.log()[n_txt:]):
+            pass
+        pvx = pvy = pvw = None
+        geom_src = ""
         if mpv:
             pvx, pvy, pvw = int(mpv.group(1)), int(mpv.group(2)), int(mpv.group(3))
-            point_over(mon, pvx + pvw - 16, pvy + 12)        # 关闭按钮
-            time.sleep(0.6)
+            geom_src = "[UI] win geom（内核窗口）"
+        elif msf:
+            pvw = int(msf.group(2))
+            pvx, pvy = int(msf.group(4)), int(msf.group(5))
+            geom_src = "[WL64] surface create（ring-3 wl surface）"
+        check("④ 文本编辑器拿到了自己的窗口矩形（来源=%s）" % (geom_src or "无"),
+              pvx is not None,
+              ("x=%d y=%d w=%d" % (pvx, pvy, pvw)) if pvx is not None else "两种几何都没出现")
+        if pvx is not None:
+            point_over(mon, pvx + pvw - 16, pvy + 12)        # 关闭按钮（右起 30px 那格）
+            time.sleep(0.8)
 
         # ---- ③ 图片：三种扩展名都拉起 /bin/viewer ----
         for name in ("redblue.png", "redblue.jpg", "redblue.bmp"):

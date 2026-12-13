@@ -1355,6 +1355,23 @@ static const char* exp_assoc_name(int a) {
 //   [UI] explorer route name=<n> ext=<e> route=<text|image|pe|deb|binary|unknown>
 //   [UI] explorer route spawn app=<p> pid=<n> arg=<a>         拉起成功（不等它退出）
 //   [UI] explorer route spawn FAILED app=<p> reason=<r>       如实失败，不假装跑过
+// ==================== ★ 第二十四批：文本文件的双击 / 打开方式改走 ring-3 记事本 ====================
+// **唯一开关**（单变量反向对照只改这一行 + 重建，不许退回老镜像）：
+//   1 = 双击文本文件 → 拉起 /bin/notepad.elf，argv[1] = 文件绝对路径；
+//        Ctrl+O「用其它程序打开」的文本分支走同一条（否则两个入口行为不一致）。
+//   0 = 回到第二十三批行为（双击 → 内核 notepad64.cpp；Ctrl+O → 内核只读预览 exp_open_preview）。
+// 为什么现在才能搬：argv 通路一直是好的（kernel/elf64.cpp:757 的 e64_build_stack_argv64，
+//   proc64_start_elf64_argv64 递真 argv；/bin/viewer 早在用），缺的只是两处业务：
+//   ① 记事本收 argv（user/apps/notepad.c 的 main(argc,argv) + np_open_path）；
+//   ② 资源管理器把路径递进去（本文件的 EXP_RT_TEXT 分支）。
+// 约束实测（现场核过，不是猜）：
+//   * 单参硬上限 128 B（kernel/elf64.cpp:767）= VFS64_PATH_MAX（kernel/vfs64.h:210），
+//     所以整条 VFS 路径**不会被截断**；将来改任一个，两个数字必须一起改；
+//   * PROC64_PATH_MAX = 32 是**进程可执行文件路径字段**（kernel/proc64.h:75），与 argv 无关；
+//     /bin/notepad.elf = 16 字节，装得下。
+#ifndef EXP_TEXT_RING3
+#define EXP_TEXT_RING3 1
+#endif
 enum {
     EXP_RT_UNKNOWN = 0,
     EXP_RT_TEXT,
@@ -2534,9 +2551,34 @@ static int exp_openwith_commit(void) {
                                    "打开失败：程序没能跑起来"));
         return -1;
     }
-    // ---- （2）文本：既有只读预览窗口 ----
+    // ---- （2）文本：★ 第二十四批 —— 与双击同一个开关（EXP_TEXT_RING3），走 ring-3 记事本；
+    //      撤成 0 或真进程拉不起来时，回落到既有只读预览窗口（老路一字未删）。
     const uint32_t nm_kind = vfs64_kind_by_name64(VFS64_TYPE_FILE, g_ow_name, (uint32_t)e_strlen(g_ow_name));
     if (g_ow_kind == VFS64_KIND_TEXT || nm_kind == VFS64_KIND_TEXT) {
+#if EXP_TEXT_RING3
+        {
+            const int tpid = exp_route_spawn64("text-openwith", "/bin/notepad.elf", g_ow_path);
+            if (tpid > 0) {
+                dbg64_line_begin64();
+                dbg64_str("[UI] explorer openwith run name=");
+                dbg64_str(g_ow_name);
+                dbg64_str(" app=");
+                dbg64_dec((uint64_t)app_id);
+                dbg64_str(" appname=");
+                dbg64_str(app_name);
+                dbg64_str(" rc=0 (ring3: /bin/notepad.elf)");
+                dbg64_nl();
+                dbg64_line_end64();
+                exp_openwith_close("notepad");
+                exp_msg(gui64_tr("Opened in the text editor", "已用文本编辑器打开"));
+                return 0;
+            }
+            dbg64_line_begin64();
+            dbg64_str("[UI] explorer openwith fallback=preview reason=ring3");
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+#endif
         exp_open_preview(g_ow_path, g_ow_name);
         dbg64_line_begin64();
         dbg64_str("[UI] explorer openwith run name=");
@@ -2716,9 +2758,39 @@ static void exp_open_item(int i) {
                 exp_msg(gui64_tr("App store is not available", "应用商店不可用"));
                 return;
             case EXP_RT_TEXT: {
-                // ★ v0.14.0：文本从"只能看"升级成**内核记事本**（kernel/notepad64.*：可编辑 + Ctrl+S 保存）。
-                //   预览那一套（exp_open_preview / prev_draw / prev_wheel）**原样保留**作为回退路径：
-                //   notepad64_open64 失败（路径读不出来 / 没有空闲窗口槽）时回退，并留一行可 grep 的证据。
+                // ★ v0.14.0：文本从"只能看"升级成内核记事本（kernel/notepad64.*：可编辑 + Ctrl+S 保存）。
+                // ★ 第二十四批：**默认改走 ring-3 记事本**（开关 EXP_TEXT_RING3，见文件上方那段注释）。
+                //   内核 notepad64 与只读预览 exp_open_preview 两条老路**原样保留**做回退：
+                //   ① 开关撤成 0 -> 直接走内核 notepad64（这就是单变量反向对照）；
+                //   ② 开关为 1 但真进程拉不起来（共享地址空间/UEFI 固件页表那套 proc64_isolate64()=0，
+                //      或 /bin/notepad.elf 不在卷上）-> 落到内核 notepad64，并留一行可 grep 的证据。
+#if EXP_TEXT_RING3
+                {
+                    const int tpid = exp_route_spawn64("text", "/bin/notepad.elf", full);
+                    if (tpid > 0) {
+                        // 既有打点**照旧**（tests/viewer64_test.py、tests/explorer64_test.py、
+                        // tests/fileops64_test.py、tests/fatread64_test.py、tests/ext4gui64_test.py
+                        // 全部按 `[UI] explorer preview name=<n> bytes=<b>` 这一行 grep）：
+                        // bytes = **目录项**里的字节数，不是应用自己读到的字节数 —— 别混。
+                        // 应用侧真读到了多少，看它自己的 `[NPAD] open path=… bytes=… ok=…` 那一行。
+                        dbg64_line_begin64();
+                        dbg64_str("[UI] explorer preview name=");
+                        dbg64_str(d->name);
+                        dbg64_str(" bytes=");
+                        dbg64_dec((uint64_t)d->size);
+                        dbg64_str(" by=ring3 exec=/bin/notepad.elf");
+                        dbg64_nl();
+                        dbg64_line_end64();
+                        exp_msg(gui64_tr("Opened in the text editor", "已用文本编辑器打开"));
+                        return;
+                    }
+                    dbg64_line_begin64();
+                    dbg64_str("[UI] explorer route fallback=notepad reason=ring3");
+                    dbg64_nl();
+                    dbg64_line_end64();
+                    // 落到下面的内核老路（**不能** return：否则文本文件彻底打不开）
+                }
+#endif
                 const int nid = notepad64_open64(full);
                 if (nid >= 0) {
                     // 既有打点**照旧**：tests/viewer64_test.py 与 tests/explorer64_test.py 按这一行计数

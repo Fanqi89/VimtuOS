@@ -28,6 +28,7 @@
 //   [NPAD] caret pos=%d line=%d col=%d
 //   [NPAD] click sx=%d sy=%d pos=%d
 //   [NPAD] save path=%s bytes=%d ok=%d reason=%s
+//   [NPAD] open path=%s bytes=%d ok=%d reason=%s        ← ★ 第二十四批（argv[1] 载入）
 //   [NPAD] msg kind=%d text=%s
 //   [NPAD] frame f=%d rc=%d
 //   [NPAD] exit reason=%s frames=%d keys=%d dirty=%d
@@ -122,6 +123,17 @@ static void np_scat(char* d, const char* s, int cap) {
     int n = np_slen(d);
     for (int i = 0; s && s[i] && n < cap - 1; i++) d[n++] = s[i];
     if (cap > 0) d[n] = 0;
+}
+/* 取路径的最后一段（文件名）。★ 第二十四批：标题栏与状态栏都要用（argv[1] 递进来的名字）。 */
+static void np_path_base(const char* p, char* out, int cap) {
+    if (!out || cap < 2) return;
+    out[0] = 0;
+    if (!p) return;
+    int last = 0;
+    for (int i = 0; p[i]; i++) if (p[i] == '/') last = i + 1;
+    int k = 0;
+    for (int i = last; p[i] && k < cap - 1; i++) out[k++] = p[i];
+    out[k] = 0;
 }
 static void np_sdec(char* d, int cap, int v) {
     char t[16]; int k = 0;
@@ -373,6 +385,12 @@ static int np_prefix_w(int start, int chars) {
 /* ================= 状态栏文字 ================= */
 static void np_status_text(char* out, int cap) {
     out[0] = 0;
+    if (g_named) {                    /* ★ 第二十四批：命名文档先报文件名（像素 + 串口都能对） */
+        char b[48];
+        np_path_base(g_path, b, (int)sizeof(b));
+        np_scat(out, b, cap);
+        np_scat(out, "  ", cap);
+    }
     np_scat(out, "行 ", cap);  np_sdec(out, cap, g_line_no);
     np_scat(out, " 列 ", cap); np_sdec(out, cap, g_col_no);
     np_scat(out, "  ", cap);   np_sdec(out, cap, g_len);
@@ -540,6 +558,55 @@ static void np_save(void) {
     }
     printf("[NPAD] save path=%s bytes=%d ok=%d reason=%s\n", path, wrote, ok, reason);
 }
+/* ================= 打开（ring-3：argv[1] 指定的文本文件） ================= */
+/* 为什么这么写：ring-3 没有 fs64_*，只能用自有 ABI 的只读 open(6)/read(7)/close(8)，
+   与 /bin/viewer 完全同一条（user/viewer/viewer.c:449 起）。**不向内核要任何新接口。** */
+/* 标题栏：命名文档显示「文件名 - 记事本」，未命名仍是「记事本」。
+   （标题会进 [DOCK64] ext-add title=…，是"路径真的递到了应用"的串口证据之一。） */
+static void np_title(char* out, int cap) {
+    if (!out || cap < 2) return;
+    out[0] = 0;
+    if (!g_named) { np_scat(out, "记事本", cap); return; }
+    char b[48];
+    np_path_base(g_path, b, (int)sizeof(b));
+    np_scat(out, b, cap);
+    np_scat(out, " - 记事本", cap);
+}
+/* 读进 g_buf（上限 NP_CAP = 256 KiB）。返回 0 = 读成功，-1 = 打不开/读出错。
+   ★ 打点契约（验收按这一行 grep，格式别改）：
+   [NPAD] open path=%s bytes=%d ok=%d reason=%s     reason ∈ none|trunc|open|io|nopath */
+static int np_open_path(const char* p) {
+    g_len = 0;
+    if (g_buf) g_buf[0] = 0;
+    if (!p || !p[0]) {
+        printf("[NPAD] open path=- bytes=0 ok=0 reason=nopath\n");
+        return -1;
+    }
+    const int fd = open(p, O_RDONLY);
+    if (fd < 0) {
+        printf("[NPAD] open path=%s bytes=0 ok=0 reason=open\n", p);
+        return -1;
+    }
+    const char* reason = "none";
+    int got = 0;
+    while (got < NP_CAP) {
+        const int rc = (int)read(fd, g_buf + got, (unsigned)(NP_CAP - got));
+        if (rc < 0) { reason = "io"; break; }
+        if (rc == 0) break;
+        got += rc;
+    }
+    (void)close(fd);
+    if (got >= NP_CAP) reason = "trunc";     /* 截断是**如实**报，不假装读完 */
+    g_len = got;
+    if (g_buf) g_buf[g_len] = 0;
+    np_scpy(g_path, p, (int)sizeof(g_path));
+    g_named = 1;
+    g_caret = 0; g_desired_col = -1; g_dirty = 0;
+    g_top = 0; g_follow = 1; g_map_dirty = 1; g_msg_kind = 0;
+    const int ok = (reason[0] == 'n' || reason[0] == 't') ? 1 : 0;
+    printf("[NPAD] open path=%s bytes=%d ok=%d reason=%s\n", p, g_len, ok, reason);
+    return ok ? 0 : -1;
+}
 static void np_new_doc(void) {
     g_len = 0; if (g_buf) g_buf[0] = 0;
     g_caret = 0; g_desired_col = -1; g_dirty = 0;
@@ -648,7 +715,7 @@ static void np_key(unsigned code, unsigned mods) {
     }
 }
 
-int main(void) {
+int main(int argc, char** argv) {
     /* 第一条 [NPAD] ver=1 等列宽量完、视口算完再打（见下方），这里不重复 */
 
     /* 文本缓冲走 mmap（运行时堆只有 4 KiB） */
@@ -656,6 +723,11 @@ int main(void) {
     if (!bv) { printf("[NPAD] FAILED mmap buf\n"); return 1; }
     g_buf = (char*)bv;
     g_buf[0] = 0;
+    /* ★ 第二十四批：argv[1] = 要打开的文本文件（资源管理器双击递进来的绝对路径）。
+       argc < 2 时行为与第二十一批**逐字一致**（空文档，Ctrl+S 落 NP_UNTITLED）。
+       为什么放在建 surface 之前：标题栏要用文件名（见下面的 np_title），
+       而 g_adv 还没量出来不影响读文件（读文件不碰折行）。 */
+    if (argc >= 2 && argv && argv[1] && argv[1][0]) (void)np_open_path(argv[1]);
 
     g_seat = wl_seat_get();
     g_surf = wl_surface_create(NP_W, NP_H, V64_WL_FORMAT_XRGB8888);
@@ -669,7 +741,9 @@ int main(void) {
         return 1;
     }
     g_px = (uint32_t*)va;
-    (void)wl_surface_set_decor(g_surf, V64_WL_DECOR_WINDOW, "记事本");
+    char ttl[80];
+    np_title(ttl, (int)sizeof(ttl));
+    (void)wl_surface_set_decor(g_surf, V64_WL_DECOR_WINDOW, ttl);
     (void)wl_surface_set_app(g_surf, "files");
     printf("[NPAD] map va=0x%x deco=%d w=%d h=%d\n", (unsigned)(unsigned long)va, NP_DECO, NP_W, NP_H);
 
@@ -695,7 +769,14 @@ int main(void) {
         int dirty = 0;
         for (int i = 0; i < n; i++) {
             const struct Wl64SeatEvent* e = &evs[i];
-            if (e->ev.type == V64_WL_EV_CLOSE && e->surf == (uint32_t)g_surf) {
+            /* ★ 第二十四批（真缺陷，本轮端到端抓到）：CLOSE 是**控制类事件**——按
+               kernel/wl64.cpp:1369 的 v0.14.1「B6」契约，控制类事件的 se.surf **恒为 0**
+               （只有 x/y 是几何量：CLOSE = 窗口位置、RESIZE = 新宽高），内核把窗口从屏上摘掉
+               之后才把 type=7 投给拥有者。所以这里**不能**再要求 `e->surf == g_surf`：
+               旧写法（第二十一批搬过来时的）实测后果是——点关闭按钮窗口消失了，但
+               `[NPAD] exit` 一行都没有、进程永远留在 dispatch 循环里（窗口与进程双泄漏）。
+               一条 type=7 的语义就是"你的窗口被关了"。 */
+            if (e->ev.type == V64_WL_EV_CLOSE) {
                 (void)wl_surface_destroy(g_surf);
                 printf("[NPAD] exit reason=close frames=%d keys=%d presses=%d dirty=%d\n",
                        f, keys, presses, g_dirty ? 1 : 0);
