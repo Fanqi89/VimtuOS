@@ -165,7 +165,10 @@ int theme64_hotkey64(uint8_t c, int ctrl, int shift);
 // ==================== ★ P2：开始菜单 / 四个二级弹窗 / 设备通知（需求原文数字，改前先读需求）====================
 // ---- 开始菜单（屏幕水平居中；底边 = Dock 顶边上方 10~12px；上圆角 24 / 下圆角 10；竖直长方形、偏正方形、较小）----
 #define THEME64_SM_W            400     // 宽（"较小"：约屏宽 1/3）
-#define THEME64_SM_H            420     // 高（竖直长方形、偏正方形一点）
+#define THEME64_SM_H            482     // 高（竖直长方形、偏正方形一点）★ 第二十六批：420 -> 482
+                                        //   （+62 = 一格 THEME64_SM_TILE_H，给 2x5=10 格腾出一行；
+                                        //    底边钉在 Dock 上方 11px，所以面板是**向上长**，
+                                        //    网格底到"用户/电源行"的余量保持原来那 64px 不变）
 #define THEME64_SM_R_TOP        24      // 上面直边大圆角
 #define THEME64_SM_R_BOTTOM     10      // 下面直边小圆角
 #define THEME64_SM_GAP_DOCK     11      // 底边 = Dock 顶边上方 10~12px
@@ -178,7 +181,7 @@ int theme64_hotkey64(uint8_t c, int ctrl, int shift);
 #define THEME64_SM_TILE_W       108     // 已固定应用网格单元宽
 #define THEME64_SM_TILE_H       62      // 单元高
 #define THEME64_SM_TILE_COLS    2       // 默认 2 列
-#define THEME64_SM_TILE_ROWS    4       // × 4 行
+#define THEME64_SM_TILE_ROWS    5       // × 5 行 ★ 第二十六批：4 -> 5（固定格 2x4=8 -> 2x5=10）
 #define THEME64_SM_TILE_ICON    30      // 网格图标
 #define THEME64_SM_SROW         28      // 搜索结果行高
 #define THEME64_SM_AVATAR       30      // 左下角圆形用户头像直径

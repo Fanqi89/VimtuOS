@@ -524,7 +524,7 @@ static uint32_t g_logged_gen = 0xFFFFFFFFu;  // 上次把"应用列表/固定网
 static uint32_t g_view_gen = 0xFFFFFFFFu;    // 上次同步的注册表 gen
 static int      g_list_top = 0;              // "全部应用"列表的滚动起点（行）
 
-// 固定网格 = 前 8 条（2 列 × 4 行）；不足 8 条时按实际条数
+// 固定网格 = 前 COLS×ROWS 条（**第二十六批：2 列 × 5 行 = 10 格**；原来是 2×4 = 8 格）；不足则按实际条数
 static int sm_pinned_n64() {
     const int want = THEME64_SM_TILE_COLS * THEME64_SM_TILE_ROWS;
     return g_view_n < want ? g_view_n : want;
@@ -538,7 +538,7 @@ static void sm_sync_apps64() {
     g_view_n = 0;
     const int n = app64_registry_count64();
     // ★ v0.5.4（用户点名"开始菜单里进不去浏览器/办公套件"）：排序改成**三档**。
-    //   固定网格只有 THEME64_SM_TILE_COLS x ROWS = 2x4 = **8 格**，而内置窗口就有 9 个 ——
+    //   固定网格只有 THEME64_SM_TILE_COLS x ROWS = 2x5 = **10 格**（第二十六批扩容前是 2x4 = 8 格），而内置窗口就有 9 个 ——
     //   以前只按"用户应用优先 / 其余按注册表顺序"，于是卷程序（/bin/store、/bin/edit、
     //   /bin/netd、/bin/browser、/bin/office）全排在 12 条内置之后，**固定格里永远看不到**，
     //   只能去"全部应用"列表滚动找（实测就是这个现象）。
@@ -574,7 +574,7 @@ static void sm_sync_apps64() {
         }
     }
     if (g_list_top > g_view_n) g_list_top = 0;
-    // ★ v0.5.4：把"固定网格里到底是哪几个"打出来（THEME64_SM_TILE_COLS x ROWS = 2x4 = 8 格）。
+    // ★ v0.5.4：把"固定网格里到底是哪几个"打出来（THEME64_SM_TILE_COLS x ROWS = 2x5 = 10 格）。
     //   验收脚本按这一行断言 /bin/browser、/bin/office 真的落在固定格里，而不是藏在
     //   "全部应用"列表要滚动才能看到 —— 这就是用户报的"开始菜单里进不去"。
     {
@@ -2002,6 +2002,9 @@ int startmenu64_handle_key64(uint8_t c) {
     //   所以既有脚本（desktop64 / fs_tree 的 open_terminal / usb64 / apic64：Win 键 + "1" 开终端）
     //   在新菜单上照旧可用；打点 [UI] menu activate idx=N 由这里补上（老打点的兼容同步点）。
     //   '9'/'0'（老菜单 = 重启/关机）**不再**绑定：避免误触发作电源动作，需要关机请用电源按钮菜单。
+    // ★ 第二十六批留痕：固定格从 2x4=8 扩到 2x5=10 之后，这条**老式数字快捷键仍然是 1..8**
+    //   （kDigitApp[8] 是固定 8 个内置窗口的兼容映射，**不是**"网格第 N 格"）。
+    //   第 9/10 格没有数字键 —— 这是**如实保留的旧行为**，本批不顺手扩（扩它=改用户可见键位，另立一批）。
     if (!g_query[0] && !g_pm_open && c >= '1' && c <= '8') {
         static const int kDigitApp[8] = { APP_ID_TERM, APP_ID_MYPC, APP_ID_MONITOR, APP_ID_CALC,
                                           APP_ID_MINES, APP_ID_SETTINGS, APP_ID_TMGR, APP_ID_ABOUT };
@@ -2070,8 +2073,9 @@ int startmenu64_selftest64() {
     if (THEME64_SM_R_TOP != 24 || THEME64_SM_R_BOTTOM != 10) fails |= 4;
     if (sm_y() < 0) fails |= 8;
     if (sm_x() < 0 || sm_x() + sm_w() > W) fails |= 16;
-    // 2) 固定网格 2 列 × 4 行，且不越出菜单/不压 Dock（网格内容 = 注册表前 8 条）
-    if (THEME64_SM_TILE_COLS != 2 || THEME64_SM_TILE_ROWS != 4) fails |= 32;
+    // 2) 固定网格 2 列 × 5 行（第二十六批：4 -> 5 行，8 -> 10 格），且不越出菜单/不压 Dock
+    //    ★ 这条自检就是"常量与代码同尺子"的门：格数常量一改，这里必须一起改，否则 mask=32 直接红。
+    if (THEME64_SM_TILE_COLS != 2 || THEME64_SM_TILE_ROWS != 5) fails |= 32;
     {
         int n = sm_pinned_n64();
         if (n > THEME64_SM_TILE_COLS * THEME64_SM_TILE_ROWS) n = THEME64_SM_TILE_COLS * THEME64_SM_TILE_ROWS;

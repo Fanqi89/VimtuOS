@@ -6,7 +6,8 @@
   1) 几何      [START64] geom：屏幕水平居中、底边 = Dock 顶边上方 10~12px、上圆角 24 / 下圆角 10、
                h/w = Token 值、不越屏；像素：菜单面板存在、**顶角 24 被切掉而底角 10 仍是面板色**
                （证明混合圆角）、菜单底边之下到 Dock 之间是壁纸（证明**不压 Dock**）。
-  2) 固定网格  [START64] grid cols=2 rows=4 n=8 + 8 条 tile 打点：两列四行、整体偏右、全在菜单内。
+  2) 固定网格  [START64] grid cols=2 rows=5 n=10 + 10 条 tile 打点：两列五行、整体偏右、全在菜单内；
+               第二十六批扩容：原 2x4=8 格 -> 2x5=10 格（见 main() 里"基准重立"那段注释）。
   3) 搜索框    [START64] search box：顶部偏右、小圆角、主题色亚克力；像素：框内有**白色"搜索"**字。
   4) 状态区    [START64] status icon net/sound/lang/notif：从左到右 网络→声音→中/英→通知；
                网络在 QEMU 里是有线（kind=ethernet，wired=1 wireless=0）。
@@ -402,10 +403,14 @@ def main():
         got_win = vm.wait_log("[START64] open why=win-key", 8, since=n_win)
         check("★ 缺陷 1：Win 键打开**新**开始菜单（[START64] open why=win-key）", got_win,
               (re.search(r"\[START64\] open why=[^\r\n]*", vm.log()[n_win:]) or [""])[0])
-        # 新菜单几何就在 open 行里（x/y/w/h）：居中偏方 400x420（旧菜单是左侧 240x308 的条目表）
+        # 新菜单几何就在 open 行里（x/y/w/h）：居中、400 宽。
+        # ★ 第二十六批「基准重立」：高从 420 -> **482**（固定格 2x4=8 -> 2x5=10，面板向上长 62px）。
+        #   `[START64] open why=win-key x= y= w= h=` 这一行打的就是 Token 真值
+        #   （kernel/theme64.h 的 THEME64_SM_W/H），扩容后 h=482 —— 旧断言的 420 不可能再出现。
+        #   强度不减：仍然钉死 w=400、h=482、水平居中（中心 ±1）、且不是左边那条旧菜单。
         ow = re.search(r"\[START64\] open why=win-key x=(\d+) y=(\d+) w=(\d+) h=(\d+)", vm.log()[n_win:])
-        check("★ 缺陷 1：Win 键开的是**新**菜单几何（w=400 h=420 且水平居中，不是旧菜单 240 宽左侧条）",
-              ow is not None and int(ow.group(3)) == 400 and int(ow.group(4)) == 420 and
+        check("★ 缺陷 1：Win 键开的是**新**菜单几何（w=400 h=482 且水平居中，不是旧菜单 240 宽左侧条）",
+              ow is not None and int(ow.group(3)) == 400 and int(ow.group(4)) == 482 and
               abs(int(ow.group(1)) + int(ow.group(3)) // 2 - 640) <= 1 and int(ow.group(1)) > 4,
               ow.group(0) if ow else "（无 open 行）")
         # 旧开始菜单是**左侧竖条条目表**：x=4..244、宽 240、高 10*30+8=308、底边贴老 32px 任务栏上沿。
@@ -471,7 +476,9 @@ def main():
         check("底边 = Dock 顶边上方 10~12px（gap=%d）" % ggap, 10 <= ggap <= 12)
         check("bottom + gap == dock_top", gb + ggap == gd, "bottom=%d dock_top=%d" % (gb, gd))
         check("上圆角 24 / 下圆角 10", (rt, rb) == (24, 10), "r_top=%d r_bottom=%d" % (rt, rb))
-        check("竖直长方形、偏正方形、整体较小（w,h = Token）", (gw, gh) == (400, 420), "%dx%d" % (gw, gh))
+        # ★ 第二十六批「基准重立」：h 420 -> 482（固定格多一行，面板向上长 62px；见 theme64.h）。
+        #   强度不减：仍然把 w/h 两个数都钉死在 Token 真值上（400 / 482）。
+        check("竖直长方形、偏正方形、整体较小（w,h = Token）", (gw, gh) == (400, 482), "%dx%d" % (gw, gh))
         check("不越屏 / 不压 Dock（y>=0 且 bottom < dock_top）", gy >= 0 and gb < gd)
         time.sleep(1.0)
         shot = os.path.join(tmp, "menu.ppm")
@@ -519,21 +526,31 @@ def main():
               gb + 5 < gd and dist(below_after, body) > 15 and sum(below_after) < sum(body),
               "below=%s body=%s (bottom=%d dock_top=%d)" % (below_after, body, gb, gd))
 
-        # ---------- 3) 固定网格 2 列 × 4 行 ----------
-        print("=== 3) 已固定应用网格：2 列 × 4 行、偏右 ===")
+        # ---------- 3) 固定网格 2 列 × 5 行（第二十六批扩容：2x4=8 -> 2x5=10）----------
+        print("=== 3) 已固定应用网格：2 列 × 5 行、偏右 ===")
         grid = re.search(r"\[START64\] grid cols=(\d+) rows=(\d+) n=(\d+) tile=(\d+)x(\d+) x=(\d+) y=(\d+)", log)
-        # ★ v0.5.5 判据对齐：v0.5.4 起固定格前 5 个是**卷程序**（/bin/store、/bin/edit、/bin/netd、
-        #   /bin/browser、/bin/office），它们的 `app=` 打的是 **-1**（"不是内置窗口"）。
-        #   原正则只收 `\d+`，于是这 5 行**匹配不上**、tiles 只剩 3 条 -> "8 条 tile 几何打点"误报红。
-        #   修法 = 允许负号（断言强度不变：仍然要求 8 条 + 两列四行 + 全在菜单内）。
+        # ★ v0.5.5 判据对齐：v0.5.4 起固定格前几条是**卷程序**（/bin/edit、/bin/netd…），
+        #   它们的 `app=` 打的是 **-1**（"不是内置窗口"）。原正则只收 `\d+`，于是这些行
+        #   **匹配不上**、tiles 少几条 -> "N 条 tile 几何打点"误报红。修法 = 允许负号。
         #   ★ 另一处真缺陷（同一条断言）：`en=([^x]+?)` 不允许字母 x —— "Text Editor" 里就有 x，
-        #     于是 idx=1 永远匹配不上（8 条里只认出 7 条）。改成 `en=(.+?) x=\d+`，强度不变。
+        #     于是那一行永远匹配不上。改成 `en=(.+?) x=\d+`，强度不变。
+        #
+        # ★★ 第二十六批「基准重立」（一句话交代清楚，别当成产品退化）：
+        #   本批把固定格从 2 列 × 4 行 = 8 格扩到 **2 列 × 5 行 = 10 格**
+        #   （kernel/theme64.h 的 THEME64_SM_TILE_ROWS 4->5、THEME64_SM_H 420->482，
+        #    自检常量 kernel/startmenu64.cpp 的 mask=32 同步改成 ROWS==5）。
+        #   于是 `[START64] grid cols=2 rows=4 n=8` 这一行**不可能**再出现 —— 旧断言过期，
+        #   不是产品退化（扩容本身就是为了不再让固定格被占满，见交接单）。
+        #   新基准**强度不减**：仍然逐值钉死 cols/rows/n 三个数（2 / 5 / 10），
+        #   并且 tile 几何打点条数仍然要求 == n（10 条，与格数一一对应）。
         tiles = re.findall(r"\[START64\] tile idx=(\d+) app=(-?\d+) name=(\S+) en=(.+?) x=(\d+) y=(\d+) w=(\d+) h=(\d+)", log)
-        check("[START64] grid 打点（cols=2 rows=4 n=8）",
-              grid is not None and grid.group(1) == "2" and grid.group(2) == "4" and grid.group(3) == "8",
+        check("[START64] grid 打点（cols=2 rows=5 n=10）",
+              grid is not None and grid.group(1) == "2" and grid.group(2) == "5" and grid.group(3) == "10",
               grid.group(0) if grid else "（无）")
-        check("8 条 tile 几何打点", len(tiles) >= 8, "%d 条" % len(tiles))
-        if len(tiles) >= 8:
+        check("10 条 tile 几何打点（与 cols×rows 一致）",
+              len(tiles) >= 10 and (grid is None or int(grid.group(1)) * int(grid.group(2)) == int(grid.group(3))),
+              "%d 条" % len(tiles))
+        if len(tiles) >= 10:
             t0, t1, t2 = tiles[0], tiles[1], tiles[2]
             check("同行的 tile 0/1 同一 y、不同 x（列）",
                   t0[5] == t1[5] and int(t1[4]) > int(t0[4]), "y %s/%s x %s/%s" % (t0[5], t1[5], t0[4], t1[4]))
