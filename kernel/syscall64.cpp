@@ -264,6 +264,14 @@ int64_t netraw64_rx64(uint64_t, uint64_t)   __attribute__((weak));
 int64_t netraw64_mac64(uint64_t)            __attribute__((weak));
 int64_t netraw64_link64()                   __attribute__((weak));
 
+// ★ 本批：回收站虚拟项通道（自有 ABI 54）—— 落点在 kernel/desktopops64.cpp（**只进系统内核**：
+//   build64.sh 的 SRCS_DESKTOP 与 kernel64_os.elf 的显式清单里；安装介质内核不链它）-> weak + 判空，
+//   与 wl64_* 同一套纪律（写成强引用会让安装介质内核链接失败）。
+int desktopops64_vrecycle_count64()          __attribute__((weak));
+int desktopops64_vrecycle_kinds64(int*, int) __attribute__((weak));
+int desktopops64_vrecycle_restore64(int)     __attribute__((weak));
+int desktopops64_vrecycle_delete64(int)      __attribute__((weak));
+
 // task64.cpp 提供（安装程序内核不链接它 -> weak 引用后按"没有调度器"处理）
 extern "C" void     task_sleep_ms64(uint32_t ms) __attribute__((weak));
 extern "C" uint32_t task_current_id_64() __attribute__((weak));
@@ -3589,6 +3597,74 @@ static int64_t sc64_dir_close64(uint64_t fd_va) {
 
 
 
+// ==================== ★ 本批：回收站虚拟项 ABI（自有 int 0x80 号 54 recycle_virt）====================
+// 语义 / 错误码 / 打点唯一说明：kernel/syscall64.h 的「回收站虚拟项 ABI（54）」段。
+// 只做校验 + 转发：三个动作全转给 kernel/desktopops64.cpp 里与窗口行点击**同一份**代码
+//   （rec_virt_restore_index / rec_virt_delete_index / set_cache_sync）—— 不新增回收站策略。
+// ★ 单变量反向对照开关（scratch/rvirt_line.py off|on 只改下面这一行）：
+//   1 = 通道在；0 = 通道撤掉（case 54 直接 -ENOSYS + [SYSCALL] deny，其余一行不动）。
+#define RVIRT64_CHANNEL 1
+static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3) {
+    // 安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> 如实 -ENOSYS（不假装成功）
+    if (!desktopops64_vrecycle_kinds64 || !desktopops64_vrecycle_restore64 ||
+        !desktopops64_vrecycle_delete64 || !desktopops64_vrecycle_count64) {
+        syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+        return -LX64_ENOSYS;
+    }
+    if (op == RVIRT64_OP_LIST64) {                       // list(out_va, cap)
+        const uint32_t cap = (uint32_t)a3;
+        if (cap == 0 || cap > RVIRT64_LIST_MAX64) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, cap);
+            return -LX64_EINVAL;
+        }
+        if (!user64_range_ok64(a2, cap)) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_EFAULT;
+        }
+        int kinds[RVIRT64_LIST_MAX64];
+        int n = desktopops64_vrecycle_kinds64(kinds, (int)RVIRT64_LIST_MAX64);
+        if (n < 0) n = 0;
+        if (n > (int)RVIRT64_LIST_MAX64) n = (int)RVIRT64_LIST_MAX64;
+        const int w = (n < (int)cap) ? n : (int)cap;
+        uint8_t outb[RVIRT64_LIST_MAX64];
+        for (int i = 0; i < w; i++) outb[i] = (uint8_t)(kinds[i] & 0x7F);
+        if (w > 0) lx64_copy_to_user64(a2, outb, (uint64_t)w);
+        dbg64_line_begin64();
+        dbg64_str("[RV64] list n=");
+        dbg64_dec((uint64_t)n);
+        dbg64_str(" cap=");
+        dbg64_dec((uint64_t)cap);
+        dbg64_str(" kinds=");
+        if (w <= 0) dbg64_str("-");
+        for (int i = 0; i < w; i++) {
+            if (i) dbg64_str(",");
+            dbg64_dec((uint64_t)(uint32_t)outb[i]);
+        }
+        dbg64_nl();
+        dbg64_line_end64();
+        return (int64_t)n;
+    }
+    if (op == RVIRT64_OP_RESTORE64 || op == RVIRT64_OP_DELETE64) {
+        const int kind = (int)a2;
+        if (kind < 0 || kind > 7) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_EINVAL;
+        }
+        const int rc = (op == RVIRT64_OP_RESTORE64)
+                           ? desktopops64_vrecycle_restore64(kind)
+                           : desktopops64_vrecycle_delete64(kind);
+        dbg64_line_begin64();
+        dbg64_str(op == RVIRT64_OP_RESTORE64 ? "[RV64] restore kind=" : "[RV64] delete kind=");
+        dbg64_dec((uint64_t)(uint32_t)kind);
+        dbg64_str(" rc=");
+        if (rc == 0) dbg64_str("0"); else dbg64_str("-2");
+        dbg64_nl();
+        dbg64_line_end64();
+        return (rc == 0) ? 0 : -LX64_ENOENT;
+    }
+    syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+    return -LX64_EINVAL;
+}
 // ---- Linux 号段分发 ----
 // 返回：>= 0 正常返回；< 0 = -errno。exit/execve 走特例：
 //   exit   -> 改写帧把控制权交回内核（入口看 g_syscall64_exit_to_kernel64）
@@ -4427,6 +4503,15 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
         ret = sc64_net_raw64(a1, a2, a3);
         break;
 
+
+    // ★ 本批：回收站虚拟项 ABI（自有 int 0x80 号 54 recycle_virt；op=0 list / 1 restore / 2 delete）。
+    //   语义 / 错误码 / 打点唯一说明 = kernel/syscall64.h 的「回收站虚拟项 ABI（54）」段；
+    //   落点是 kernel/desktopops64.cpp 里与回收站窗口行点击**同一份**代码（不新增策略）。
+    //   本号**不是 enosys 号**：安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> -ENOSYS + deny。
+    case 54:                                                    // recycle_virt(op, arg1, arg2)
+        if (!RVIRT64_CHANNEL) { syscall64_deny64(nr, a1); ret = -LX64_ENOSYS; break; }
+        ret = sc64_recycle_virt64(a1, a2, a3);
+        break;
     default:
         ret = -1;
         break;

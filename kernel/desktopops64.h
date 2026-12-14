@@ -100,6 +100,13 @@ int  desktopops64_recycle_count64();
 int  desktopops64_recycle_add64(int icon_idx);           // 桌面项 -> 回收站（1 = 成功）
 void desktopops64_recycle_open64();                      // 打开回收站窗口（无则建）
 void desktopops64_recycle_reset64();                     // 会话重置（关窗清状态）
+// ★ 本批（回收站虚拟项 ring-3 通道，自有 ABI 54）：只读快照 + 两个动作，与窗口行点击**同一条代码**。
+//   kinds = 回收站里虚拟桌面项的 kind（0..7）；kinds64 返回写入条数（<= max）。
+//   restore/delete 返回 0 = 成功；-2 = 回收站里没有这个 kind（ENOENT）。
+int  desktopops64_vrecycle_count64();
+int  desktopops64_vrecycle_kinds64(int* out, int max);
+int  desktopops64_vrecycle_restore64(int kind);
+int  desktopops64_vrecycle_delete64(int kind);
 // ★ v0.11.1：按路径打开资源管理器（文件快捷方式双击/右键"打开"走这里；实现在 explorer64.cpp）
 // 按路径 + 卷字母打开资源管理器（文件快捷方式双击/右键"打开"走这里；实现在 explorer64.cpp）
 void explorer64_open_path64(const char* path, char letter);

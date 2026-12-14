@@ -1545,33 +1545,40 @@ static const char* rec_row_tag(int i) {
     return g_trow[k].orig[0] ? g_trow[k].orig : TRASH64_DIR;
 }
 
+// ★ 本批（回收站虚拟项 ring-3 通道）：虚拟行的「还原」原子动作。
+//   窗口行点击 rec_restore 与 desktopops64_vrecycle_restore64（自有 ABI 54）**共用这一份**，
+//   语义与打点与开通道之前逐字相同（通道开关不改这条路径）。
+static void rec_virt_restore_index(int i) {
+    // 虚拟项：回到桌面 = 写回 ui.desktop.icons（本来就没有文件）
+    const int kind = g_recycle[i];
+    for (int k = i; k + 1 < g_rec_n; k++) g_recycle[k] = g_recycle[k + 1];
+    g_rec_n--;
+    if (g_n < DESKOPS_MAX_ITEMS) {
+        DeskItem it{};
+        it.kind = kind;
+        item_default_pos(kind, &it.x, &it.y);
+        g_items[g_n++] = it;
+    }
+    g_rec_confirm = -1;
+    set_cache_sync();
+    dbg64_line_begin64();
+    dbg64_str("[RECYCLE64] restore kind=");
+    dbg64_dec((uint64_t)kind);
+    dbg64_str(" name=");
+    dbg64_str(item_name(kind));
+    dbg64_str(" n=");
+    dbg64_dec((uint64_t)g_rec_n);
+    dbg64_str(" desktop=");
+    dbg64_dec((uint64_t)g_n);
+    dbg64_nl();
+    dbg64_line_end64();
+    gui64_invalidate();
+}
+
 static void rec_restore(int i) {
     if (i < 0 || i >= rec_total()) return;
     if (i < g_rec_n) {
-        // 虚拟项：回到桌面 = 写回 ui.desktop.icons（本来就没有文件）
-        const int kind = g_recycle[i];
-        for (int k = i; k + 1 < g_rec_n; k++) g_recycle[k] = g_recycle[k + 1];
-        g_rec_n--;
-        if (g_n < DESKOPS_MAX_ITEMS) {
-            DeskItem it{};
-            it.kind = kind;
-            item_default_pos(kind, &it.x, &it.y);
-            g_items[g_n++] = it;
-        }
-        g_rec_confirm = -1;
-        set_cache_sync();
-        dbg64_line_begin64();
-        dbg64_str("[RECYCLE64] restore kind=");
-        dbg64_dec((uint64_t)kind);
-        dbg64_str(" name=");
-        dbg64_str(item_name(kind));
-        dbg64_str(" n=");
-        dbg64_dec((uint64_t)g_rec_n);
-        dbg64_str(" desktop=");
-        dbg64_dec((uint64_t)g_n);
-        dbg64_nl();
-        dbg64_line_end64();
-        gui64_invalidate();
+        rec_virt_restore_index(i);
         return;
     }
     // 真实条目：从 /Recycle 搬回**原路径**（trash64_restore64 不覆盖；目标已存在 -> why=exists）
@@ -1608,27 +1615,34 @@ static void rec_restore(int i) {
     gui64_invalidate();
 }
 
+// ★ 本批（回收站虚拟项 ring-3 通道）：虚拟行的「永久删除」原子动作。
+//   窗口行点击 rec_delete 与 desktopops64_vrecycle_delete64（自有 ABI 54）**共用这一份**，
+//   语义与打点与开通道之前逐字相同（通道开关不改这条路径）。
+static void rec_virt_delete_index(int i) {
+    // 虚拟项：删的就是桌面集合里那一位（没有文件可删）
+    const int kind = g_recycle[i];
+    for (int k = i; k + 1 < g_rec_n; k++) g_recycle[k] = g_recycle[k + 1];
+    g_rec_n--;
+    g_rec_confirm = -1;
+    if (g_rec_sel >= rec_total()) g_rec_sel = rec_total() - 1;
+    set_cache_sync();
+    dbg64_line_begin64();
+    dbg64_str("[RECYCLE64] delete done kind=");
+    dbg64_dec((uint64_t)kind);
+    dbg64_str(" name=");
+    dbg64_str(item_name(kind));
+    dbg64_str(" n=");
+    dbg64_dec((uint64_t)g_rec_n);
+    dbg64_str(" permanent=1");
+    dbg64_nl();
+    dbg64_line_end64();
+    gui64_invalidate();
+}
+
 static void rec_delete(int i) {
     if (i < 0 || i >= rec_total()) return;
     if (i < g_rec_n) {
-        // 虚拟项：删的就是桌面集合里那一位（没有文件可删）
-        const int kind = g_recycle[i];
-        for (int k = i; k + 1 < g_rec_n; k++) g_recycle[k] = g_recycle[k + 1];
-        g_rec_n--;
-        g_rec_confirm = -1;
-        if (g_rec_sel >= rec_total()) g_rec_sel = rec_total() - 1;
-        set_cache_sync();
-        dbg64_line_begin64();
-        dbg64_str("[RECYCLE64] delete done kind=");
-        dbg64_dec((uint64_t)kind);
-        dbg64_str(" name=");
-        dbg64_str(item_name(kind));
-        dbg64_str(" n=");
-        dbg64_dec((uint64_t)g_rec_n);
-        dbg64_str(" permanent=1");
-        dbg64_nl();
-        dbg64_line_end64();
-        gui64_invalidate();
+        rec_virt_delete_index(i);
         return;
     }
     // 真实条目：**永久删除**（trash64_purge64：有界递归，超界如实 why=budget 并保留未删部分）
@@ -1688,6 +1702,33 @@ static void rec_empty(void) {
     gui64_invalidate();
 }
 
+
+// ==================== ★ 本批：回收站虚拟项的 ring-3 通道（自有 ABI 54 的三个薄接口）====================
+// 为什么在这里导出：g_recycle[] / g_rec_n / g_items[] / set_cache_sync 全是本文件的 static 状态，
+//   ring-3 通道（kernel/syscall64.cpp 的 case 54）只能转发进来 —— 与窗口行点击走**同一份**代码。
+// 边界（如实）：只管虚拟项（kind 0..7，桌面集合里的那几位）；/Recycle 里的真实条目不在本批范围。
+int desktopops64_vrecycle_count64() { return g_rec_n; }
+
+int desktopops64_vrecycle_kinds64(int* out, int max) {
+    if (!out || max <= 0) return 0;
+    int n = 0;
+    for (int i = 0; i < g_rec_n && n < max; i++) out[n++] = g_recycle[i];
+    return n;
+}
+
+int desktopops64_vrecycle_restore64(int kind) {
+    for (int i = 0; i < g_rec_n; i++) {
+        if (g_recycle[i] == kind) { rec_virt_restore_index(i); return 0; }
+    }
+    return -2;              // -ENOENT：回收站里没有这个 kind
+}
+
+int desktopops64_vrecycle_delete64(int kind) {
+    for (int i = 0; i < g_rec_n; i++) {
+        if (g_recycle[i] == kind) { rec_virt_delete_index(i); return 0; }
+    }
+    return -2;              // -ENOENT
+}
 // ---- 回收站窗口几何/绘制 ----
 #define REC_ROW_H  26
 static void rec_btn_rect(const Window* w, int idx, int* x, int* y, int* bw, int* bh) {

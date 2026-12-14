@@ -341,6 +341,45 @@ static const uint64_t NETRAW64_TX_MIN64   = 14;    // 以太网头
 static const uint64_t NETRAW64_MTU64      = 1514;  // 不含 FCS 的最大帧
 static const uint64_t NETRAW64_RX_MIN64   = 14;
 static const uint64_t NETRAW64_RX_MAX64   = 2048;  // e1000 单个 RX 缓冲
+// ==================== ★ 本批：回收站虚拟项 ABI（自有 int 0x80 号 54 recycle_virt）====================
+// 目标：让 ring-3 能「看到并写回」回收站里的**虚拟桌面项**（桌面图标 kind 0..7 被拖进回收站 /
+//   右键删除 -> kernel/desktopops64.cpp 的 g_recycle[]，持久化在 config key ui.desktop.icons
+//   的 "|" 之后那半串）。此前只有内核回收站窗口（desktopops64_recycle_open64）能读/还原它们。
+// 为什么不走 /proc：/proc 合成层**只认固定名字**（syscall64.cpp 的 if-chain）、单文件 512 B、
+//   **只读**（没有 write 路径）—— 而这里既要读（列虚拟项）也要写（还原/删除）。
+//   所以走一个自有 ABI 号（与 50/51/52 dir_* 同风格）。
+// 只做校验 + 转发：三个动作全部转发给 kernel/desktopops64.cpp 里与窗口行点击**同一份**代码
+//   （rec_virt_restore_index / rec_virt_delete_index / set_cache_sync）—— 不新增回收站策略。
+// 落盘：写回走 set_cache_sync() -> cfg64_set_desktop_icons64() -> store64 内存 KV + mark_change()；
+//   磁盘落盘由 GUI 循环 config64_tick64()（3s 后 autosave）或关机 config64_flush64 完成 —— 与本批之前一致。
+//
+// 号位：54。参数 rdi = op，rsi = a2，rdx = a3。
+//   op=0 list(out_va, cap)     out_va = 用户字节缓冲；cap = 缓冲字节数（1..RVIRT64_LIST_MAX64）
+//        -> >= 0 : 虚拟项**总条数** n（写进缓冲的是前 min(n, cap) 字节，每字节 = kind 0..7，按回收站行序）
+//        -> -EINVAL : cap == 0 或 cap > RVIRT64_LIST_MAX64
+//        -> -EFAULT : 缓冲不在用户可写范围
+//   op=1 restore(kind)         kind = 0..7
+//        -> 0 = 已还原（该行从回收站移回桌面集合；位置走 item_default_pos；桌面满 16 时如实丢弃仍落盘）
+//        -> -ENOENT : 回收站里没有这个 kind
+//        -> -EINVAL : kind 越界（<0 或 >7）
+//   op=2 delete(kind)          kind = 0..7
+//        -> 0 = 已永久移除该虚拟项（没有文件可删）
+//        -> -ENOENT / -EINVAL 同上
+//   其它 op -> -EINVAL
+// ★ 安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> 返回 -ENOSYS 并打 [SYSCALL] deny（不假装成功）。
+// ★ 单变量反向对照开关（scratch/rvirt_line.py off|on，只改 syscall64.cpp 的 RVIRT64_CHANNEL 那一行）：
+//   0 = 通道撤掉 -> case 54 直接 -ENOSYS（-38）+ [SYSCALL] deny nr=54（复现"看不到也还原不了虚拟行"）。
+// 打点（自动验收 tests/recycle_virt_ev.py grep，格式勿改）：
+//   [RV64] list n=<n> cap=<cap> kinds=<k0,k1,...|->     （n = 总条数；kinds 是前 min(n,cap) 个）
+//   [RV64] restore kind=<k> rc=<0|-2>
+//   [RV64] delete kind=<k> rc=<0|-2>
+//   被拒：syscall64_deny64 -> [SYSCALL] deny nr=54 arg=<hex>
+//   （成功路径还会带上 desktopops64 既有的 [RECYCLE64] restore/delete … 与 [STORE64] set 行）
+static const uint64_t SYSCALL64_RVIRT_NR64 = 54;
+static const uint64_t RVIRT64_OP_LIST64    = 0;
+static const uint64_t RVIRT64_OP_RESTORE64 = 1;
+static const uint64_t RVIRT64_OP_DELETE64  = 2;
+static const uint32_t RVIRT64_LIST_MAX64   = 32;   // list 的 cap 上限（虚拟回收站本身最多 8 条）
 // ==================== ★ v0.12.14：自有 ABI 34 = text_raster64(req) ====================
 // 为什么要这个号（用户实测缺陷）：/bin/browser 的字形来源是构建期预烘的 ASCII 4-bit 字模
 //   （user/wm/wm_ttf.h），非 ASCII 一律画短横 -> **中文网页整页都是横线**。
