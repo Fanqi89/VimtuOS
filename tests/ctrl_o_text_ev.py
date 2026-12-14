@@ -33,14 +33,15 @@ Ctrl+O 面板的应用清单**取不到「记事本」这一项**，见下面「
      kernel/input.cpp:219 `else if (sc == 0x50) kbd_push(NAV_DOWN);   // 下方向`
      （E0 50 = 下方向键的扫描码集 1 码）。**QEMU 侧对应 `sendkey down`**，
      本夹具走 `mon.key("down")`（仓库里所有方向键驱动都是这个口径，见 tests/dock64_test.py:338 等）。
-  4. ★ 面板清单的来源是 **session64 的应用表**（explorer64.cpp:2453-2458，`for id = 1 … SESS64_APPS_MAX`），
-     名字取自 session64.cpp:22-30 那 9 条**英文标识**：
-     calculator / minesweeper / terminal / taskmgr / settings / monitor / mypc / about / recycle。
-     而 `SESS64_APPS_MAX = 9`（session64.h:30），`APP_ID_NOTEPAD = 10`（gui64.h:41）——
-     **`session64_app_ok64(10)` 恒为假，循环也到不了 10**，所以这条清单里不会出现
-     "记事本"/"Notepad"。判据 H1b 把这件事显式标红；H2..H6 仍用内核**文档化的默认选中项**
-     （`g_ow_sel = 0`，explorer64.cpp:2459 —— 不是猜的）继续取证，并如实打印
-     `sel_source=kernel-default(g_ow_sel=0, explorer64.cpp:2459)`。整体结果仍然是 FAIL。
+  4. ★ 面板清单的来源是 **session64 的应用表**（explorer64.cpp 的 `exp_openwith_begin`，
+     `for id = 1 … SESS64_APP_ID_MAX`），名字取自 session64.cpp 的 `kApps[]`。
+     **第二十七批已修**（第二十五批时这里是缺口）：`kApps[]` 补了 `notepad` 一条（共 10 条），
+     `SESS64_APPS_MAX` / `SESS64_APP_ID_MAX` = 10（session64.h:30），
+     面板数组 `EXP_OW_LIST_MAX` = 10（explorer64.cpp:2406）。
+     ⇒ 现在面板里**能**挑到「记事本」（label = `notepad`，id = 10）。
+     选它之后仍走"按文件 kind"的文本分支（见下面第 5 条），所以 H2..H6 的判据不受影响。
+     **反向对照**（只撤 `kApps[]` 那一条 + 重建）：预期 **H1b 红、H2..H6 仍绿** ——
+     即"面板挑不到记事本，但文本分支照样走得通"。
   5. 提交后的文本分支（explorer64.cpp:2554-2575）**按文件 kind 分支、不看选中的应用 id**：
      `g_ow_kind == VFS64_KIND_TEXT` 就 spawn /bin/notepad.elf，然后打
      `[UI] explorer openwith run … rc=0 (ring3: /bin/notepad.elf)` + `openwith close why=notepad`。
@@ -281,19 +282,23 @@ def main():
               ow_head is not None and len(ow_list) == apps_n,
               "lines=%d" % len(ow_list))
 
-        # ★ 已知缺口（第二十五批现场核实，**本批不修**：属枢纽，用户明令"枢纽不顺手扩"）：
-        #   Ctrl+O 的面板清单来自 session64 的 kApps[]（kernel/session64.cpp，9 条：
-        #   calculator/minesweeper/terminal/taskmgr/settings/monitor/mypc/about/recycle），
-        #   而 `SESS64_APPS_MAX = 9`（session64.h:30）< `APP_ID_NOTEPAD = 10`（gui64.h:41）
-        #   ⇒ **面板里根本不会出现「记事本」**。这不影响功能（exp_openwith_commit 的文本分支
-        #   按文件 kind 走，不看 app id，见 explorer64.cpp:2554-2575），但用户确实挑不到记事本。
-        #   处理：**不设成 PASS 判据**（那不是本步要证的东西，也不许把一个缺陷烤成绿），
-        #   改成一进一出行式如实打印 + 写进交接单 §2 的未收口项。
+        # ★★ 第二十七批：**这条从"已知缺口打印"升级成真判据**。
+        #   第二十五批现场核实过：面板清单来自 session64 的 kApps[]（9 条），而
+        #   `SESS64_APPS_MAX = 9`（session64.h:30）< `APP_ID_NOTEPAD = 10`（gui64.h:41），
+        #   所以面板里**根本不会出现「记事本」**、用户挑不到。那一批只如实打印、不设 PASS 判据
+        #   （不许把缺陷烤成绿）。第二十七批已修：kApps[] 补了 `notepad` 一条、
+        #   `SESS64_APPS_MAX`/`SESS64_APP_ID_MAX` 都是 10、面板数组 `EXP_OW_LIST_MAX` 也 10。
+        #   现在这条**必须自己成立**：
+        #     · 找不到 = 红（**不是**无条件 PASS）；
+        #     · **不许**借 H2..H5（"真把文件打开了"）抵扣 —— 那几条即使面板缺项也会绿，
+        #       因为它们走的是"按文件 kind"的文本分支，不看 app id。
+        #   反向对照（撤 kApps 那一条重建）预期就是**这一条红、H2..H5 仍绿**。
         hit = [t for t in ow_list if NP_LABEL_RE.search(t[2])]
         info["panel_has_notepad"] = bool(hit)
-        print("  [已知缺口] Ctrl+O 面板 apps=%d 里%s「记事本」（SESS64_APPS_MAX=9 < "
-              "APP_ID_NOTEPAD=10，本批未修；labels=%s）"
-              % (apps_n, "有" if hit else "没有", [t[2] for t in ow_list]))
+        check("H1b 面板里能选到「记事本」（label 含 记事本 / Notepad）", bool(hit),
+              ("idx=%d id=%d name=%s" % hit[0]) if hit
+              else ("面板里没有记事本条目（labels=%s；若本机是撤掉 kApps 那条的对照镜像，"
+                    "这条本来就该红）" % [t[2] for t in ow_list]))
 
         if hit:
             sel = hit[0]

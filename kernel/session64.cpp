@@ -28,6 +28,15 @@ static const Sess64App kApps[] = {
     { APP_ID_MYPC,     "mypc",        app_mypc_open64,     nullptr              },
     { APP_ID_ABOUT,    "about",       app_about_open64,    nullptr              },
     { APP_ID_RECYCLE,  "recycle",     app_recycle_open64,  nullptr              },
+    // ★ 第二十七批：只是**登记**（open/reset 都给 nullptr）——
+    //   记事本第二十一批已搬到 ring-3 `/bin/notepad.elf`，内核里**没有** `app_notepad_open64`
+    //   （gui64 那套 `app_*_open64` 是内置窗口的开启函数）；`notepad64_open64(path)` 还要路径参数，
+    //   签名也与 `void(*)()` 不匹配。所以：
+    //     · open  = nullptr ⇒ 会话恢复(PERSIST)时**不会**替它开窗（开记事本走卷/注册表那条路）；
+    //     · reset = nullptr ⇒ 没有内核侧状态可清（`reset_one` 已判空，`restore64` 也判空）。
+    //   它在打开方式面板里的作用就是"列出来、能被选中"，真正的启动由 exp_openwith_commit
+    //   按**文件 kind** 走 `exp_route_spawn64("text", "/bin/notepad.elf", …)`（不看 app id）。
+    { APP_ID_NOTEPAD,  "notepad",     nullptr,              nullptr              },
 };
 #define SESS64_APP_N ((int)(sizeof(kApps) / sizeof(kApps[0])))
 

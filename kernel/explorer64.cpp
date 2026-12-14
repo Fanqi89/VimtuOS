@@ -2403,7 +2403,11 @@ static void exp_ctx_activate(int k) {              // 菜单项动作（k = 下�
 //   （4）其它二进制 -> 如实"打开失败：没有能打开此类型的应用"。
 // 绝不静默失败、绝不 PANIC：每一步都有 [UI] explorer openwith … 打点 + 面板里的一行红字。
 // 视觉（Token）：gfx64_shadow64 双层阴影 + gfx64_fill_round64 半透明面板（THEME64_A_POP）+ 圆角描边。
-#define EXP_OW_LIST_MAX 9
+// ★ 第二十七批：9 -> 10。这是"打开方式"面板**数组的大小**（g_ow_ids / g_ow_lab），
+//   也是遍历时的条数闸门（`exp_openwith_begin` 里 `g_ow_n < EXP_OW_LIST_MAX`）。
+//   补上记事本后 session64 表有 10 条，若不跟着改，第 10 项会被**静默截断**（面板里看不到记事本）。
+//   ⚠ 这两张表别混：这里是 **session64 面板清单**，不是开始菜单的注册表（app64 / /apps/*.lnk）。
+#define EXP_OW_LIST_MAX 10
 static int  g_ow_dlg = 0;                              // 1 = 对话框打开
 static char g_ow_name[VFS64_NAME_MAX + 1] = {0};
 static char g_ow_path[VFS64_PATH_MAX] = {0};
@@ -2450,7 +2454,10 @@ static void exp_openwith_begin(int item) {
     exp_build_path(g_ow_path, (int)sizeof(g_ow_path), g_path, g_ents[item].name);
     g_ow_msg[0] = 0;
     g_ow_n = 0;
-    for (int id = 1; id <= SESS64_APPS_MAX && g_ow_n < EXP_OW_LIST_MAX; id++) {
+        // ★ 第二十七批：上界从 `SESS64_APPS_MAX` 改成 **`SESS64_APP_ID_MAX`** ——
+        //   这里遍历的是**应用 id**（1..最大 id），不是"表项数"。两个宏现在都是 10，
+        //   但语义不同（见 kernel/session64.h 的注释）：将来加应用时要分别看。
+        for (int id = 1; id <= SESS64_APP_ID_MAX && g_ow_n < EXP_OW_LIST_MAX; id++) {
         if (!session64_app_ok64(id)) continue;
         g_ow_ids[g_ow_n] = id;
         e_strcpy(g_ow_lab[g_ow_n], session64_app_name64(id), (int)sizeof(g_ow_lab[0]));

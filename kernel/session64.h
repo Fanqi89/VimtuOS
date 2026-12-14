@@ -27,7 +27,15 @@
 #pragma once
 #include <stdint.h>
 
-#define SESS64_APPS_MAX  9          // 登记的应用上限（gui64 的 5 个应用 + 监视器/我的电脑/关于/回收站）
+// ★ 第二十七批：这里原本是**一个**宏被两种语义混用（数组上界 + 应用 id 上界），补记事本时踩到了：
+//   · `session64.cpp` 的 `g_pending_close[SESS64_APPS_MAX]` 与初始化循环按**表项序号**用 ⇒ 必须 ≥ 表项数；
+//   · `explorer64.cpp` 的打开方式面板按 **id 1..上界** 遍历 ⇒ 必须 ≥ 最大 APP_ID_*。
+//   原来两个数都恰好是 9，所以看不出问题；加到 10 之后必须分开，否则下次再加应用又会错位。
+#define SESS64_APPS_MAX  10         // 应用表的**数组上界** = 表项数上限（第二十七批 9 -> 10：
+                                    //   表项 +1 = 记事本；只给 g_pending_close[] 与初始化循环用）
+#define SESS64_APP_ID_MAX 10        // 应用 **id 的上界**（= 当前最大的 APP_ID_*，
+                                    //   见 gui64.h:41 `APP_ID_NOTEPAD 10`）。只给"按 id 遍历"的
+                                    //   explorer64.cpp 打开方式面板用。加新应用时**两个都要看**。
 
 // 策略
 #define SESS64_VOLATILE  0
