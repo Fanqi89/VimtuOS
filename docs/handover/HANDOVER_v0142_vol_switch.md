@@ -76,7 +76,7 @@
 ### 复原后复核 + 一次**开机 panic**（如实记录）
 
 * 复原（build #3）后首跑 `--expect on` **失败在 boot**：`[GUI64] ready` 没出现（544 s 超时）。串口里是**内核 PANIC**：
-  `[PANIC] cpu exception 14 err=0000000000000003 rip=FFFFFFFF801BF7F7 cr2=000000010000020A`
+  `[PANIC] cpu exception 14 err=0000000000000003 rip=FFFFFFFF801BF7F7 cs=0000000000000008 rflags=0000000000010046 rsp=0000000007017E68 cr2=000000010000020A`（串口原行；在 `%TEMP%\vimtu64_vol55_o72c_49m\serial.log:1814`，`vol29_on_final.log` 里只有 traceback 引用该路径）
   → addr2line：rip = **`sig64_sys_rt_sigprocmask64`**。发生时机 = **开机内核自检 `sigdemo`（pid=17，/sig64.elf）**，紧接
   `[SIG64] sigreturn pid=17 sig=2 rip=0x000000010000020A` 之后的一次 `rt_sigprocmask(SIG_BLOCK, …)`：
   **内核 `sig64_copy_to_user64` 往用户代码页（RX，0x10000020A）写 8 字节 → 内核态 #PF（err=3 present+write）→ PANIC**。
