@@ -1194,6 +1194,29 @@ void desktopops64_drag_commit64(void) {
     }
 }
 
+// ==================== ★ 第三十批：残影拖动（本体留原位，残影跟光标）====================
+//   状态放这里而不是 gui64.cpp：残影要画在 desktopops64_draw_icons64 里（与 g_items 的绘制同源），
+//   起点 g_drag_base_x/y 也只在本文件。外壳只管生命周期（begin -> move -> clear）。
+//   ★ 拖动过程中**不写 g_items[i].x/y** —— 这也是 kind=0 我的电脑能拖进回收站的原因：
+//     松手时光标下的回收站图标先被 desktopops64_hit64 命中（本体不在光标下，不会先命中自己）。
+static int g_ghost_active = 0;              // 1 = 残影态进行中（本体仍在原位）
+static int g_ghost_dx = 0, g_ghost_dy = 0;  // 残影位移（相对 drag_begin 记下的起点）
+
+void desktopops64_ghost_begin64(void) {
+    g_ghost_active = 1;
+    g_ghost_dx = 0; g_ghost_dy = 0;
+}
+int desktopops64_ghost_move64(int dx, int dy) {
+    if (!g_ghost_active) return 0;
+    if (dx == g_ghost_dx && dy == g_ghost_dy) return 0;
+    g_ghost_dx = dx; g_ghost_dy = dy;
+    return 1;
+}
+int desktopops64_ghost_active64(void) { return g_ghost_active; }
+void desktopops64_ghost_clear64(void) { g_ghost_active = 0; g_ghost_dx = 0; g_ghost_dy = 0; }
+int desktopops64_ghost_dx64(void) { return g_ghost_dx; }
+int desktopops64_ghost_dy64(void) { return g_ghost_dy; }
+
 void desktopops64_clamp64(int x, int y) {
     for (int i = 0; i < g_n; i++) {
         if (g_items[i].x < 2) g_items[i].x = 2;
@@ -1332,44 +1355,73 @@ static void dops_fit_label64(const char* nm, int maxw, char* out, int cap) {
         out[o] = 0;
     }
 }
+// ★ 第三十批：把「画一项」从循环体里抽出来（ghost=0 正常 / ghost=1 残影：半透明底板 + 亮描边）。
+//   正常路径 alpha 全是 255（blend_c64 对 a>=255 是直写）⇒ 像素与抽出前逐字节相同。
+static void dops_draw_item64(int i, int x, int y, int ghost) {
+    const Theme64Tokens* t = theme64_tokens64();
+    const int k = g_items[i].kind;
+    if (k <= 2) {
+        // 软件快捷方式：**简约圆角正方形**底板（主题渐变 + 1px 高光边）+ 真图标位图居中
+        gfx64_grad_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, t->grad_a, t->grad_b, 1,
+                           ghost ? 150 : 255);
+        gui64_draw_icon_kind64(x + 4, y + 4, k);     // 40x40 位图落在 48 的圆角底板内
+        gfx64_stroke_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, rgb(255, 255, 255),
+                             ghost ? 200 : THEME64_A_EDGE);
+    } else if (k == DESKOPS_KIND_APP) {
+        // ★ 用户安装的应用：同一块"简约圆角正方形"底板 + **应用自己的图标**
+        //   （注册表 icon：包里的 PNG / 系统图标名 / 程序化兜底，见 draw_app_shortcut_icon64）
+        gfx64_grad_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, t->grad_a, t->grad_b, 1,
+                           ghost ? 150 : 255);
+        draw_app_shortcut_icon64(g_items[i].app, x + 4, y + 4, DOPS_ICON_W - 8);
+        gfx64_stroke_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, rgb(255, 255, 255),
+                             ghost ? 200 : THEME64_A_EDGE);
+    } else if (k == DESKOPS_KIND_FILE) {
+        // ★ v0.11.7：真正的文件/文件夹 —— 图标按扩展名匹配（.txt/.md -> 文本，.png -> 图片，
+        //   .elf/.vap -> 可执行），名字就是文件名（下面那一行，不是"文件"二字）。
+        draw_file_glyph64(x, y, DOPS_ICON_W, t,
+                          desk_file_glyph_kind64(item_name_of(g_items[i]), g_items[i].dir));
+    } else {
+        draw_folder_glyph64(x, y, DOPS_ICON_W, t);
+    }
+    // ★ v0.12.13：标签先**按整字符**截到格内可用宽度，底板与文字共用同一个 tx/tw ——
+    //   这样"底板画到哪"和"脏区盖到哪"是同一条尺子（旧实现用原始 tw，汉字名字必然越界）。
+    const char* nm = item_name_of(g_items[i]);
+    char lb[80];
+    dops_fit_label64(nm, DOPS_LABEL_MAX_W, lb, (int)sizeof(lb));
+    const int tw = p2ui_text_w64(lb);
+    int tx = x + (DOPS_ICON_W - tw) / 2;
+    if (tx < 0) tx = 0;
+    const uint32_t plate = t->dark ? rgb(0, 0, 0) : rgb(255, 255, 255);
+    gfx64_fill_round64(tx - 4, y + DOPS_ICON_W + 1, tw + 8, 18, THEME64_R_BUTTON, plate,
+                       ghost ? 110 : 150);
+    p2ui_text64(tx, y + DOPS_ICON_W + 3, lb, t->icon_txt);
+}
 void desktopops64_draw_icons64(int selected) {
     const Theme64Tokens* t = theme64_tokens64();
     for (int i = 0; i < g_n; i++) {
         const int x = g_items[i].x, y = g_items[i].y;
-        const int k = g_items[i].kind;
         if (selected == i || desktopops64_is_selected64(i))
             gfx64_fill_round64(x - 4, y - 4, DOPS_ICON_W + 8, DOPS_ICON_W + 20, THEME64_R_ICON, t->sel_bg, 255);
-        if (k <= 2) {
-            // 软件快捷方式：**简约圆角正方形**底板（主题渐变 + 1px 高光边）+ 真图标位图居中
-            gfx64_grad_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, t->grad_a, t->grad_b, 1, 255);
-            gui64_draw_icon_kind64(x + 4, y + 4, k);     // 40x40 位图落在 48 的圆角底板内
-            gfx64_stroke_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, rgb(255, 255, 255), THEME64_A_EDGE);
-        } else if (k == DESKOPS_KIND_APP) {
-            // ★ 用户安装的应用：同一块"简约圆角正方形"底板 + **应用自己的图标**
-            //   （注册表 icon：包里的 PNG / 系统图标名 / 程序化兜底，见 draw_app_shortcut_icon64）
-            gfx64_grad_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, t->grad_a, t->grad_b, 1, 255);
-            draw_app_shortcut_icon64(g_items[i].app, x + 4, y + 4, DOPS_ICON_W - 8);
-            gfx64_stroke_round64(x, y, DOPS_ICON_W, DOPS_ICON_W, THEME64_R_ICON, rgb(255, 255, 255), THEME64_A_EDGE);
-        } else if (k == DESKOPS_KIND_FILE) {
-            // ★ v0.11.7：真正的文件/文件夹 —— 图标按扩展名匹配（.txt/.md -> 文本，.png -> 图片，
-            //   .elf/.vap -> 可执行），名字就是文件名（下面那一行，不是"文件"二字）。
-            draw_file_glyph64(x, y, DOPS_ICON_W, t,
-                              desk_file_glyph_kind64(item_name_of(g_items[i]), g_items[i].dir));
-        } else {
-            draw_folder_glyph64(x, y, DOPS_ICON_W, t);
-        }
-        // ★ v0.12.13：标签先**按整字符**截到格内可用宽度，底板与文字共用同一个 tx/tw ——
-        //   这样"底板画到哪"和"脏区盖到哪"是同一条尺子（旧实现用原始 tw，汉字名字必然越界）。
-        const char* nm = item_name_of(g_items[i]);
-        char lb[80];
-        dops_fit_label64(nm, DOPS_LABEL_MAX_W, lb, (int)sizeof(lb));
-        const int tw = p2ui_text_w64(lb);
-        int tx = x + (DOPS_ICON_W - tw) / 2;
-        if (tx < 0) tx = 0;
-        const uint32_t plate = t->dark ? rgb(0, 0, 0) : rgb(255, 255, 255);
-        gfx64_fill_round64(tx - 4, y + DOPS_ICON_W + 1, tw + 8, 18, THEME64_R_BUTTON, plate, 150);
-        p2ui_text64(tx, y + DOPS_ICON_W + 3, lb, t->icon_txt);
+        dops_draw_item64(i, x, y, 0);
     }
+#if GHOST64_DRAG
+    // ★ 第三十批：**残影** —— 本体留在原位不动，这里只画一个跟着光标的半透明副本。
+    //   位置 = drag_begin 记下的起点 + ghost 位移；钳法与 desktopops64_drag_group64 逐字一致。
+    if (g_ghost_active && (g_ghost_dx || g_ghost_dy)) {
+        const int sw = gui64_screen_w(), sh = gui64_screen_h() - gui64_taskbar_h();
+        for (int k = 0; k < g_sel_n; k++) {
+            const int i = g_sel[k];
+            if (i < 0 || i >= g_n) continue;
+            int gx = g_drag_base_x[i] + g_ghost_dx;
+            int gy = g_drag_base_y[i] + g_ghost_dy;
+            if (gx < 2) gx = 2;
+            if (gy < 2) gy = 2;
+            if (gx > sw - DOPS_CELL_W - 2) gx = sw - DOPS_CELL_W - 2;
+            if (gy > sh - DOPS_CELL_H) gy = sh - DOPS_CELL_H;
+            dops_draw_item64(i, gx, gy, 1);
+        }
+    }
+#endif
 }
 
 // ==================== 恢复默认桌面图标 ====================

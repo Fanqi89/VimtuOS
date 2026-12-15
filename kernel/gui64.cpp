@@ -191,6 +191,14 @@ static int  g_icon_drag_idx = -1;              // 正在拖动的图标（-1=无
 static int  g_icon_press_x = 0, g_icon_press_y = 0;            // 按下位置
 static int  g_icon_press_icon_x = 0, g_icon_press_icon_y = 0;  // 按下时的图标位置
 static bool g_icon_drag_moved = false;
+#if GHOST64_DRAG
+static int  g_icon_ghost_dx = 0, g_icon_ghost_dy = 0;   // ★ 第三十批：上一帧残影位移（用来擦掉旧残影位置）
+#endif
+// ★ 第三十批：带符号十进制打点（残影位移可能是负的；dbg64_dec 是无符号的）
+static void dbg64_sdec64(int v) {
+    if (v < 0) { dbg64_str("-"); dbg64_dec((uint64_t)(-v)); }
+    else dbg64_dec((uint64_t)v);
+}
 // ★ 告警清理：g_start_icon_logged 已无任何引用（-Wextra unused-variable）—— 删掉变量本身，行为不变
 // 外壳自检期间（gui64_selftest 建/销临时窗口、来回切语言）不触发会话/配置钩子：
 // 那些临时窗口不是真实应用实例，自检的语言切换也不该写进持久化配置。
@@ -4158,6 +4166,10 @@ static void handle_mouse_press(int mx, int my, int button) {
             g_icon_sel = hit;
             g_icon_drag_idx = hit;
             g_icon_drag_moved = false;
+#if GHOST64_DRAG
+            desktopops64_ghost_clear64();          // ★ 第三十批：新按下 = 残影态复位（上一轮若没收尾也别漏）
+            g_icon_ghost_dx = 0; g_icon_ghost_dy = 0;
+#endif
             g_icon_press_x = mx;
             g_icon_press_y = my;
             g_icon_press_icon_x = icx;
@@ -4284,6 +4296,20 @@ static void handle_mouse(void) {
         if (!g_icon_drag_moved && dx * dx + dy * dy > 25) {
             g_icon_drag_moved = true;
             desktopops64_drag_begin64();          // 记住整组起点（相对位移基准）
+#if GHOST64_DRAG
+            desktopops64_ghost_begin64();          // ★ 第三十批：进入残影态（本体留在原位）
+            g_icon_ghost_dx = 0; g_icon_ghost_dy = 0;
+            dbg64_line_begin64();
+            dbg64_str("[DESK64] ghost begin idx=");
+            dbg64_dec((uint64_t)g_icon_drag_idx);
+            dbg64_str(" x=");
+            dbg64_dec((uint64_t)g_icon_press_icon_x);
+            dbg64_str(" y=");
+            dbg64_dec((uint64_t)g_icon_press_icon_y);
+            dbg64_str(" body=moved=0");
+            dbg64_nl();
+            dbg64_line_end64();
+#endif
             dbg64_str("[UI] icon drag idx=");
             dbg64_dec((uint64_t)g_icon_drag_idx);
             dbg64_str(" x=");
@@ -4293,6 +4319,24 @@ static void handle_mouse(void) {
             dbg64_nl();
         }
         if (g_icon_drag_moved) {
+#if GHOST64_DRAG
+            // ★ 第三十批：残影拖动 —— **本体留在原位不动**（不调 drag_group64），只有残影跟光标。
+            //   旧残影位置 / 新残影位置各脏一块（尺寸 = 桌面图标脏区口径 116x96）；
+            //   本体那一格没动，所以不用擦（画在 desktopops64_draw_icons64 的残影分支里）。
+            if (desktopops64_ghost_move64(dx, dy)) {
+                for (int k = 0; ; k++) {
+                    const int ii = desktopops64_sel_at64(k);
+                    if (ii < 0) break;
+                    int ox = 0, oy = 0;
+                    desktopops64_pos64(ii, &ox, &oy);
+                    dirty_add(ox + g_icon_ghost_dx - 20, oy + g_icon_ghost_dy - 6,
+                              ICON_CELL_W + 28, ICON_CELL_H + 12);
+                    dirty_add(ox + dx - 20, oy + dy - 6, ICON_CELL_W + 28, ICON_CELL_H + 12);
+                }
+                g_icon_ghost_dx = dx; g_icon_ghost_dy = dy;
+            }
+#else
+            // 旧行为（无残影）：拖动中本体实时跟着光标走（每组项的旧/新位置都脏）
             // 组内每项的"旧位置"都要擦
             for (int k = 0; ; k++) {
                 const int ii = desktopops64_sel_at64(k);
@@ -4312,6 +4356,7 @@ static void handle_mouse(void) {
                     dirty_add(nx - 20, ny - 6, ICON_CELL_W + 28, ICON_CELL_H + 12);   // ★ v0.12.13：同上（左扩 20）
                 }
             }
+#endif
         }
     }
     // 玻璃选择框：拖动更新矩形 + 实时选中框内图标
@@ -4347,6 +4392,22 @@ static void handle_mouse(void) {
             // ★ P5：拖到回收站图标上 -> 进回收站（只在单选拖动时判定，避免把整组一起丢进回收站）
             int recv = -1;
             if (g_icon_drag_moved && group_n <= 1) recv = desktopops64_is_recycle_hit64(mx, my);
+#if GHOST64_DRAG
+            // ★ 第三十批：残影结束打点（一次拖动一行）；commit=1 = 走提交，commit=0 = 进了回收站
+            if (g_icon_drag_moved) {
+                dbg64_line_begin64();
+                dbg64_str("[DESK64] ghost end idx=");
+                dbg64_dec((uint64_t)i);
+                dbg64_str(" dx=");
+                dbg64_sdec64(mx - g_icon_press_x);
+                dbg64_str(" dy=");
+                dbg64_sdec64(my - g_icon_press_y);
+                dbg64_str(" commit=");
+                dbg64_dec((uint64_t)((recv >= 0 && recv != i) ? 0 : 1));
+                dbg64_nl();
+                dbg64_line_end64();
+            }
+#endif
             if (g_icon_drag_moved && recv >= 0 && recv != i) {
                 dbg64_line_begin64();
                 dbg64_str("[DESK64] drag to recycle idx=");
@@ -4357,6 +4418,10 @@ static void handle_mouse(void) {
                 dbg64_dec((uint64_t)recv);
                 dbg64_nl();
                 dbg64_line_end64();
+#if GHOST64_DRAG
+                desktopops64_ghost_clear64();      // ★ 第三十批：残影态收尾（recycle_add -> gui64_invalidate 整屏重画）
+                g_icon_ghost_dx = 0; g_icon_ghost_dy = 0;
+#endif
                 (void)desktopops64_recycle_add64(i);
                 desktopops64_select_clear64();
                 g_icon_sel = -1;
@@ -4403,6 +4468,23 @@ static void handle_mouse(void) {
             } else {
                 // ★ P7a-7 / P7a-9：拖动结束 —— 整组吸附到网格 + 占用避让 + 持久化
                 //   （[DESK64] snap idx=.. to=.. grid=88x84 origin=24,24 avoid=0|1 打点在 desktopops64）
+#if GHOST64_DRAG
+                // ★ 第三十批：**松手才提交** —— 先擦掉残影（旧残影块）、把本体搬到松手位置（新块），
+                //   再走原有 drag_commit64（吸附网格 + 占用避让 + 持久化 + [DESK64] snap 打点）。
+                desktopops64_ghost_clear64();
+                for (int k = 0; ; k++) {
+                    const int ii = desktopops64_sel_at64(k);
+                    if (ii < 0) break;
+                    int ox = 0, oy = 0;
+                    desktopops64_pos64(ii, &ox, &oy);
+                    dirty_add(ox + g_icon_ghost_dx - 20, oy + g_icon_ghost_dy - 6,
+                              ICON_CELL_W + 28, ICON_CELL_H + 12);
+                    dirty_add(ox + (mx - g_icon_press_x) - 20, oy + (my - g_icon_press_y) - 6,
+                              ICON_CELL_W + 28, ICON_CELL_H + 12);
+                }
+                (void)desktopops64_drag_group64(mx - g_icon_press_x, my - g_icon_press_y);
+                g_icon_ghost_dx = 0; g_icon_ghost_dy = 0;
+#endif
                 desktopops64_drag_commit64();
                 desktopops64_pos64(i, &icx, &icy);
                 dbg64_str("[UI] icon drag idx=");
@@ -4425,6 +4507,10 @@ static void handle_mouse(void) {
                 dbg64_nl();
                 dbg64_line_end64();
             }
+#if GHOST64_DRAG
+            desktopops64_ghost_clear64();          // ★ 第三十批：任何释放路径都把残影态收尾
+            g_icon_ghost_dx = 0; g_icon_ghost_dy = 0;
+#endif
             dirty_add(icx - 6, icy - 6, ICON_CELL_W + 12, ICON_CELL_H + 12);
             g_icon_drag_idx = -1;
             g_icon_drag_moved = false;
@@ -5258,6 +5344,10 @@ static int deskpos_y64(int i) { int x = 0, y = 0; desktopops64_pos64(i, &x, &y);
     g_icon_sel = -1;
     g_icon_drag_idx = -1;
     g_icon_drag_moved = false;
+#if GHOST64_DRAG
+    desktopops64_ghost_clear64();
+    g_icon_ghost_dx = 0; g_icon_ghost_dy = 0;
+#endif
     // ★ P5：桌面图标集合（项/位置/回收站内容）由 desktopops64 从 config64 载入
     // ---- ★ 应用注册表（/etc/apps.json，构建期内置 + vpkg 用户应用追加）----
     // 必须在 desktopops64_init64 之前：桌面快捷方式（用户安装的应用）从注册表建。

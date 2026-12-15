@@ -39,6 +39,12 @@
 #pragma once
 #include <stdint.h>
 
+// ★ 第三十批：桌面图标「残影拖动」单变量开关（ghost_line.py on|off 只切这一行）。
+//   1 = 拖动时**本体留在原位**、另画一个残影跟着光标走，松手才提交（drag_group64 + drag_commit）；
+//   0 = 旧行为：拖动中 drag_group64 每帧把本体搬到光标下（无残影）——
+//       于是 kind=0 我的电脑（g_items 下标 0 < 回收站 1）松手时 hit64 先命中它自己 -> 拖不进回收站。
+#define GHOST64_DRAG 1
+
 // 桌面项种类
 #define DESKOPS_KIND_MYPC      0
 #define DESKOPS_KIND_RECYCLE   1
@@ -169,3 +175,14 @@ void desktopops64_drag_begin64(void);                     // 组拖动开始（�
 int  desktopops64_drag_group64(int dx, int dy);           // 组拖动位移（相对起点）；1 = 有变化
 void desktopops64_drag_commit64(void);                    // 组拖动结束（逐项吸附+避让+持久化+打点）
 int  desktopops64_selftest64();
+
+// ---- ★ 第三十批：桌面图标「残影拖动」（本体留原位、残影跟光标、松手才提交）----
+//   状态全在本文件（desktopops64.cpp）里；外壳 gui64.cpp 只做三件事：
+//   拖动开始 ghost_begin -> 每帧 ghost_move(dx,dy)（只改残影位移，**不动 g_items**）->
+//   松手 ghost_clear + drag_group64(dx,dy) + drag_commit64（提交）。开关 = GHOST64_DRAG。
+void desktopops64_ghost_begin64(void);                 // 进入残影态（位移归零）
+int  desktopops64_ghost_move64(int dx, int dy);        // 残影位移（相对起点）；1 = 有变化
+int  desktopops64_ghost_active64(void);                // 1 = 残影态进行中
+void desktopops64_ghost_clear64(void);                 // 退出残影态（松手/取消）
+int  desktopops64_ghost_dx64(void);                    // 当前残影位移（供打点/自检）
+int  desktopops64_ghost_dy64(void);

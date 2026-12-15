@@ -28,27 +28,26 @@
   （内核终端 cmd=run：带 argv -> term_run_redir64 -> proc64_start_elf64_argv64；探针 printf 走 write(1)
    -> 内核控制台 -> 串口按行原子，原样出现 `RV54 …` 行）。
 
-===================== 为什么拖的是「终端(kind=2)」而不是「我的电脑(kind=0)」（留痕；既有缺陷，本批不修）=====================
-  拖拽落点判定在 kernel/gui64.cpp:4349-4350（`desktopops64_is_recycle_hit64(mx, my)` 取回收站图标下标），
-  而命中扫描走 desktopops64_hit64()（按 g_items[] 下标从小到大）；拖动过程中 desktopops64_drag_group64
-  **把被拖项搬到光标下**，于是松手时先命中的往往是**被拖项自己**而不是它下面的回收站图标。
-  本轮真机串口留痕（拖 kind=0 我的电脑）：
-      [UI] desktop icon select kind=0
-      [UI] icon drag idx=0 x=24 y=24
-      [DESK64] snap idx=0 to=24,24 grid=88x84 origin=24,24 avoid=1 group=1
-      （整段没有 [DESK64] drag to recycle —— is_recycle_hit64() 返回 -1，走 drag_commit 回弹）
-  只要被拖项在 g_items[] 里的下标 **大于** 回收站下标（回收站恒为 1），松手时 idx=1 的回收站先被命中，
-  链路就正常。默认桌面集合 [0,1,2] 里 **终端(kind=2) 下标 2 > 1** —— 所以本脚本两种模式都拖 终端(kind=2)
-  当「被拖进回收站的受害者」；我的电脑(kind=0) 留在桌面上不动（boot #2 还要证明它没被动过）。
-  ★ 这是**既有产品缺陷（命中顺序）**，不在本批可改范围、本批不修。留痕在此：
-    **不要把被拖项改回 kind=0** —— 那会让阶段 2 必红，红的不是脚本而是这个缺陷还在。
+===================== 拖的是「我的电脑(kind=0)」—— 第三十批（残影拖动）之后才拖得进 =====================
+  历史（第二十八批留痕）：落点判定在 kernel/gui64.cpp 的 `desktopops64_is_recycle_hit64(mx, my)`，而命中扫描
+  `desktopops64_hit64()` 按 g_items[] 下标从小到大；旧行为下拖动过程中 desktopops64_drag_group64
+  **把被拖项搬到光标下**，于是松手时先命中的往往是被拖项自己（g_items 默认 [0 我的电脑, 1 回收站, 2 终端]：
+  下标 0 < 1 的「我的电脑」先命中自己 -> is_recycle_hit64 返回 -1 -> drag_commit 回弹 snap to=24,24）。
+  ★ 第三十批（残影拖动 GHOST64_DRAG = kernel/desktopops64.h 的 `#define GHOST64_DRAG 1`）：
+    拖动中**本体留在原位不动**、残影跟光标、松手才提交 —— 松手时光标下是回收站图标（本体不在光标下），
+    hit64 正常命中它 -> **kind=0 也能拖进回收站**。
+  本脚本因此**重立拖拽段：拖 kind=0（我的电脑）**（第二十八批时拖的是 kind=2 终端）；
+  通道判据（ABI 54 的 list/restore/delete + deny + 落盘 + 像素）**一条不删、门槛不动**，
+  只把「被拖 kind」的期望值 2 -> 0（连带 我的电脑/终端 的中文名与集合串）。
+  ★ 注意：GHOST64_DRAG 0（反向对照）时 kind=0 拖不进回收站 —— 本脚本的 --expect off（RVIRT64_CHANNEL 0）
+    必须在 GHOST64_DRAG 1 的构建上跑（两批各自的反向对照互不叠加）。
 
-===================== --expect on（RVIRT64_CHANNEL 1）的判据 =====================
+===================== --expect on（RVIRT64_CHANNEL 1）的判据 ===================
   夹具  build64/rvirtprobe 注入临时盘副本的 /bin/rvirtprobe（mode 0755）
   B1-1  锁屏 -> 登录 -> 桌面（[GUI64] ready）；桌面 kinds = {0,1,2}（[DESK64] init items=3 set=0,1,2| recycle=0）
-  B1-2  拖 kind=2（终端）到回收站图标（★ 为什么不是 kind=0 见上一段）：
-          [DESK64] drag to recycle idx=<i> kind=2 target=<j>
-          [RECYCLE64] add kind=2 name=终端 n=1 desktop=2 persisted=1
+  B1-2  拖 kind=0（我的电脑）到回收站图标（(24,24) -> 回收站中心 (48,132)）：
+          [DESK64] drag to recycle idx=<i> kind=0 target=<j>
+          [RECYCLE64] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1
   B1-3  双击回收站图标 -> 窗口：
           [APP] recycle opened + [RECYCLE64] files why=open n=0 virt=1 vol=<n>
           [RECYCLE64] geom x= y= w= h= client=WxH row_h=26
@@ -57,11 +56,11 @@
   B1-4  **P1 像素判据**：recycle 窗口截图（settle + 连拍 3 帧取最大），在 row idx=0 矩形内
           数暗像素（monitor_ev.dark_pixels：max(r,g,b) < 200，逐点，夹进屏内）>= 40
   B1-5  终端：`run /bin/rvirtprobe list`
-          RV54 list rc=1 n=1 kinds=2 + [RV64] list n=1 cap=8 kinds=2
-  B1-6  `run /bin/rvirtprobe restore 2`
-          RV54 restore kind=2 rc=0 + [RV64] restore kind=2 rc=0
-          + [RECYCLE64] restore kind=2 name=终端 n=0 desktop=3
-          + 还原后桌面 kinds 必须回到 {0,1,2}（终端 又回到桌面；重新解析 desk_items）
+          RV54 list rc=1 n=1 kinds=0 + [RV64] list n=1 cap=8 kinds=0
+  B1-6  `run /bin/rvirtprobe restore 0`
+          RV54 restore kind=0 rc=0 + [RV64] restore kind=0 rc=0
+          + [RECYCLE64] restore kind=0 name=我的电脑 n=0 desktop=3
+          + 还原后桌面 kinds 必须回到 {0,1,2}（我的电脑 又回到桌面；重新解析 desk_items）
   B1-7  `run /bin/rvirtprobe list` -> RV54 list rc=0 n=0 kinds=- + [RV64] list n=0 cap=8 kinds=-
   B1-8  **P2 像素判据**（关掉并重开回收站窗口 -> 行没了）：
           Ctrl+Shift+W 最小化全部窗口 -> 双击回收站图标把还活着的窗口唤回（[UI] desktop icon open kind=1）
@@ -72,35 +71,36 @@
           -> 截图，按 P2-a / P2-b 两条判（口径见下面「P2 像素口径」）
   B1-9  `run /bin/rvirtprobe badop`   -> RV54 badop rc=-22   + [SYSCALL] deny nr=54 arg=…7  （op=7 -> -EINVAL）
   B1-10 `run /bin/rvirtprobe badkind` -> RV54 badkind rc=-22 + [SYSCALL] deny nr=54 arg=…C8（kind=200 -> -EINVAL）
-  B1-11 第二次拖 kind=2（终端）到回收站 -> [RECYCLE64] add kind=2 name=终端 n=1 desktop=2 persisted=1
-          （还原后 终端 回到默认位置 24,192；desk_items 里没有更新的 item 行时，init 那次的位置就是对的）
-  B1-12 终端：`list` -> RV54 list rc=1 n=1 kinds=2 + [RV64] list n=1 cap=8 kinds=2
-          `delete 2` -> RV54 delete kind=2 rc=0 + [RV64] delete kind=2 rc=0
-                        + [RECYCLE64] delete done kind=2 name=终端 n=0 permanent=1
+  B1-11 第二次拖 kind=0（我的电脑）到回收站 -> [RECYCLE64] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1
+          （还原后 我的电脑 回到默认位置 24,24；desk_items 里没有更新的 item 行时，init 那次的位置就是对的）
+  B1-12 终端：`list` -> RV54 list rc=1 n=1 kinds=0 + [RV64] list n=1 cap=8 kinds=0
+          `delete 0` -> RV54 delete kind=0 rc=0 + [RV64] delete kind=0 rc=0
+                        + [RECYCLE64] delete done kind=0 name=我的电脑 n=0 permanent=1
           `list` -> RV54 list rc=0 n=0 kinds=- + [RV64] list n=0 cap=8 kinds=-
   B1-13 配置落盘：串口出现 [CONF64] autosave ok keys=（改动后 3 s 延迟，上限 40 s）
   B1-14 **宿主机独立解析**（不经内核、不启 QEMU）：临时盘副本的 /store.a 与 /store.b 各按 VSTORE64 槽
           解析（64B 头 + CRC32），取**有效且世代号最大**的那个槽，断言
-          cfg.ui.desktop.icons == "0,1|"
-          （轨迹：拖 2 -> "0,1|2"；restore 2 追加回桌面 -> "0,1,2|"；再拖 2 -> "0,1|2"；delete 2 -> "0,1|"）
+          cfg.ui.desktop.icons == "1,2|"
+          （轨迹：拖 0 -> "1,2|0"；restore 0 追加回桌面 -> "1,2,0|"；再拖 0 -> "1,2|0"；delete 0 -> "1,2|"）
   B2-1  boot #2（同一块盘副本，新 QEMU / 新串口 / 新 monitor 端口）：
-          [DESK64] init items=2 set=0,1| recycle=0；桌面 kinds 恰好 {0,1}，整份日志没有 kind=2 的桌面项
+          [DESK64] init items=2 set=1,2| recycle=0；桌面 kinds 恰好 {1,2}，整份日志没有 kind=0 的桌面项
   B2-2  双击回收站：files why=open n=0 virt=0 + count n=0 desktop=2
   B2-3  终端 `run /bin/rvirtprobe list` -> RV54 list rc=0 n=0 kinds=- + [RV64] list n=0 cap=8 kinds=-
   两次开机都不得出现：PANIC / TRIPLE FAULT / [SYSCALL] enosys nr=54（54 号不是 enosys 号）
 
 ===================== --expect off（单变量反向对照：RVIRT64_CHANNEL 0）=====================
   只改 syscall64.cpp 那一行开关（scratch/rvirt_line.py off）：case 54 直接 -ENOSYS(-38) + [SYSCALL] deny。
+  （必须在 GHOST64_DRAG 1 的构建上跑：闸门是 RVIRT64_CHANNEL，不是残影拖动。）
   判据 = 「看不到也还原不了虚拟行」：
-    O1  boot #1 拖 kind=2（终端；同上，kind=0 有命中顺序缺陷）进回收站 + 开回收站窗口：内核窗口**照旧**
+    O1  boot #1 拖 kind=0（我的电脑）进回收站 + 开回收站窗口：内核窗口**照旧**
         看得到虚拟行（files why=open n=0 virt=1 + row idx=0 + count n=1 desktop=2）+ P1 像素判据（>= 40）
     O2  `list`    -> RV54 list rc=-38 n=-38 kinds=- + [SYSCALL] deny nr=54 arg=…0；整份日志没有 [RV64] 行
-    O3  `restore 2` -> RV54 restore kind=2 rc=-38 + deny arg=…1；且**没有** [RECYCLE64] restore kind=2 行
+    O3  `restore 0` -> RV54 restore kind=0 rc=-38 + deny arg=…1；且**没有** [RECYCLE64] restore kind=0 行
     O4  `badop`   -> RV54 badop rc=-38（通道关闭先于任何 op 校验）+ deny arg=…7
     O5  虚拟行**还在**：最小化终端让回收站窗口重新露出来，同一 row-0 矩形再数暗像素 >= 40
           （+ count n=1 desktop=2 仍在、没有窗口被关掉）
-    O6  落盘：cfg.ui.desktop.icons == "0,1|2"（ring-3 的写从未发生；终端 仍留在回收站里）
-    O7  boot #2：init set=0,1|2 recycle=1；桌面 kinds 恰好 {0,1}；回收站窗口仍 files why=open n=0 virt=1
+    O6  落盘：cfg.ui.desktop.icons == "1,2|0"（ring-3 的写从未发生；我的电脑 仍留在回收站里）
+    O7  boot #2：init set=1,2|0 recycle=1；桌面 kinds 恰好 {1,2}；回收站窗口仍 files why=open n=0 virt=1
           + count n=1 desktop=2（虚拟项跨重启存活）；`list` -> rc=-38；没有 [RV64] 行
     两次开机都不得出现：PANIC / TRIPLE FAULT / [SYSCALL] enosys nr=54
 
@@ -582,20 +582,17 @@ def main():
         check("boot1：桌面 kinds = {0,1,2}（我的电脑/回收站/终端）", kinds1 == [0, 1, 2],
               "items=%s" % {k: v[1] for k, v in it.items()})
 
-        # ==================== 阶段 2：拖 kind=2（终端）到回收站 ====================
-        # ★ 为什么拖 终端(kind=2) 而不是 我的电脑(kind=0) —— 见文件头「为什么拖的是 终端(kind=2)」段：
-        #   gui64.cpp:4349-4350 的落点判定走 desktopops64_hit64()（按 g_items[] 下标从小到大扫描），
-        #   而拖动过程中被拖项已被搬到光标下 —— 下标比回收站(恒为 1) 小的项（我的电脑=0）会先命中
-        #   自己 -> is_recycle_hit64() 返回 -1 -> 走 snap 回弹，永远拖不进回收站。
-        #   终端(kind=2) 下标 2 > 1：回收站先被命中，链路正常。既有缺陷，本批不修；**别改回 kind=0**。
-        print("=== 阶段 2：拖桌面图标 kind=2（终端）到回收站图标（kind=1）===")
+        # ==================== 阶段 2：拖 kind=0（我的电脑）到回收站 ====================
+        # ★ 第三十批（残影拖动 GHOST64_DRAG 1）起：拖动中本体留在原位 -> 松手时光标下是回收站图标，
+        #   desktopops64_hit64 正常命中它 -> kind=0 也能拖进回收站（第二十八批时这里拖的是 kind=2 终端）。
+        print("=== 阶段 2：拖桌面图标 kind=0（我的电脑）到回收站图标（kind=1）===")
         n_hot0 = minimize_all(vm, mon)                           # 保底清场（桌面项在屏幕左侧，不能被窗口盖住）
         it = desk_items(vm)
         rec = it.get("回收站")
-        src2 = it.get("终端")
-        check("boot1：桌面有 终端(kind=2) 与 回收站(kind=1)（我的电脑(kind=0) 留在桌面不动）",
-              src2 is not None and src2[1] == 2 and rec is not None and rec[1] == 1 and "我的电脑" in it,
-              "终端=%s 回收站=%s（清场热键 %d 次）" % (src2, rec, n_hot0))
+        src2 = it.get("我的电脑")
+        check("boot1：桌面有 我的电脑(kind=0) 与 回收站(kind=1)（终端(kind=2) 留在桌面不动）",
+              src2 is not None and src2[1] == 0 and rec is not None and rec[1] == 1 and "终端" in it,
+              "我的电脑=%s 回收站=%s（清场热键 %d 次）" % (src2, rec, n_hot0))
         mark_drag = len(vm.log())
         since = len(vm.log())
         dragged = False
@@ -603,14 +600,14 @@ def main():
             dragged = desk_drag_to(vm, mon, src2, (rec[2] + 24, rec[3] + 24))
         m_dr = dd.wait_re(vm, r"\[DESK64\] drag to recycle idx=\d+ kind=(\d+) target=\d+", 15, since) \
             if dragged else None
-        check("boot1：拖拽命中回收站（[DESK64] drag to recycle … kind=2）",
-              m_dr is not None and m_dr.group(1) == "2",
+        check("boot1：拖拽命中回收站（[DESK64] drag to recycle … kind=0）",
+              m_dr is not None and m_dr.group(1) == "0",
               m_dr.group(0) if m_dr else "（缺行；dragged=%s）" % dragged)
-        m_add = dd.wait_re(vm, r"\[RECYCLE64\] add kind=2 name=终端 n=1 desktop=2 persisted=1", 15, since)
-        check("boot1：终端进回收站虚拟项（[RECYCLE64] add kind=2 name=终端 n=1 desktop=2 persisted=1）",
+        m_add = dd.wait_re(vm, r"\[RECYCLE64\] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1", 15, since)
+        check("boot1：我的电脑进回收站虚拟项（[RECYCLE64] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1）",
               m_add is not None, m_add.group(0) if m_add else "（缺行）")
         if m_dr is None or m_add is None:
-            raise RuntimeError("阶段 2 失败：终端没进回收站（serial=%s）" % s1)
+            raise RuntimeError("阶段 2 失败：我的电脑没进回收站（serial=%s）" % s1)
 
         # ==================== 阶段 3：双击回收站 -> 窗口 + P1 像素 ====================
         print("=== 阶段 3：双击回收站图标 -> 内核窗口显示虚拟行（+ P1 像素判据）===")
@@ -657,26 +654,26 @@ def main():
         if args.expect == "on":
             # ---------- 4a. list：看到虚拟项 ----------
             if term_ok:
-                r = probe_run(vm, mon, "list", r"RV54 list rc=1 n=1 kinds=2\b")
-                check("boot1[on]：probe list -> RV54 list rc=1 n=1 kinds=2", r["m"] is not None,
+                r = probe_run(vm, mon, "list", r"RV54 list rc=1 n=1 kinds=0\b")
+                check("boot1[on]：probe list -> RV54 list rc=1 n=1 kinds=0", r["m"] is not None,
                       probe_detail(r))
-                check("boot1[on]：内核打点 [RV64] list n=1 cap=8 kinds=2",
-                      "[RV64] list n=1 cap=8 kinds=2" in r["seg"],
+                check("boot1[on]：内核打点 [RV64] list n=1 cap=8 kinds=0",
+                      "[RV64] list n=1 cap=8 kinds=0" in r["seg"],
                       probe_detail(r))
-                # ---------- 4b. restore 2（被拖进回收站的是 终端 kind=2） ----------
-                r = probe_run(vm, mon, "restore 2", r"RV54 restore kind=2 rc=0\b")
-                check("boot1[on]：probe restore 2 -> RV54 restore kind=2 rc=0", r["m"] is not None,
+                # ---------- 4b. restore 0（被拖进回收站的是 我的电脑 kind=0） ----------
+                r = probe_run(vm, mon, "restore 0", r"RV54 restore kind=0 rc=0\b")
+                check("boot1[on]：probe restore 0 -> RV54 restore kind=0 rc=0", r["m"] is not None,
                       probe_detail(r))
-                check("boot1[on]：内核打点 [RV64] restore kind=2 rc=0",
-                      "[RV64] restore kind=2 rc=0" in r["seg"], probe_detail(r))
-                check("boot1[on]：内核窗口打点 [RECYCLE64] restore kind=2 name=终端 n=0 desktop=3",
-                      "[RECYCLE64] restore kind=2 name=终端 n=0 desktop=3" in r["seg"],
+                check("boot1[on]：内核打点 [RV64] restore kind=0 rc=0",
+                      "[RV64] restore kind=0 rc=0" in r["seg"], probe_detail(r))
+                check("boot1[on]：内核窗口打点 [RECYCLE64] restore kind=0 name=我的电脑 n=0 desktop=3",
+                      "[RECYCLE64] restore kind=0 name=我的电脑 n=0 desktop=3" in r["seg"],
                       probe_detail(r))
-                # 还原后桌面必须回到 {0,1,2}：终端 回来了（重新解析桌面项表）
+                # 还原后桌面必须回到 {0,1,2}：我的电脑 回来了（重新解析桌面项表）
                 it_r = desk_items(vm)
                 kinds_r = sorted(v[1] for v in it_r.values())
-                check("boot1[on]：还原后桌面 kinds 回到 {0,1,2}（终端 又回到桌面）",
-                      kinds_r == [0, 1, 2] and "终端" in it_r,
+                check("boot1[on]：还原后桌面 kinds 回到 {0,1,2}（我的电脑 又回到桌面）",
+                      kinds_r == [0, 1, 2] and "我的电脑" in it_r,
                       "items=%s" % {k: v[1] for k, v in it_r.items()})
                 # ---------- 4c. list：还原后为空 ----------
                 r = probe_run(vm, mon, "list", r"RV54 list rc=0 n=0 kinds=-")
@@ -769,47 +766,47 @@ def main():
                       re.search(r"\[SYSCALL\] deny nr=54 arg=0*[Cc]8\b", r["seg"]) is not None,
                       last_deny(r["seg"]))
 
-            # ---------- 4f. 第二次拖 kind=2（终端）到回收站 ----------
-            print("=== 阶段 6：第二次拖桌面图标 kind=2（终端）到回收站 ===")
+            # ---------- 4f. 第二次拖 kind=0（我的电脑）到回收站 ----------
+            print("=== 阶段 6：第二次拖桌面图标 kind=0（我的电脑）到回收站 ===")
             minimize_all(vm, mon)                    # 新开的回收站窗口在最上面，先清场（桌面图标才可见）
             time.sleep(0.5)
             it = desk_items(vm)
-            term_item = it.get("终端")
+            my_item = it.get("我的电脑")
             rec = it.get("回收站")
-            check("boot1[on]：还原后桌面有 终端(kind=2) 与 回收站(kind=1)（我的电脑(kind=0) 仍在）",
-                  term_item is not None and term_item[1] == 2 and rec is not None and rec[1] == 1
-                  and "我的电脑" in it, "items=%s" % {k: v[1] for k, v in it.items()})
+            check("boot1[on]：还原后桌面有 我的电脑(kind=0) 与 回收站(kind=1)（终端(kind=2) 仍在）",
+                  my_item is not None and my_item[1] == 0 and rec is not None and rec[1] == 1
+                  and "终端" in it, "items=%s" % {k: v[1] for k, v in it.items()})
             since = len(vm.log())
             dragged2 = False
-            if term_item is not None and rec is not None:
-                dragged2 = desk_drag_to(vm, mon, term_item, (rec[2] + 24, rec[3] + 24))
-            m_dr2 = dd.wait_re(vm, r"\[DESK64\] drag to recycle idx=\d+ kind=2 target=\d+", 15, since) \
+            if my_item is not None and rec is not None:
+                dragged2 = desk_drag_to(vm, mon, my_item, (rec[2] + 24, rec[3] + 24))
+            m_dr2 = dd.wait_re(vm, r"\[DESK64\] drag to recycle idx=\d+ kind=0 target=\d+", 15, since) \
                 if dragged2 else None
-            check("boot1[on]：第二次拖拽命中回收站（[DESK64] drag to recycle … kind=2）", m_dr2 is not None,
+            check("boot1[on]：第二次拖拽命中回收站（[DESK64] drag to recycle … kind=0）", m_dr2 is not None,
                   m_dr2.group(0) if m_dr2 else "（缺行；dragged=%s）" % dragged2)
-            m_add2 = dd.wait_re(vm, r"\[RECYCLE64\] add kind=2 name=终端 n=1 desktop=2 persisted=1",
+            m_add2 = dd.wait_re(vm, r"\[RECYCLE64\] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1",
                                 15, since)
-            check("boot1[on]：第二次 终端 进回收站虚拟项（[RECYCLE64] add kind=2 name=终端 n=1 desktop=2 persisted=1）",
+            check("boot1[on]：第二次 我的电脑 进回收站虚拟项（[RECYCLE64] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1）",
                   m_add2 is not None, m_add2.group(0) if m_add2 else "（缺行）")
 
-            # ---------- 4g. list / delete 2 / list ----------
-            print("=== 阶段 7：终端里 list -> delete 2 -> list（ring-3 永久删除虚拟项）===")
+            # ---------- 4g. list / delete 0 / list ----------
+            print("=== 阶段 7：终端里 list -> delete 0 -> list（ring-3 永久删除虚拟项）===")
             term2_ok = open_terminal(vm, mon)
             check("boot1[on]：再开终端（开始菜单 1 = 终端 -> [APP] term opened）", term2_ok)
             mark_auto = mark_drag
             if term2_ok:
-                r = probe_run(vm, mon, "list", r"RV54 list rc=1 n=1 kinds=2\b")
-                check("boot1[on]：probe list -> RV54 list rc=1 n=1 kinds=2", r["m"] is not None,
+                r = probe_run(vm, mon, "list", r"RV54 list rc=1 n=1 kinds=0\b")
+                check("boot1[on]：probe list -> RV54 list rc=1 n=1 kinds=0", r["m"] is not None,
                       probe_detail(r))
-                check("boot1[on]：内核打点 [RV64] list n=1 cap=8 kinds=2",
-                      "[RV64] list n=1 cap=8 kinds=2" in r["seg"], probe_detail(r))
-                r = probe_run(vm, mon, "delete 2", r"RV54 delete kind=2 rc=0\b")
-                check("boot1[on]：probe delete 2 -> RV54 delete kind=2 rc=0", r["m"] is not None,
+                check("boot1[on]：内核打点 [RV64] list n=1 cap=8 kinds=0",
+                      "[RV64] list n=1 cap=8 kinds=0" in r["seg"], probe_detail(r))
+                r = probe_run(vm, mon, "delete 0", r"RV54 delete kind=0 rc=0\b")
+                check("boot1[on]：probe delete 0 -> RV54 delete kind=0 rc=0", r["m"] is not None,
                       probe_detail(r))
-                check("boot1[on]：内核打点 [RV64] delete kind=2 rc=0",
-                      "[RV64] delete kind=2 rc=0" in r["seg"], probe_detail(r))
-                check("boot1[on]：内核窗口打点 [RECYCLE64] delete done kind=2 name=终端 n=0 permanent=1",
-                      "[RECYCLE64] delete done kind=2 name=终端 n=0 permanent=1" in r["seg"],
+                check("boot1[on]：内核打点 [RV64] delete kind=0 rc=0",
+                      "[RV64] delete kind=0 rc=0" in r["seg"], probe_detail(r))
+                check("boot1[on]：内核窗口打点 [RECYCLE64] delete done kind=0 name=我的电脑 n=0 permanent=1",
+                      "[RECYCLE64] delete done kind=0 name=我的电脑 n=0 permanent=1" in r["seg"],
                       probe_detail(r))
                 mark_auto = len(vm.log())      # delete 的配置改动在 3 s 后落盘 -> 这条 mark 之后才会有 autosave
                 r = probe_run(vm, mon, "list", r"RV54 list rc=0 n=0 kinds=-")
@@ -832,14 +829,14 @@ def main():
                       last_deny(r["seg"]))
                 check("boot1[off]：整份日志没有任何 [RV64] 行（通道关掉 -> 不打内核通道日志）",
                       "[RV64] " not in vm.log())
-                r = probe_run(vm, mon, "restore 2", r"RV54 restore kind=2 rc=-38\b")
-                check("boot1[off]：probe restore 2 -> RV54 restore kind=2 rc=-38（看不到也还原不了）",
+                r = probe_run(vm, mon, "restore 0", r"RV54 restore kind=0 rc=-38\b")
+                check("boot1[off]：probe restore 0 -> RV54 restore kind=0 rc=-38（看不到也还原不了）",
                       r["m"] is not None, probe_detail(r))
                 check("boot1[off]：内核拒绝打点 [SYSCALL] deny nr=54 arg=…1（op=1）",
                       re.search(r"\[SYSCALL\] deny nr=54 arg=0*1\b", r["seg"]) is not None,
                       last_deny(r["seg"]))
-                check("boot1[off]：没有 [RECYCLE64] restore kind=2 行（还原从未发生）",
-                      "[RECYCLE64] restore kind=2" not in vm.log())
+                check("boot1[off]：没有 [RECYCLE64] restore kind=0 行（还原从未发生）",
+                      "[RECYCLE64] restore kind=0" not in vm.log())
                 r = probe_run(vm, mon, "badop", r"RV54 badop rc=-38\b")
                 check("boot1[off]：probe badop -> RV54 badop rc=-38（通道关闭先于任何 op 校验）",
                       r["m"] is not None, probe_detail(r))
@@ -872,7 +869,7 @@ def main():
         best, sizes = read_store_latest(disk)
         check("宿主：/store.a //store.b 至少一个 VSTORE64 槽有效（文件存在 + 头/载荷 CRC32 + kv 计数）",
               best is not None, "文件大小=%s" % sizes)
-        want = "0,1|" if args.expect == "on" else "0,1|2"
+        want = "1,2|" if args.expect == "on" else "1,2|0"
         got = best["kv"].get(STORE_KEY) if best else None
         check("宿主：最新有效槽的 cfg.ui.desktop.icons == %r（按世代号取最新）" % want,
               got == want,
@@ -888,7 +885,7 @@ def main():
         if not ready2:
             raise RuntimeError("boot2 没进桌面（serial=%s）" % s2)
         m_init2 = dd.wait_re(vm, r"\[DESK64\] init items=(\d+) set=(\S+) recycle=(\d+)", 20)
-        want_set = "0,1|" if args.expect == "on" else "0,1|2"
+        want_set = "1,2|" if args.expect == "on" else "1,2|0"
         want_rec = "0" if args.expect == "on" else "1"
         check("boot2：桌面集合按落盘值恢复（[DESK64] init items=2 set=%s recycle=%s）"
               % (want_set, want_rec),
@@ -899,14 +896,14 @@ def main():
         it2 = desk_items(vm)
         kinds2 = sorted(v[1] for v in it2.values())
         if args.expect == "on":
-            check("boot2：桌面 kinds 恰好 {0,1}（终端 kind=2 已不在桌面）", kinds2 == [0, 1],
+            check("boot2：桌面 kinds 恰好 {1,2}（我的电脑 kind=0 已不在桌面）", kinds2 == [1, 2],
                   "items=%s" % {k: v[1] for k, v in it2.items()})
-            m_k2 = re.search(r"\[DESK64\] item idx=\d+ kind=2\b", vm.log())
-            check("boot2：整份日志没有 kind=2 的桌面项（[DESK64] item … kind=2）", m_k2 is None,
-                  m_k2.group(0) if m_k2 else "（没有该行）")
+            m_k0 = re.search(r"\[DESK64\] item idx=\d+ kind=0\b", vm.log())
+            check("boot2：整份日志没有 kind=0 的桌面项（[DESK64] item … kind=0）", m_k0 is None,
+                  m_k0.group(0) if m_k0 else "（没有该行）")
         else:
-            check("boot2：桌面 kinds 恰好 {0,1}（\"0,1|2\"：终端 已被拖走并落盘、ring-3 写从未发生）",
-                  kinds2 == [0, 1], "items=%s" % {k: v[1] for k, v in it2.items()})
+            check("boot2：桌面 kinds 恰好 {1,2}（\"1,2|0\"：我的电脑 已被拖走并落盘、ring-3 写从未发生）",
+                  kinds2 == [1, 2], "items=%s" % {k: v[1] for k, v in it2.items()})
         # 双击回收站图标 -> 窗口
         rec2 = it2.get("回收站")
         since = len(vm.log())
