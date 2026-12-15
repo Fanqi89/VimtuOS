@@ -247,6 +247,8 @@ static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
 #include "font.h"            // ★ v0.12.14：34 text_raster64（font_select / font_raster_text64）
 #include "vimtufiles64.h"    // ★ 第二十二批：/proc/vimtu/{tasks,proc<i>,meminfo,sysinfo} 只读渲染器
 #include "proc64.h"         // 批次 C：进程/地址空间（fork/execve/wait4/kill/每进程 brk&mmap/FS 基址）
+// ★ 本批：卷切换 ABI（55 vol）—— 盘符/当前卷的唯一真源在 drive64（两个内核都链 -> 强引用，不是 weak）
+#include "drive64.h"
 // ★ 系统音效：音频 ABI（49 audio_play）**只转发**给 hda64 驱动（不新增驱动能力）。
 //   ★ hda64.cpp 只链进**系统内核**（安装介质内核的 SRCS 里没有它）—— 所以这里必须用**弱引用**
 //   + 空值检查（与 wl64_*/proc64_devmap64 同一套做法）。写成强引用会让安装介质内核链接失败
@@ -3665,6 +3667,87 @@ static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3) {
     syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
     return -LX64_EINVAL;
 }
+// ==================== ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol）====================
+// 语义 / 错误码 / 打点唯一说明：kernel/syscall64.h 的「卷切换 ABI（55）」段。
+// 只做校验 + 转发：切卷 = drive64_activate_letter64(letter)（与内核终端 `vol D:` 同一条路径）。
+// ★ 单变量反向对照开关（scratch/vol_line.py off|on 只改下面这一行）：
+//   1 = 通道在；0 = 通道撤掉（case 55 直接 -ENOSYS + [SYSCALL] deny，其余一行不动）。
+#define VOL64_CHANNEL 1
+static void sc64_vol64_log_letter(const char* tag, char L) {
+    dbg64_str(tag);
+    if (L) { char s[2]; s[0] = L; s[1] = 0; dbg64_str(s); } else dbg64_str("-");
+}
+static int64_t sc64_volume64(uint64_t op, uint64_t a2, uint64_t a3) {
+    if (op == VOL64_OP_CURRENT64) {                    // current()
+        const char L = drive64_current_letter64();
+        dbg64_line_begin64();
+        sc64_vol64_log_letter("[VOL64] current letter=", L);
+        dbg64_str(" code=");
+        dbg64_dec((uint64_t)(L ? (unsigned char)L : 0));
+        dbg64_nl();
+        dbg64_line_end64();
+        return (int64_t)(L ? (int)(unsigned char)L : 0);
+    }
+    if (op == VOL64_OP_SWITCH64) {                     // switch(letter)
+        const int c = (int)a2;
+        char L = (c > 0 && c < 256) ? (char)c : 0;
+        if (!((L >= 'A' && L <= 'Z') || (L >= 'a' && L <= 'z'))) {
+            syscall64_deny64(SYSCALL64_VOL64_NR64, a2);
+            return -LX64_EINVAL;
+        }
+        if (L >= 'a' && L <= 'z') L = (char)(L - 'a' + 'A');
+        if (panic64_watchdog_pause64) panic64_watchdog_pause64();   // 与 dir64 同款：卷切换可能读盘
+        const int rc = drive64_activate_letter64(L);   // 失败时 drive64 自己已打 [DRV64] activate FAILED …
+        if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+        dbg64_line_begin64();
+        sc64_vol64_log_letter("[VOL64] switch letter=", L);
+        dbg64_str(" rc=");
+        if (rc == 0) dbg64_str("0"); else dbg64_str("-2");
+        dbg64_nl();
+        dbg64_line_end64();
+        return (rc == 0) ? 0 : -LX64_ENOENT;
+    }
+    if (op == VOL64_OP_LIST64) {                       // list(out_va, cap)
+        const uint32_t cap = (uint32_t)a3;
+        if (cap == 0 || cap > VOL64_LIST_MAX64) {
+            syscall64_deny64(SYSCALL64_VOL64_NR64, cap);
+            return -LX64_EINVAL;
+        }
+        if (!user64_range_ok64(a2, cap)) {
+            syscall64_deny64(SYSCALL64_VOL64_NR64, a2);
+            return -LX64_EFAULT;
+        }
+        uint8_t letters[VOL64_LIST_MAX64];
+        int n = 0;
+        const int cnt = drive64_count64();
+        if (panic64_watchdog_pause64) panic64_watchdog_pause64();   // drive64_info64 会刷实时容量（读位图/FSInfo）
+        for (int i = 0; i < cnt && n < (int)VOL64_LIST_MAX64; i++) {
+            DriveInfo64 d;
+            if (drive64_info64(i, &d) != 0) continue;
+            if (!d.present || !d.browsable || d.letter == 0) continue;
+            letters[n++] = (uint8_t)(unsigned char)d.letter;
+        }
+        if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+        const int w = (n < (int)cap) ? n : (int)cap;
+        if (w > 0) lx64_copy_to_user64(a2, letters, (uint64_t)w);
+        dbg64_line_begin64();
+        dbg64_str("[VOL64] list n=");
+        dbg64_dec((uint64_t)n);
+        dbg64_str(" cap=");
+        dbg64_dec((uint64_t)cap);
+        dbg64_str(" letters=");
+        if (w <= 0) dbg64_str("-");
+        for (int i = 0; i < w; i++) {
+            if (i) dbg64_str(",");
+            char s[2]; s[0] = (char)letters[i]; s[1] = 0; dbg64_str(s);
+        }
+        dbg64_nl();
+        dbg64_line_end64();
+        return (int64_t)n;
+    }
+    syscall64_deny64(SYSCALL64_VOL64_NR64, op);
+    return -LX64_EINVAL;
+}
 // ---- Linux 号段分发 ----
 // 返回：>= 0 正常返回；< 0 = -errno。exit/execve 走特例：
 //   exit   -> 改写帧把控制权交回内核（入口看 g_syscall64_exit_to_kernel64）
@@ -4511,6 +4594,15 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     case 54:                                                    // recycle_virt(op, arg1, arg2)
         if (!RVIRT64_CHANNEL) { syscall64_deny64(nr, a1); ret = -LX64_ENOSYS; break; }
         ret = sc64_recycle_virt64(a1, a2, a3);
+        break;
+
+    // ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol；op=0 current / 1 switch / 2 list）。
+    //   语义 / 错误码 / 打点唯一说明 = kernel/syscall64.h 的「卷切换 ABI（55）」段；
+    //   切卷 = drive64_activate_letter64（与内核终端 `vol D:` 同一条路径，不新增策略）。
+    //   本号**不是 enosys 号**（drive64.cpp 两个内核都链）；通道开关见 VOL64_CHANNEL。
+    case 55:                                                    // vol(op, arg1, arg2)
+        if (!VOL64_CHANNEL) { syscall64_deny64(nr, a1); ret = -LX64_ENOSYS; break; }
+        ret = sc64_volume64(a1, a2, a3);
         break;
     default:
         ret = -1;

@@ -380,6 +380,41 @@ static const uint64_t RVIRT64_OP_LIST64    = 0;
 static const uint64_t RVIRT64_OP_RESTORE64 = 1;
 static const uint64_t RVIRT64_OP_DELETE64  = 2;
 static const uint32_t RVIRT64_LIST_MAX64   = 32;   // list 的 cap 上限（虚拟回收站本身最多 8 条）
+// ==================== ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol）====================
+// 目标：让 ring-3 能**读/切当前卷**。系统只有**一个全局"当前卷"**（kernel/fs64.cpp 的 g_cur）；此前只有
+//   内核终端 `vol X:`（terminal64.cpp cmd_vol）与资源管理器盘符双击能改它 —— ring-3 既读不到也切不了，
+//   连盘符前缀 "D:/x" 都不认（fd64_norm_path64 无字母逻辑，会被当成当前卷里的一个目录名）。
+//   为什么是「回收站可完整搬」与「我的电脑(explorer)」的共同前置：回收站窗口恒列**系统卷**的 /Recycle
+//   （deskdir64_vol64 → vfs64_system_slot64），而 ring-3 的每条路径都按 fs64_current_vol64() 落卷；
+//   当前卷一旦不是系统卷（用户切到 D:），ring-3 就够不到 /Recycle；explorer 则要按盘符换卷。
+// 只做校验 + 转发：切卷 = drive64_activate_letter64(letter)（与内核终端 `vol D:` **同一条路径**；
+//   它再走 fs64_activate64 →（VimtuFS2 卷）vfs64_activate_slot64）。**不新增任何卷策略**、不碰盘符表。
+//
+// 号位：55。参数 rdi = op，rsi = a2，rdx = a3。
+//   op=0 current()            -> >= 'A'..'Z'（大写字母码，如 67 = 'C'）= 当前卷盘符；0 = 没有可浏览卷
+//   op=1 switch(letter)       letter = 'A'..'Z' 或 'a'..'z'（大小写都收，内部转大写）
+//        -> 0 = 已切换
+//        -> -2 ENOENT（没有这个盘符 / 不可浏览 / 激活失败；drive64 自己会打 [DRV64] activate … FAILED）
+//        -> -22 EINVAL（不是字母）
+//   op=2 list(out_va, cap)    out_va = 用户字节缓冲；cap = 缓冲字节数（1..VOL64_LIST_MAX64）
+//        -> >= 0 = 可浏览卷**总条数** n（写进缓冲的是前 min(n,cap) 个盘符字节，按盘符表顺序，如 "CD"）
+//        -> -22 EINVAL（cap == 0 或 cap > VOL64_LIST_MAX64）；-14 EFAULT（缓冲不在用户可写范围）
+//   其它 op -> -22 EINVAL
+// ★ 不是 enosys 号：drive64.cpp **两个内核都链**（SRCS/两条 $LD 显式清单里都有）=> 强引用（不是 weak）。
+//   但通道有**单变量反向对照开关**（scratch/vol_line.py off|on，只改 syscall64.cpp 的 VOL64_CHANNEL 一行）：
+//   0 = case 55 直接 -38 ENOSYS + [SYSCALL] deny（复现"ring-3 路径只落当前卷、拿不到系统卷"）。
+// 打点（自动验收 tests/vol_switch_ev.py grep，格式勿改）：
+//   [VOL64] current letter=<C|-> code=<n>
+//   [VOL64] switch letter=<L> rc=<0|-2>
+//   [VOL64] list n=<n> cap=<cap> letters=<C,D|->
+//   切卷成功/失败另带 drive64 既有打点：[DRV64] activate letter=D: … ok|FAILED reason=…
+//   （VimtuFS2 卷还会带 [VFS64] activate slot=…；FAT32 卷不带）
+//   被拒：syscall64_deny64 -> [SYSCALL] deny nr=55 arg=<hex>
+static const uint64_t SYSCALL64_VOL64_NR64 = 55;
+static const uint64_t VOL64_OP_CURRENT64   = 0;
+static const uint64_t VOL64_OP_SWITCH64    = 1;
+static const uint64_t VOL64_OP_LIST64      = 2;
+static const uint32_t VOL64_LIST_MAX64     = 32;
 // ==================== ★ v0.12.14：自有 ABI 34 = text_raster64(req) ====================
 // 为什么要这个号（用户实测缺陷）：/bin/browser 的字形来源是构建期预烘的 ASCII 4-bit 字模
 //   （user/wm/wm_ttf.h），非 ASCII 一律画短横 -> **中文网页整页都是横线**。
