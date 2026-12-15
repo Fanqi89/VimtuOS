@@ -366,6 +366,10 @@ static const uint64_t NETRAW64_RX_MAX64   = 2048;  // e1000 单个 RX 缓冲
 //        -> 0 = 已永久移除该虚拟项（没有文件可删）
 //        -> -ENOENT / -EINVAL 同上
 //   其它 op -> -EINVAL
+//   op=3 desktop()             ★ 第三十一批（回收站窗口搬 ring-3 的前置）：-> >= 0 = **桌面项总数**（desktopops64 的 g_n）
+//        （ring-3 回收站窗口要打 `[RECYCLE64] count n=<virt> desktop=<g_n>` / `restore … desktop=<g_n>`；
+//          此前这个数只有内核窗口读得到）。desktopops64 不在（安装内核）-> 与 op=0 同口径 -ENOSYS；被拒照打 [SYSCALL] deny。
+//        打点：`[RV64] desktop n=<g_n>`。**只读**（与 op=0 一样不改任何状态）。
 // ★ 安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> 返回 -ENOSYS 并打 [SYSCALL] deny（不假装成功）。
 // ★ 单变量反向对照开关（scratch/rvirt_line.py off|on，只改 syscall64.cpp 的 RVIRT64_CHANNEL 那一行）：
 //   0 = 通道撤掉 -> case 54 直接 -ENOSYS（-38）+ [SYSCALL] deny nr=54（复现"看不到也还原不了虚拟行"）。
@@ -380,6 +384,7 @@ static const uint64_t RVIRT64_OP_LIST64    = 0;
 static const uint64_t RVIRT64_OP_RESTORE64 = 1;
 static const uint64_t RVIRT64_OP_DELETE64  = 2;
 static const uint32_t RVIRT64_LIST_MAX64   = 32;   // list 的 cap 上限（虚拟回收站本身最多 8 条）
+static const uint64_t RVIRT64_OP_DESKTOP64 = 3;    // ★ 第三十一批：桌面项总数（desktopops64 的 g_n）
 // ==================== ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol）====================
 // 目标：让 ring-3 能**读/切当前卷**。系统只有**一个全局"当前卷"**（kernel/fs64.cpp 的 g_cur）；此前只有
 //   内核终端 `vol X:`（terminal64.cpp cmd_vol）与资源管理器盘符双击能改它 —— ring-3 既读不到也切不了，

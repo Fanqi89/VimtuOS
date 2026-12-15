@@ -1167,6 +1167,50 @@ assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+
 print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
 PYABOUT
 echo "    /bin/about.elf = $(stat -c%s "$BUILD/about.elf") B（**不内嵌**：随 fontvol 装进系统卷）"
+# ★ 第三十一批：内核回收站窗口搬用户态 —— /bin/recycle.elf（window 460x300；ABI 54/55/50/51/52/82/84/87）
+#   交付纪律与 calc/about 完全相同：**内核二进制里一个字节都不加**，只落 build64/recycle.elf，
+#   由 tools/fontdemo_pack_win.py 装进系统卷的 /bin/recycle.elf（<= 64 KiB，老装载区上限）。
+echo "==> ★ 第三十一批：/bin/recycle.elf（内核回收站窗口搬用户态；**不内嵌**内核）"
+RECYCLE_DIR="$BUILD/uapps/recycle"
+mkdir -p "$RECYCLE_DIR"
+clang $EVSHM_UCFLAGS -c user/apps/recycle.c -o "$RECYCLE_DIR/recycle.o"
+$LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/apps/evshm_demo.ld \
+    -o "$BUILD/recycle.elf" $FONTDEMO_OBJS "$RECYCLE_DIR/recycle.o"
+"$PY" - "$BUILD/recycle.elf" recycle <<'PYRECYCLE'
+import struct, sys
+path, name = sys.argv[1], sys.argv[2]
+d = open(path, "rb").read()
+assert d[:4] == b"\x7fELF" and d[4] == 2 and d[5] == 1, "%s 不是 ELF64 小端" % name
+e_phoff, = struct.unpack_from("<Q", d, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", d, 54)
+LO, HI = 0x100000000, 0x100010000
+entry, = struct.unpack_from("<Q", d, 24)
+nload = 0
+first_off = None
+segs = []
+for i in range(e_phnum):
+    poff = e_phoff + i * e_phentsize
+    ptype, = struct.unpack_from("<I", d, poff)
+    p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from("<QQQQQQ", d, poff + 8)
+    if ptype == 3:
+        raise SystemExit("ERROR: %s 出现 PT_INTERP（内核只做静态装载）" % name)
+    if ptype == 2:
+        raise SystemExit("ERROR: %s 出现 PT_DYNAMIC（静态链接不该有）" % name)
+    if ptype != 1:
+        continue
+    nload += 1
+    if first_off is None:
+        first_off, first_filesz = p_offset, p_filesz
+    assert p_memsz >= p_filesz and p_offset + p_filesz <= len(d), "%s 段文件范围越界" % name
+    assert LO <= p_vaddr and p_vaddr + p_memsz <= HI, "%s PT_LOAD 越出装载区（va=0x%x memsz=0x%x）" % (name, p_vaddr, p_memsz)
+    assert (p_vaddr + p_memsz + 0xFFF) & ~0xFFF <= HI, "%s PT_LOAD 页对齐后压到用户栈区" % name
+    segs.append((p_vaddr, p_memsz))
+assert nload and any(va <= entry < va + msz for va, msz in segs), "%s 入口不在任何 PT_LOAD 内" % name
+assert first_off == 0 and e_phoff + e_phnum * e_phentsize <= first_filesz, "%s 程序头表不在首个 PT_LOAD 内" % name
+assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+64KiB 的上限）" % name
+print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
+PYRECYCLE
+echo "    /bin/recycle.elf = $(stat -c%s "$BUILD/recycle.elf") B（**不内嵌**：随 fontvol 装进系统卷）"
 # ★ 本批（② 挡点解锁：回收站虚拟项 ui.desktop.icons 的 ring-3 读写通道 = 自有 ABI 54 recycle_virt）：
 #   build64/rvirtprobe = 通道探针（user/apps/rvirtprobe.c）——**不进系统卷、不进内核**：
 #   只由 tests/recycle_virt_ev.py 注入到临时盘副本的 /bin/rvirtprobe，再 `run /bin/rvirtprobe list` 取证。
@@ -1938,7 +1982,7 @@ if [ -f "$FONT_VOL_IN" ] && [ -f "$BUILD/fontdemo.elf" ]; then
     "$PY" tools/fontdemo_pack_win.py --vol-in "$FONT_VOL_IN" --vol-out "$BUILD/fontvol.img" \
           --fontdemo "$BUILD/fontdemo.elf" --wm "$BUILD/wm.elf" --calc "$BUILD/calc.elf" \
           --mines "$BUILD/mines.elf" --notepad "$BUILD/notepad.elf" --taskmgr "$BUILD/taskmgr.elf" \
-          --monitor "$BUILD/monitor.elf" --about "$BUILD/about.elf" --fonts-dir "$RES" \
+          --monitor "$BUILD/monitor.elf" --about "$BUILD/about.elf" --recycle "$BUILD/recycle.elf" --fonts-dir "$RES" \
           --system "$BUILD/system.img" --disk "$BUILD/sysdisk.img"
 else
     echo "ERROR: 缺少 $FONT_VOL_IN 或 $BUILD/fontdemo.elf —— 文字栈没装进系统卷" >&2

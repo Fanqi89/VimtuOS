@@ -78,3 +78,8 @@ int wl_surface_app_icon(int surf, unsigned char* out, unsigned cap) {
 int wl_text_raster(struct v64_text_req* req) {
     return (int)__v64_int80(V64_NR_TEXT_RASTER, (long)(unsigned long)req, 0, 0, 0);
 }
+
+/* ★ 第三十一批：36 = wl_surface_geom(surf, out[4]) —— 读自己窗口的装饰框矩形 (x,y,w,h)（4×int32，16 B） */
+int wl_surface_geom(int surf, int* out_xywh) {
+    return (int)__v64_int80(V64_NR_WL_SURFACE_GEOM, (long)surf, (long)(unsigned long)out_xywh, 0, 0);
+}

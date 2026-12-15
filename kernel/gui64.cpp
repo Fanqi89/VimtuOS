@@ -3515,7 +3515,22 @@ void app_about_open64() {
 
 // ★ P5：回收站窗口整个搬到 desktopops64.cpp（内容/恢复/永久删除+二次确认/空状态都在那里）；
 // 这里保留 app_recycle_open64 这个应用契约入口（[APP] recycle opened 打点也在那边打）。
-void app_recycle_open64() { desktopops64_recycle_open64(); }
+// ★ 第三十一批：回收站窗口搬 ring-3 —— 入口按**注册表 exec** 分派（唯一开关 = kernel/app64.cpp 的
+//   APP_ID_RECYCLE 那一行）：exec 以 '/' 开头（出厂 = /bin/recycle.elf）-> 起 ring-3 进程（与
+//   calc/notepad 同一套 appload_push）；否则（builtin:recycle = 单变量反向对照）-> 原来的内核窗口。
+//   `[APP] recycle opened` 打点两边各自照原格式打（ring-3 应用自己打）。
+//   所有入口（桌面图标双击 / 右键「打开」/ Dock / 开始菜单 / 会话恢复 / builtin:recycle 分派）都走这里。
+void app_recycle_open64() {
+    const int n = app64_registry_count64();
+    for (int i = 0; i < n; i++) {
+        if (app64_reg_id64(i) == APP_ID_RECYCLE) {
+            const char* ex = app64_reg_exec64(i);
+            if (ex && ex[0] == '/') { (void)app_launch_exec64(ex, "recycle"); return; }
+            break;
+        }
+    }
+    desktopops64_recycle_open64();
+}
 
 // ==================== ★ 应用注册表启动入口（开始菜单 / 桌面快捷方式共用）====================
 // 谁调用：startmenu64（固定格/全部应用列表/搜索结果）与 desktopops64（双击/右键打开）。

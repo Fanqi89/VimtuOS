@@ -235,6 +235,8 @@ int64_t wl64_surface_set_app64(uint64_t, uint64_t)                     __attribu
 int64_t wl64_surface_app_icon64(uint64_t, uint64_t, uint64_t)          __attribute__((weak));
 // ★ v0.14.1：35 = wl_surface_resize(surf, w, h)（ring3 窗口改自己的客户区尺寸）。同一条 weak 纪律。
 int64_t wl64_surface_resize64(uint64_t, uint64_t, uint64_t)            __attribute__((weak));
+// ★ 第三十一批：36 = wl_surface_geom(surf, out)（ring3 读自己窗口的装饰框矩形）。同一条 weak 纪律。
+int64_t wl64_surface_geom64(uint64_t, uint64_t)                         __attribute__((weak));
 // ★ A4-5：信号投递（kernel/sig64.cpp）**两份内核都链**它，所以这里是强引用（不是弱引用）；
 //   它内部对 proc64 的访问才是弱引用（安装内核没有进程表 -> 只做参数校验，如实不投递）。
 static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
@@ -273,6 +275,7 @@ int desktopops64_vrecycle_count64()          __attribute__((weak));
 int desktopops64_vrecycle_kinds64(int*, int) __attribute__((weak));
 int desktopops64_vrecycle_restore64(int)     __attribute__((weak));
 int desktopops64_vrecycle_delete64(int)      __attribute__((weak));
+int desktopops64_count64()                   __attribute__((weak));   // ★ 第三十一批：ABI 54 op=3（桌面项总数 g_n）
 
 // task64.cpp 提供（安装程序内核不链接它 -> weak 引用后按"没有调度器"处理）
 extern "C" void     task_sleep_ms64(uint32_t ms) __attribute__((weak));
@@ -3664,6 +3667,19 @@ static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3) {
         dbg64_line_end64();
         return (rc == 0) ? 0 : -LX64_ENOENT;
     }
+    if (op == RVIRT64_OP_DESKTOP64) {                    // ★ 第三十一批：desktop() —— 桌面项总数（g_n）
+        if (!desktopops64_count64) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        const int dn = desktopops64_count64();
+        dbg64_line_begin64();
+        dbg64_str("[RV64] desktop n=");
+        dbg64_dec((uint64_t)(dn > 0 ? dn : 0));
+        dbg64_nl();
+        dbg64_line_end64();
+        return (int64_t)(dn > 0 ? dn : 0);
+    }
     syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
     return -LX64_EINVAL;
 }
@@ -4549,6 +4565,12 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     case 35:                                                    // wl_surface_resize(surf, w, h)
         ret = wl64_surface_resize64 ? wl64_surface_resize64(a1, a2, a3) : -1;
         if (!wl64_surface_resize64) syscall64_deny64(nr, a1);
+        break;
+    // ★ 第三十一批：36 = wl_surface_geom(surf, out_uptr) —— ring3 读自己窗口的装饰框矩形 (x,y,w,h)
+    //   （ring-3 回收站窗口打 geom/row/btn 屏幕坐标用）。语义/权限/错误码：kernel/wl64.h 的 36 号段。
+    case 36:                                                    // wl_surface_geom(surf, out_uptr)
+        ret = wl64_surface_geom64 ? wl64_surface_geom64(a1, a2) : -1;
+        if (!wl64_surface_geom64) syscall64_deny64(nr, a1);
         break;
     // ★ 本批：用户态设备映射（48 pci_map_bar）。语义/权限/错误码：kernel/syscall64.h 的那一段。
     //   第 4 个参数（out_len）在 r10 —— 与 fb_flip(10) 同款（自有 ABI 只有 rdi/rsi/rdx + r10）。

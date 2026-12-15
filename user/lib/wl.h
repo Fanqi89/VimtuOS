@@ -97,6 +97,10 @@ struct v64_text_req {
  *   -1 = 不是自己的 surface（也不是注册合成器）。
  *   成功后内核会给拥有者投一条 ev.type == V64_WL_EV_RESIZE 的事件（x=新 w、y=新 h）。 */
 #define V64_NR_WL_SURFACE_RESIZE  35
+/* ★ 第三十一批：36 = wl_surface_geom(surf, out[4]) —— ring3 读**自己窗口的装饰框矩形** (x,y,w,h)。
+ *   out = int32[4]（16 B）；返回 0 / -1 EPERM / -2 EFAULT / -3 ENOENT。只读、零副作用、不打点。
+ *   语义与 kernel/wl64.h 的 WL64_ABI_SURFACE_GEOM64 段逐条一致（正常 = (x,y,w,h)；折叠 h=25；最大化 = 屏）。 */
+#define V64_NR_WL_SURFACE_GEOM    36
 
 
 /* 错误码（与 kernel/wl64.h 的 WL64_* 逐值一致） */
@@ -141,6 +145,7 @@ int wl_surface_set_decor(int surf, unsigned flags, const char* title);   /* ★ 
 int wl_surface_ctl(int surf, int action);                                /* ★ v0.11.2：30 */
 int wl_surface_title(int surf, char* out, unsigned cap);                 /* ★ v0.11.2：29 */
 int wl_surface_resize(int surf, int w, int h);                           /* ★ v0.14.1：35 */
+int wl_surface_geom(int surf, int* out_xywh);                           /* ★ 第三十一批：36（读装饰框矩形） */
 
 /* ★ v0.11.4：标题覆盖率位图 / 应用身份 / 应用图标（语义见上面 V64_NR_WL_SURFACE_TITLE_ALPHA 段） */
 int wl_surface_title_alpha(int surf, unsigned char* out, unsigned cap);   /* 31；返回 (w<<16)|h */

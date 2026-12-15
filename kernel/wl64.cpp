@@ -1993,6 +1993,24 @@ int64_t wl64_surface_resize64(uint64_t surf, uint64_t w, uint64_t h) {
     return 0;
 }
 
+// ★ 第三十一批：36 = wl_surface_geom(surf, out_uptr) —— 客户端读自己窗口的装饰框矩形 (x,y,w,h)
+//   与 wl64_frame_of64 / 合成器导出的同一把尺子；只读、零副作用、不打点。
+//   权限：拥有者进程 或 注册合成器（与 27/28/29/35 同一条）。
+int64_t wl64_surface_geom64(uint64_t surf, uint64_t out_uptr) {
+    const int64_t pid = wl64_pid64();
+    if (pid <= 0) return WL64_EPERM64;
+    Wl64Surface* s = wl64_find64((uint32_t)surf);
+    if (!s) return WL64_ENOENT64;
+    const bool owner = (s->pid == (int32_t)pid);
+    if (!owner && !wl64_is_wm64(pid)) return WL64_EPERM64;
+    if (!user64_range_ok64(out_uptr, 16)) return WL64_EFAULT64;
+    int32_t v[4];
+    wl64_frame64(s, &v[0], &v[1], &v[2], &v[3]);
+    int32_t* o = (int32_t*)(uintptr_t)out_uptr;
+    o[0] = v[0]; o[1] = v[1]; o[2] = v[2]; o[3] = v[3];
+    return 0;
+}
+
 // 29 wl_surface_title(surf, out, cap)：把标题栏文字读给合成器（★ v0.11.2）
 //   为什么需要：装饰归合成器画，标题文字得由合成器渲染 —— 它必须有办法**读到**标题。
 //   （28 号是客户端写给内核，29 号是合成器从内核读回；方向相反，不合并。）

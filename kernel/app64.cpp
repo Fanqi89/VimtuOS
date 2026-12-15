@@ -533,7 +533,7 @@ static const AppRegRec64 kBuiltinApps64[] = {
     { "任务管理器", "Task Manager",   "/bin/taskmgr.elf",     "tmgr",        "tmgr taskmgr process",          APP_ID_TMGR,     1, 0, 0, 0 },   // 第二十二批：搬到 /bin/taskmgr.elf（反向对照改回 builtin:tmgr）
     { "系统监视器", "System Monitor", "/bin/monitor.elf",  "monitor-app", "monitor perf",                  APP_ID_MONITOR,  1, 0, 0, 0 },   // 第二十三批：搬到 /bin/monitor.elf（反向对照改回 builtin:monitor）
     { "关于",       "About VimtuOS",  "/bin/about.elf",    "about",       "about version",                 APP_ID_ABOUT,    1, 0, 0, 0 },   // 第二十三批：搬到 /bin/about.elf（反向对照改回 builtin:about）
-    { "回收站",     "Recycle Bin",    "builtin:recycle",  "recycle",     "recycle trash bin",             APP_ID_RECYCLE,  1, 0, 0, 0 },
+    { "回收站",     "Recycle Bin",    "/bin/recycle.elf",  "recycle",     "recycle trash bin",             APP_ID_RECYCLE,  1, 0, 0, 0 },   // 第三十一批：搬到 /bin/recycle.elf（反向对照改回 builtin:recycle）
     // 用户态程序（卷里的文件；不是内核窗口）——"内置软件"也有注册表条目，开始菜单必须能看到
     // ★ v0.12.13：/bin/store（旧应用商店）已按用户要求**删除**，这条注册表项一并去掉；
     //   否则开始菜单/搜索还会列出可点但必然启动失败的"商店"。

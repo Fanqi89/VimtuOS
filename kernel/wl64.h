@@ -407,6 +407,17 @@ int64_t wl64_surface_ctl64(uint64_t surf, uint64_t action);
 //   权限：拥有者进程 或 注册合成器（与 27/28 号同一条）。
 static const uint32_t WL64_ABI_SURFACE_RESIZE64  = 35;
 int64_t wl64_surface_resize64(uint64_t surf, uint64_t w, uint64_t h);   // 35（★ v0.14.1）
+// ★ 第三十一批：36 = wl_surface_geom(surf, out_uptr) —— ring3 客户端**读自己窗口的装饰框矩形**。
+//   为什么需要：ring-3 回收站窗口（/bin/recycle.elf）要打 `[RECYCLE64] geom/row/btn … x= y= w= h=` 与
+//   `[RECYCLE64] confirm dialog confirm_btn=x,y-wxh cancel_btn=x,y-wxh`（**屏幕绝对坐标**，既有自动验收
+//   照这些坐标点击），而 surface 的屏幕位置由内核 wl64_place64 按槽位算 —— 客户端此前无从得知
+//   （23/24 号 export/map 只给合成器；seat 事件里的 ev.x/ev.y 只有点击那一刻才有）。
+//   语义：把 wl64_frame_of64 的四个量 (x, y, w, h) 按 4×int32 写到 out_uptr（16 B；与合成器导出同一把尺子：
+//   正常 = (x,y,w,h)；折叠 = (x,y,w,25)；最大化 = (0,0,fb_w,fb_h)；最小化 h=0）。
+//   返回 0 成功；-1 EPERM（不是自己的 surface，也不是注册合成器）；-2 EFAULT（out 不在用户可写范围）；
+//   -3 ENOENT（没有这个 surface）。**只读、零副作用、不打点**（每次窗口创建/重开才调一次）。
+static const uint32_t WL64_ABI_SURFACE_GEOM64    = 36;
+int64_t wl64_surface_geom64(uint64_t surf, uint64_t out_uptr);          // 36（★ 第三十一批）
 // 29（★ v0.11.2）：读标题栏文字（合成器画标题用）。返回写入的字节数（含结尾 0），负 = 错误。
 int64_t wl64_surface_title64(uint64_t surf, uint64_t out_uptr, uint64_t cap);
 // ★ v0.11.4：31 标题覆盖率位图 / 32 应用身份 / 33 应用图标（语义见上面常量段）

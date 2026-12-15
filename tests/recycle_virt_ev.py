@@ -48,8 +48,9 @@
   B1-2  拖 kind=0（我的电脑）到回收站图标（(24,24) -> 回收站中心 (48,132)）：
           [DESK64] drag to recycle idx=<i> kind=0 target=<j>
           [RECYCLE64] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1
-  B1-3  双击回收站图标 -> 窗口：
-          [APP] recycle opened + [RECYCLE64] files why=open n=0 virt=1 vol=<n>
+  B1-3  双击回收站图标 -> 窗口（★ 第三十一批起窗口在 ring-3：/bin/recycle.elf；[RECYCLE64] 行格式与内核窗口
+          逐字相同，另有 [APPREG64] appload exec=/bin/recycle.elf + [WL64] surface create … pos= + [DOCK64] ext-add）：
+          [APP] recycle opened + [RECYCLE64] files why=open n=0 virt=1 vol=67
           [RECYCLE64] geom x= y= w= h= client=WxH row_h=26
           [RECYCLE64] row idx=0 x= y= w= h=
           [RECYCLE64] count n=1 desktop=2
@@ -63,11 +64,13 @@
           + 还原后桌面 kinds 必须回到 {0,1,2}（我的电脑 又回到桌面；重新解析 desk_items）
   B1-7  `run /bin/rvirtprobe list` -> RV54 list rc=0 n=0 kinds=- + [RV64] list n=0 cap=8 kinds=-
   B1-8  **P2 像素判据**（关掉并重开回收站窗口 -> 行没了）：
-          Ctrl+Shift+W 最小化全部窗口 -> 双击回收站图标把还活着的窗口唤回（[UI] desktop icon open kind=1）
-          -> 点标题栏关闭按钮 X（gui64.cpp: bx = x+w-1-90、b=(mx-bx)/30、b==2 关窗；中心 = (x+w-16, y+13)）
-          -> 串口 [DOCK64] run-del win= 证明窗口真被销毁
-          -> 再双击桌面回收站图标 -> 新窗口：[RECYCLE64] files why=open n=0 virt=0、
-             [RECYCLE64] geom（应与 P1 同几何）、[RECYCLE64] count n=0 desktop=3（还原后桌面回 3 项）、且**没有** row idx= 行
+          ★ 第三十一批：窗口在 ring-3 —— Ctrl+Shift+W 只最小化内核 Window（gui64.cpp top_visible_win64），
+          对 ring-3 surface 无效；每次双击桌面图标 = 新进程新窗口（不再「唤回旧窗」）。流程改为：
+          点当前窗口标题栏关闭按钮 X（中心 = (x+w-16, y+12)；装饰框 X 点击带 [y+2, y+24)，与内核窗口同带）
+          -> 串口 [DOCK64] run-del win= **且** [WL64] ctl id= … action=close … destroyed=1 证明窗口真被销毁
+          -> 再双击桌面回收站图标 -> 新进程/新窗口：[RECYCLE64] files why=open n=0 virt=0、
+             [RECYCLE64] geom（新进程可能换槽位；几何变了就按新 geom 重算行矩形）、
+             [RECYCLE64] count n=0 desktop=3（还原后桌面回 3 项）、且**没有** row idx= 行
           -> 截图，按 P2-a / P2-b 两条判（口径见下面「P2 像素口径」）
   B1-9  `run /bin/rvirtprobe badop`   -> RV54 badop rc=-22   + [SYSCALL] deny nr=54 arg=…7  （op=7 -> -EINVAL）
   B1-10 `run /bin/rvirtprobe badkind` -> RV54 badkind rc=-22 + [SYSCALL] deny nr=54 arg=…C8（kind=200 -> -EINVAL）
@@ -91,17 +94,20 @@
 ===================== --expect off（单变量反向对照：RVIRT64_CHANNEL 0）=====================
   只改 syscall64.cpp 那一行开关（scratch/rvirt_line.py off）：case 54 直接 -ENOSYS(-38) + [SYSCALL] deny。
   （必须在 GHOST64_DRAG 1 的构建上跑：闸门是 RVIRT64_CHANNEL，不是残影拖动。）
-  判据 = 「看不到也还原不了虚拟行」：
-    O1  boot #1 拖 kind=0（我的电脑）进回收站 + 开回收站窗口：内核窗口**照旧**
-        看得到虚拟行（files why=open n=0 virt=1 + row idx=0 + count n=1 desktop=2）+ P1 像素判据（>= 40）
+  ★ 第三十一批：回收站窗口搬到 ring-3 后，**窗口读虚拟项也走 ABI 54** —— 通道被撤时 ring-3 窗口拿不到
+    虚拟项（照实画「空」：virt=0、没有 row 行）。旧口径（内核窗口「照旧看得到虚拟行 + P1 像素 >= 40」）
+    是内核窗口时代的语义；ring-3 现实下改成同一枚闸门的镜像判据（ABI 判据一条不删、门槛不动）：
+    O1  boot #1 拖 kind=0（我的电脑）进回收站（[RECYCLE64] add … persisted=1 仍由内核打）+ 开回收站窗口：
+          ring-3 窗口读不到虚拟项 -> files why=open n=0 virt=0、count n=0 desktop=2、**没有** row idx= 行；
+          P1off 像素（负对照）：按 geom 算 row-0 矩形，行文字带（上半 12px）暗像素 < 40（没有行被画上屏）
     O2  `list`    -> RV54 list rc=-38 n=-38 kinds=- + [SYSCALL] deny nr=54 arg=…0；整份日志没有 [RV64] 行
     O3  `restore 0` -> RV54 restore kind=0 rc=-38 + deny arg=…1；且**没有** [RECYCLE64] restore kind=0 行
     O4  `badop`   -> RV54 badop rc=-38（通道关闭先于任何 op 校验）+ deny arg=…7
-    O5  虚拟行**还在**：最小化终端让回收站窗口重新露出来，同一 row-0 矩形再数暗像素 >= 40
-          （+ count n=1 desktop=2 仍在、没有窗口被关掉）
+    O5  虚拟项仍在内核里、窗口没被关：没有 [RECYCLE64] row idx= 行、没有 [DOCK64] run-del win= 行
     O6  落盘：cfg.ui.desktop.icons == "1,2|0"（ring-3 的写从未发生；我的电脑 仍留在回收站里）
-    O7  boot #2：init set=1,2|0 recycle=1；桌面 kinds 恰好 {1,2}；回收站窗口仍 files why=open n=0 virt=1
-          + count n=1 desktop=2（虚拟项跨重启存活）；`list` -> rc=-38；没有 [RV64] 行
+    O7  boot #2：init set=1,2|0 recycle=1（虚拟项跨重启存活的内核侧证据）；桌面 kinds 恰好 {1,2}；
+          回收站窗口仍 files why=open n=0 virt=0 + count n=0 desktop=2（通道门控：跨重启仍不可见）；
+          `list` -> rc=-38；没有 [RV64] 行
     两次开机都不得出现：PANIC / TRIPLE FAULT / [SYSCALL] enosys nr=54
 
 ===================== P2 像素口径（如实写在这里，免得读脚本的人以为放水）=====================
@@ -400,6 +406,14 @@ def row_band(rect):
     return (rect[0], rect[1], rect[2], max(1, min(ROW_TEXT_BAND_H, rect[3])))
 
 
+def row0_rect_from_geom(geom):
+    """从窗口几何算第 0 行矩形（屏幕绝对坐标）—— 两边同一把尺子：
+    kernel/desktopops64.cpp rec_row_rect = (client_x+8, client_y+34, client_w-16, 24)，client=(x+1, y+25, w-2, h-26)；
+    user/apps/recycle.c rc_row_rect 逐式相同（client (1,25) + surface 原点 = [WL64] surface create 的 pos）。"""
+    gx, gy, gw, gh = geom
+    return (gx + 9, gy + 59, gw - 18, 24)
+
+
 def pixel_dark(vm, mon, tmp, tag, rect, count=3, gap=1.0):
     """settle（有界）-> 连拍 count 帧 -> 返回 (最佳暗像素数, 该帧路径, [(帧名, 值), ...])。
 
@@ -420,22 +434,27 @@ def pixel_dark(vm, mon, tmp, tag, rect, count=3, gap=1.0):
     return vals[best_i][1], shots[best_i], vals
 
 
-def close_recycle_by_x(vm, mon, geom, tries=2):
-    """点回收站窗口标题栏的关闭按钮（X）把它真的销毁（gui64.cpp:4076-4081）。
+def close_recycle_by_x(vm, mon, geom, tries=2, wl_ctl=False):
+    """点回收站窗口标题栏的关闭按钮（X）把它真的销毁。
 
-    几何（gui64.cpp: BORDER=1、BTN_W=30、TITLE_H=24）：
-        bx = x + w - BORDER - BTN_W*3 = x + w - 91；按钮判定 b = (mx - bx)/BTN_W；
-        b == 2 -> gui64_destroy_window；命中带 my ∈ [y+2, y+24)
-      -> 关闭按钮中心 = (x + w - 16, y + 13)
-    成功判据：串口出现 `[DOCK64] run-del win=`（gui64_destroy_window -> dock64_on_window_close64）。
+    几何（gui64.cpp: BORDER=1、BTN_W=30、TITLE_H=24；**ring-3 surface 的装饰框用同一把尺子**：
+        标题栏按钮点击带 [y+2, y+24)、bx = x + w - 1 - 90、b=(mx-bx)/30、b==2 关窗）：
+        -> 关闭按钮中心 = (x + w - 16, y + 12)（y+13 也在带内；ring-3 合成器画/判的装饰框同带）
+    成功判据：
+      * 内核窗口（builtin:recycle）：`[DOCK64] run-del win=`（gui64_destroy_window -> dock64_on_window_close64）；
+      * ring-3 窗口（/bin/recycle.elf，第三十一批）：**同时**有 `[DOCK64] run-del win=` 与
+        `[WL64] ctl id=… action=close … destroyed=1`（wl64_surface_ctl64 + dock ext-del）；
+        wl_ctl=True 时等后者也出现（第二段判据由调用方再断言）。
     """
     gx, gy, gw, gh = geom
-    cx, cy = gx + gw - 16, gy + 13
+    cx, cy = gx + gw - 16, gy + 12
     for _ in range(tries):
         since = len(vm.log())
         goto_abs(mon, cx, cy)
         ex.single_click_at(mon)
         if vm.wait_log("[DOCK64] run-del win=", 4, since):
+            if wl_ctl:
+                vm.wait_log("[WL64] ctl id=", 4, since)
             return True
         time.sleep(0.6)
     return False
@@ -610,41 +629,74 @@ def main():
             raise RuntimeError("阶段 2 失败：我的电脑没进回收站（serial=%s）" % s1)
 
         # ==================== 阶段 3：双击回收站 -> 窗口 + P1 像素 ====================
-        print("=== 阶段 3：双击回收站图标 -> 内核窗口显示虚拟行（+ P1 像素判据）===")
+        print("=== 阶段 3：双击回收站图标 -> ring-3 窗口显示虚拟行（+ P1 像素判据）===")
         since = len(vm.log())
         opened_rec = False
         if rec is not None and desk_icon_hit(vm, mon, rec):
             ex.double_click(mon)
             opened_rec = vm.wait_log("[APP] recycle opened", 15, since)
         check("boot1：双击桌面回收站图标 -> 回收站窗口打开（[APP] recycle opened）", opened_rec)
-        m_f = dd.wait_re(vm, r"\[RECYCLE64\] files why=open n=0 virt=1(?: vol=\d+)?", 20, since)
-        check("boot1：窗口行来自虚拟项（[RECYCLE64] files why=open n=0 virt=1）",
-              m_f is not None, m_f.group(0) if m_f else "（缺行）")
+        m_ap = dd.wait_re(vm, r"\[APPREG64\] appload exec=/bin/recycle\.elf pid=(\d+) kind=elf rc=0", 10, since)
+        check("boot1：窗口由 ring-3 进程 /bin/recycle.elf 打开（[APPREG64] appload exec=/bin/recycle.elf … kind=elf rc=0）",
+              m_ap is not None, m_ap.group(0) if m_ap else "（缺行）")
+        if args.expect == "on":
+            m_f = dd.wait_re(vm, r"\[RECYCLE64\] files why=open n=0 virt=1(?: vol=\d+)?", 20, since)
+            check("boot1：窗口行来自虚拟项（[RECYCLE64] files why=open n=0 virt=1）",
+                  m_f is not None, m_f.group(0) if m_f else "（缺行）")
+        else:
+            # ★ 第三十一批：ring-3 窗口读虚拟项走 ABI 54；通道被撤（RVIRT64_CHANNEL 0）时读不到 -> virt=0
+            m_f = dd.wait_re(vm, r"\[RECYCLE64\] files why=open n=0 virt=0(?: vol=\d+)?", 20, since)
+            check("boot1[off]：ring-3 窗口读不到虚拟项（ABI 54 通道被撤 -> [RECYCLE64] files why=open n=0 virt=0）",
+                  m_f is not None, m_f.group(0) if m_f else "（缺行）")
         m_g = dd.wait_re(vm, r"\[RECYCLE64\] geom x=(\d+) y=(\d+) w=(\d+) h=(\d+) client=\d+x\d+ row_h=\d+",
                          15, since)
         check("boot1：回收站窗口几何打点（[RECYCLE64] geom … row_h=）",
               m_g is not None, m_g.group(0) if m_g else "（缺行）")
-        m_r = dd.wait_re(vm, r"\[RECYCLE64\] row idx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)", 15, since)
-        check("boot1：虚拟行几何打点（[RECYCLE64] row idx=0 x= y= w= h=）",
-              m_r is not None, m_r.group(0) if m_r else "（缺行）")
-        m_c = dd.wait_re(vm, r"\[RECYCLE64\] count n=1 desktop=2", 15, since)
-        check("boot1：回收站计数（[RECYCLE64] count n=1 desktop=2）",
-              m_c is not None, m_c.group(0) if m_c else "（缺行）")
+        if args.expect == "on":
+            m_r = dd.wait_re(vm, r"\[RECYCLE64\] row idx=0 x=(\d+) y=(\d+) w=(\d+) h=(\d+)", 15, since)
+            check("boot1：虚拟行几何打点（[RECYCLE64] row idx=0 x= y= w= h=）",
+                  m_r is not None, m_r.group(0) if m_r else "（缺行）")
+            m_c = dd.wait_re(vm, r"\[RECYCLE64\] count n=1 desktop=2", 15, since)
+            check("boot1：回收站计数（[RECYCLE64] count n=1 desktop=2）",
+                  m_c is not None, m_c.group(0) if m_c else "（缺行）")
+        else:
+            m_r = None
+            n_rows0 = len(re.findall(r"\[RECYCLE64\] row idx=", vm.log()[since:]))
+            check("boot1[off]：通道关闭 -> 窗口里没有 [RECYCLE64] row idx= 行（虚拟项读不到、不假装有行）",
+                  n_rows0 == 0, "row 行数=%d" % n_rows0)
+            m_c = dd.wait_re(vm, r"\[RECYCLE64\] count n=0 desktop=2", 15, since)
+            check("boot1[off]：窗口计数 [RECYCLE64] count n=0 desktop=2（虚拟项在窗口里不可见）",
+                  m_c is not None, m_c.group(0) if m_c else "（缺行）")
         geom1 = tuple(int(m_g.group(i)) for i in (1, 2, 3, 4)) if m_g else None
         row_rect = tuple(int(m_r.group(i)) for i in (1, 2, 3, 4)) if m_r else None
         p1_full, p1_band, p1_path = -1, -1, ""
-        if row_rect is not None:
-            band1 = row_band(row_rect)
-            p1_full, p1_path, vals = pixel_dark(vm, mon, tmp, "p1", row_rect)
-            p1_band = mev.dark_pixels(p1_path, band1[0], band1[1],
-                                      band1[0] + band1[2], band1[1] + band1[3]) if p1_path else -1
-            check("P1 像素判据：row-0 矩形内暗像素 >= 40（虚拟行真的画上屏）", p1_full >= 40,
-                  "行矩形 x=%d y=%d w=%d h=%d；暗像素=%d（帧 %s：%s）；行文字带(上半 %dpx)=%d"
-                  % (row_rect + (p1_full, os.path.basename(p1_path) if p1_path else "-", vals,
-                                 ROW_TEXT_BAND_H, p1_band)))
+        if args.expect == "on":
+            if row_rect is not None:
+                band1 = row_band(row_rect)
+                p1_full, p1_path, vals = pixel_dark(vm, mon, tmp, "p1", row_rect)
+                p1_band = mev.dark_pixels(p1_path, band1[0], band1[1],
+                                          band1[0] + band1[2], band1[1] + band1[3]) if p1_path else -1
+                check("P1 像素判据：row-0 矩形内暗像素 >= 40（虚拟行真的画上屏）", p1_full >= 40,
+                      "行矩形 x=%d y=%d w=%d h=%d；暗像素=%d（帧 %s：%s）；行文字带(上半 %dpx)=%d"
+                      % (row_rect + (p1_full, os.path.basename(p1_path) if p1_path else "-", vals,
+                                     ROW_TEXT_BAND_H, p1_band)))
+            else:
+                check("P1 像素判据：row-0 矩形内暗像素 >= 40（虚拟行真的画上屏）", False,
+                      "（没有 [RECYCLE64] row idx=0 行，量不了）")
         else:
-            check("P1 像素判据：row-0 矩形内暗像素 >= 40（虚拟行真的画上屏）", False,
-                  "（没有 [RECYCLE64] row idx=0 行，量不了）")
+            # off（反向对照的像素负判据）：ring-3 窗口没有虚拟行 -> 按 geom 算 row-0 矩形，
+            # 行文字带（上半 12px）必须没有字（暗像素 < 40）；空状态提示从 row.y+12 起笔，不落在这条带里。
+            rect_off = row0_rect_from_geom(geom1) if geom1 else None
+            vals = []
+            if rect_off is not None:
+                band_off = row_band(rect_off)
+                p1_full, p1_path, vals = pixel_dark(vm, mon, tmp, "p1off", rect_off)
+                p1_band = mev.dark_pixels(p1_path, band_off[0], band_off[1],
+                                          band_off[0] + band_off[2], band_off[1] + band_off[3]) if p1_path else -1
+            check("P1off 像素判据（负对照）：行文字带（上半 %dpx）暗像素 < 40 —— 窗口里没有虚拟行" % ROW_TEXT_BAND_H,
+                  rect_off is not None and 0 <= p1_band < 40,
+                  "行矩形=%s；带暗像素=%d；全高暗像素=%d（帧 %s：%s）"
+                  % (rect_off, p1_band, p1_full, os.path.basename(p1_path) if p1_path else "-", vals))
 
         # ==================== 阶段 4/5：终端 + 探针 ====================
         print("=== 阶段 4：打开终端（开始菜单 1 = 终端）-> 敲 `run /bin/rvirtprobe …` ===")
@@ -685,20 +737,23 @@ def main():
                 # ---------- 4d. P2 像素判据：关掉并重开回收站窗口 ----------
                 print("=== 阶段 5：P2 像素判据（关掉并重开回收站窗口 -> 虚拟行没了）===")
                 n_hot = minimize_all(vm, mon)
-                check("boot1[on]：最小化全部窗口（[UI] hotkey ctrl+shift+w minimize 命中 %d 次）" % n_hot,
+                check("boot1[on]：最小化热键仍工作（[UI] hotkey ctrl+shift+w minimize 命中 %d 次）" % n_hot,
                       n_hot >= 1)
                 time.sleep(0.5)
                 rec = desk_items(vm).get("回收站")
                 bg = len(vm.log())
                 if rec is not None and geom1 is not None and row_rect is not None:
-                    # (1) 双击桌面图标：窗口还活着 -> gui64_set_active 从最小态唤回（不打 files why=open）
-                    if desk_icon_hit(vm, mon, rec):
-                        ex.double_click(mon)
-                        dd.wait_re(vm, r"\[UI\] desktop icon open kind=1\b", 10, bg)
-                    # (2) 点标题栏 X：真销毁（[DOCK64] run-del win= 是销毁的独立见证）
-                    closed = close_recycle_by_x(vm, mon, geom1)
-                    check("boot1[on]：点标题栏 X 关掉回收站窗口（[DOCK64] run-del win= …）", closed)
-                    # (3) 再双击桌面回收站 -> 新窗口 -> 新的 files why=open n=0 virt=0
+                    # ★ 第三十一批：窗口在 ring-3（/bin/recycle.elf）—— Ctrl+Shift+W 只最小化内核 Window
+                    #   （gui64.cpp 的 top_visible_win64），对 ring-3 surface 无效；且每次双击桌面图标 =
+                    #   新进程新窗口（不再 gui64_set_active 唤回旧窗）。所以：先按 geom1 点**当前那个窗口**
+                    #   的标题栏 X 真销毁 -> 再双击桌面图标 -> 新进程/新窗口 -> 新的 files why=open n=0 virt=0。
+                    #   销毁的独立见证两条都要： [DOCK64] run-del win=（dock 侧）+
+                    #   [WL64] ctl id=… action=close … destroyed=1（wl64 侧）。
+                    closed = close_recycle_by_x(vm, mon, geom1, wl_ctl=True)
+                    wlctl = "[WL64] ctl id=" in vm.log()[bg:]
+                    check("boot1[on]：点标题栏 X 关掉回收站窗口（[DOCK64] run-del win= + [WL64] ctl … destroyed=1）",
+                          closed and wlctl,
+                          "closed=%s wlctl=%s" % (closed, wlctl))
                     bg2 = len(vm.log())
                     reopen_ok = False
                     if closed and desk_icon_hit(vm, mon, rec):
@@ -843,17 +898,13 @@ def main():
                 check("boot1[off]：内核拒绝打点 [SYSCALL] deny nr=54 arg=…7（op=7）",
                       re.search(r"\[SYSCALL\] deny nr=54 arg=0*7\b", r["seg"]) is not None,
                       last_deny(r["seg"]))
-            # 虚拟行还在：计数行 + 像素复核（按一次 Ctrl+Shift+W 最小化终端，回收站窗口重新露出来）
-            check("boot1[off]：回收站计数仍是 [RECYCLE64] count n=1 desktop=2（虚拟行还在）",
-                  dd.wait_re(vm, r"\[RECYCLE64\] count n=1 desktop=2", 5) is not None)
-            mon.key("ctrl-shift-w", wait=0.9)
-            time.sleep(0.8)
-            p_off, p_off_path, vals_off = pixel_dark(vm, mon, tmp, "off_still", row_rect)
-            check("boot1[off]：虚拟行仍在屏上（同一 row-0 矩形内暗像素 >= 40，与 on 的 P1 同阈值）",
-                  p_off >= 40,
-                  "行矩形=%s；暗像素=%d（帧 %s：%s）；P1=%d"
-                  % (row_rect, p_off, os.path.basename(p_off_path) if p_off_path else "-",
-                     vals_off, p1_full))
+            # ★ 第三十一批：回收站窗口已搬到 ring-3 —— 窗口读虚拟项走 ABI 54，通道被撤（RVIRT64_CHANNEL 0）
+            #   时窗口拿不到虚拟项（照实画「空」：没有 row 行）。「虚拟项仍在内核里」的独立证据：
+            #   ① 阶段 2 内核已打 [RECYCLE64] add … persisted=1；② 落盘 cfg.ui.desktop.icons == '1,2|0'；
+            #   ③ boot #2 的 [DESK64] init items=2 set=1,2|0 recycle=1。
+            #   像素判据已在阶段 3 用 P1off（行文字带暗像素 < 40，负对照）钉住。
+            check("boot1[off]：窗口里没有虚拟行可点（整份日志没有 [RECYCLE64] row idx= 行）",
+                  "[RECYCLE64] row idx=" not in vm.log())
             check("boot1[off]：回收站窗口没被关掉（没有 [DOCK64] run-del win= 行）",
                   "[DOCK64] run-del win=" not in vm.log())
             check("boot1[off]：配置自动落盘（[CONF64] autosave ok keys= …，拖动后 3 s 延迟）",
@@ -920,12 +971,15 @@ def main():
             check("boot2：回收站计数（[RECYCLE64] count n=0 desktop=2）", m_c3 is not None,
                   m_c3.group(0) if m_c3 else "（缺行）")
         else:
-            m_f2 = dd.wait_re(vm, r"\[RECYCLE64\] files why=open n=0 virt=1(?: vol=\d+)?", 20, since)
-            check("boot2：虚拟项跨重启存活（[RECYCLE64] files why=open n=0 virt=1）",
+            # ★ 第三十一批：ring-3 窗口读虚拟项走 ABI 54，通道被撤 -> 跨重启也看不见（virt=0 / count n=0）；
+            #   「虚拟项跨重启存活」改由内核侧两条钉住（上面已断言）：[DESK64] init items=2 set=1,2|0 recycle=1
+            #   与落盘 cfg.ui.desktop.icons == '1,2|0'。窗口侧是同一枚闸门的镜像判据（不降门槛）。
+            m_f2 = dd.wait_re(vm, r"\[RECYCLE64\] files why=open n=0 virt=0(?: vol=\d+)?", 20, since)
+            check("boot2[off]：通道被撤 -> ring-3 窗口仍看不到虚拟项（[RECYCLE64] files why=open n=0 virt=0）",
                   m_f2 is not None, m_f2.group(0) if m_f2 else "（缺行）")
-            m_c3 = dd.wait_re(vm, r"\[RECYCLE64\] count n=1 desktop=2", 15, since)
-            check("boot2：回收站计数（[RECYCLE64] count n=1 desktop=2）", m_c3 is not None,
-                  m_c3.group(0) if m_c3 else "（缺行）")
+            m_c3 = dd.wait_re(vm, r"\[RECYCLE64\] count n=0 desktop=2", 15, since)
+            check("boot2[off]：窗口计数 [RECYCLE64] count n=0 desktop=2（与 boot1 同：通道门控，虚拟项不可见）",
+                  m_c3 is not None, m_c3.group(0) if m_c3 else "（缺行）")
         # 终端 -> 探针 list
         check("boot2：打开终端（开始菜单 1 = 终端 -> [APP] term opened）", open_terminal(vm, mon))
         rx2 = r"RV54 list rc=0 n=0 kinds=-" if args.expect == "on" else r"RV54 list rc=-38 n=-38 kinds=-"
