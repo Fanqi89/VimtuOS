@@ -66,6 +66,7 @@ struct Wm64SurfaceInfo {
 #define V64_WM_COLLAPSED     0x10u   /* 已折叠：只画 25px 标题带，客户区内容不合成 */
 #define V64_WM_MAXED         0x20u   /* 最大化：装饰框 = 整屏；客户区内容按比例缩放铺满（v0.11.3） */
 #define V64_WM_MINIMIZED     0x40u   /* ★ v0.11.3：最小化收容到 Dock（整窗摘掉；点 Dock 项恢复） */
+#define V64_WM_NOHIT         0x80u   /* ★ 第三十四批：纯覆盖层（28 号 flags=0x2）= 不当命中目标；wm_hit 跳过（wmpanel 这类可点裸面不受影响） */
 
 /* ---- 24 的出参：缓冲页的映射结果（16 B POD）。
  * 像素地址 = va + shm_off + y*(w*4) + x*4（pitch = surface 宽 * 4，格式 XRGB8888）。 ---- */

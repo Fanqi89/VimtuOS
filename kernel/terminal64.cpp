@@ -3972,7 +3972,8 @@ static bool cmd_proc(TerminalState* ts, const char* sub, const char* arg1, const
                 return false;
             }
         }
-        if (expect_alive) panic64_watchdog_unpause64();
+        /* ★ 第三十四批：此处原有一次**重复**的 unpause（expect_alive 的正常路径已在上面块尾解过一次）。
+         *   看门狗 pause 改成深度计数（panic64.cpp g_pause_depth）后，多解一次会扣掉外层暂停 -> 删掉。 */
         if (pid < 0) {
             ts_puts(ts, "proc run: process keeps dying early (see [USER64] enter FAILED in serial log)\n");
             return false;
@@ -5083,6 +5084,10 @@ static void shell_exec(TerminalState* ts, const char* line) {
                 ts_put_u64(ts, (uint64_t)(code < 0 ? -code : code));
             }
             ts_putc(ts, (uint32_t)'\n');
+            /* ★ 第三十四批：整条打点用行锁（与 elf64.cpp:1365 的 [ELF64] load 同款）——
+             *   原先没有 line_begin/end，多任务并发时会被别的行插进中间（实测 `via=proc pid` 与
+             *   ` code=0` 之间被 `[PROC64] task pid=…` 切断），自动验收的 grep 随之假红。 */
+            dbg64_line_begin64();
             dbg64_str("[ELF64] run cmd path=");
             dbg64_str(path);
             dbg64_str(" rc=");
@@ -5098,6 +5103,7 @@ static void shell_exec(TerminalState* ts, const char* line) {
                 dbg64_str(" via=shared");
             }
             dbg64_nl();
+            dbg64_line_end64();
             ok = (rc == 0);                                    // ★ 成功/失败照旧反映到 shell 的 $?
                                                                //   （A3 下半改这条命令时误删过这一行）
         }

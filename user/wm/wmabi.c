@@ -24,9 +24,6 @@ int wl_seat_post(struct Wl64SeatEvent* ev) {
     return (int)__v64_int80(V64_NR_WL_SEAT_POST, (long)(unsigned long)ev, 0, 0, 0);
 }
 
-/* ★ W3 第二批：27 号。xy 打包口径与 17 号 damage 一致：低 32 位 = x，高 32 位 = y（都按有符号解释）。 */
-int wl_surface_move(int surf, int x, int y) {
-    const unsigned long xy = (unsigned long)(unsigned int)x |
-                             ((unsigned long)(unsigned int)y << 32);
-    return (int)__v64_int80(V64_NR_WL_SURFACE_MOVE, (long)surf, (long)xy, 0, 0);
-}
+/* ★ 第三十四批：27 号 wl_surface_move 的包装移到 user/lib/wl.c（lib_wl.o）—— 本文件不再重复定义，
+ *   否则 wm 链接时 lib_wl.o 与 wmabi.o 各一份 -> duplicate symbol wl_surface_move（实测 build 红了）。
+ *   wmabi.h 的声明保留（wm 用 lib_wl.o 那份；签名/打包口径逐字节一致：x | y<<32）。 */

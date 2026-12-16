@@ -370,6 +370,35 @@ static const uint64_t NETRAW64_RX_MAX64   = 2048;  // e1000 单个 RX 缓冲
 //        （ring-3 回收站窗口要打 `[RECYCLE64] count n=<virt> desktop=<g_n>` / `restore … desktop=<g_n>`；
 //          此前这个数只有内核窗口读得到）。desktopops64 不在（安装内核）-> 与 op=0 同口径 -ENOSYS；被拒照打 [SYSCALL] deny。
 //        打点：`[RV64] desktop n=<g_n>`。**只读**（与 op=0 一样不改任何状态）。
+//   ★ 第三十四批（explorer 跨窗口接口批；单变量开关 = kernel/cross64.h 的 EXPLORER_CROSS64_CHANNEL）：
+//   op=4 lookup(xy, out_va)   —— 「这点是什么」落点查询（只读；0 行新策略，只转发既有判定）
+//        xy：a2 = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32)（i32 有符号）
+//        out_va：24 B 定长记录（RVIRT64_LOOKUP_SIZE64；LE）：
+//          +0  u8  kind   0=无(桌面空白) 1=窗口 2=桌面图标 3=回收站图标 4=Dock 5=任务栏 6=开始菜单
+//          +1  u8  rsvd   0           +2 u16 rsvd 0
+//          +4  i32 idx    kind=2/3：桌面项下标（desktopops64_hit64）；其它 = -1
+//                         ★ 如实边界：kind=1（内核窗口）也只给 -1 —— gui64_hit_window64 只有 bool，不暴露内核窗口 id
+//          +8  i32 x      kind=2/3：命中格（x-4,y-4,56,70，与 desktopops64_hit64 同一格）；kind=4/5：整条（Dock/任务栏）；kind=6：整屏；其它 0
+//          +12 i32 y      +16 i32 w      +20 i32 h
+//        判定顺序**照内核 explorer 的 exp_desktop_target（explorer64.cpp:4109-4117）**：
+//          ① gui64_hit_window64（内核 Window）→ 1；② dock_top>0 且 y>=dock_top → 4；
+//          ③ y>=screen_h-taskbar_h → 5；④ startmenu64_is_open64 → 6；⑤ desktopops64_hit64 → 2（kind==回收站 → 3）；
+//          ⑥ 否则 0。★ 如实边界：ring-3 surface（wm 窗口）不在这里（gui64 只认内核 Window）；
+//          wm 跑着时 ring-3 窗口的命中/路由是 wm 的事（21 号 dispatch 的 inside 字段）。
+//        -> 0 成功；-22 EINVAL（x/y 不在 [0,screen_w/h) —— 越界不钳成合法点）；
+//           -14 EFAULT（out_va 不在用户可写范围）；-38 ENOSYS（通道关 / 安装介质内核弱符号缺）。
+//        打点：`[RV64] lookup x=<n> y=<n> kind=<k> idx=<n>`（idx 为负打 -1；≤ RVIRT64_LOG_CROSS_MAX64 = 96 行）。
+//   op=5 drop_file(letter|is_dir, xy, path_va) —— 「把这个文件放到桌面 (x,y)」（真移动；转发 desktopops64_add_file_ex64）
+//        a2 = letter | (is_dir << 8)：letter='A'..'Z'/'a'..'z'（**源卷 = 入参**，按盘符查盘符表拿 vol）；0 = 当前卷；
+//             bit8 = 1 表示条目是目录；别的位必须为 0（否则 -22）
+//        a3 = 打包坐标（同 op=4）；a4 = path_va（用户路径，必须 '/' 开头，NUL 结尾；lx64_user_str64 读入）
+//        ★ 为什么不直接调旧 add_file64：旧函数 `(void)letter;` + `fs64_current_vol64()`（desktopops64.cpp:869/874）
+//          = 跨窗口全局卷（串卷缺陷）。op=5 的源卷走参数，旧 add_file64 行为一字不动（改成薄壳转调 ex 版）。
+//        -> 0 成功；-2 ENOENT（源不存在 / 移动失败 / 桌面没列出该名 —— 细分理由看 [DESK64] file add reject reason=）；
+//           -28 ENOSPC（桌面项已满 DESKOPS_MAX_ITEMS=16 —— 调用前按 desktopops64_count64() 判，不扩表）；
+//           -14 EFAULT（path 读不出）；-22 EINVAL（path 非绝对 / 空 / letter 非法 / a2 高位脏）；-38 ENOSYS。
+//        打点：`[RV64] drop_file letter=<L|-> x=<n> y=<n> rc=<0|-2|-28> path=<p>`（≤96 行）。
+//   op=6.. -> -EINVAL（op=6 to_recycle **只登记未实现**：带条件 · 下一批；不要把接口做出来放着）。
 // ★ 安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> 返回 -ENOSYS 并打 [SYSCALL] deny（不假装成功）。
 // ★ 单变量反向对照开关（scratch/rvirt_line.py off|on，只改 syscall64.cpp 的 RVIRT64_CHANNEL 那一行）：
 //   0 = 通道撤掉 -> case 54 直接 -ENOSYS（-38）+ [SYSCALL] deny nr=54（复现"看不到也还原不了虚拟行"）。
@@ -385,6 +414,13 @@ static const uint64_t RVIRT64_OP_RESTORE64 = 1;
 static const uint64_t RVIRT64_OP_DELETE64  = 2;
 static const uint32_t RVIRT64_LIST_MAX64   = 32;   // list 的 cap 上限（虚拟回收站本身最多 8 条）
 static const uint64_t RVIRT64_OP_DESKTOP64 = 3;    // ★ 第三十一批：桌面项总数（desktopops64 的 g_n）
+// ★ 第三十四批（explorer 跨窗口接口批；开关 = kernel/cross64.h 的 EXPLORER_CROSS64_CHANNEL）
+static const uint64_t RVIRT64_OP_LOOKUP64   = 4;    // lookup(xy, out_va)：落点查询（24 B 定长记录）
+static const uint64_t RVIRT64_OP_DROPFILE64 = 5;    // drop_file(letter|is_dir, xy, path_va)：放到桌面（源卷=入参）
+static const uint32_t RVIRT64_LOOKUP_SIZE64 = 24;   // lookup 出参定长（24 B LE）
+static const uint32_t RVIRT64_LOG_CROSS_MAX64 = 96; // lookup / drop_file 打点上限（≤96 行；验收 grep 用）
+static const int RVIRT64_DESK_KIND_RECYCLE64 = 1;   // 与 desktopops64.h 的 DESKOPS_KIND_RECYCLE 同值
+static const int RVIRT64_DESK_MAX_ITEMS64    = 16;  // 与 desktopops64.h 的 DESKOPS_MAX_ITEMS 同值（不扩表；满 -> -28）
 // ==================== ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol）====================
 // 目标：让 ring-3 能**读/切当前卷**。系统只有**一个全局"当前卷"**（kernel/fs64.cpp 的 g_cur）；此前只有
 //   内核终端 `vol X:`（terminal64.cpp cmd_vol）与资源管理器盘符双击能改它 —— ring-3 既读不到也切不了，

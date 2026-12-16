@@ -181,6 +181,12 @@ int64_t wl64_seat_get64();
 // timeout_ms：没有事件时最多等这么久（0 = 只查一次不等待）；out = Wl64SeatEvent 数组，max <= 32。
 // 返回：本次投递给客户端的 seat 事件条数（>= 0）；提交队列的合成在同一轮里完成（[WL64] composite）。
 int64_t wl64_display_dispatch64(uint64_t timeout_ms, uint64_t out_uptr, uint64_t max);
+// ★ 第三十四批（explorer 跨窗口接口批）：wl 事件类型 9 WL64_EV_VOLUME64 的广播（USB 热插拔重扫后发）。
+//   code = 0 attach / 1 detach / 2 其它重扫；letter = 0（盘符未知：客户端自己用 ABI 55 拉盘符表）。
+//   只投给「持有 wl surface 的 pid」（g_wl64_surfs 表按 pid 去重，<= WL64_MAX_SURFACES64），
+//   投递 = proc64_evq_of64(pid) + ev64_push64（与 CLOSE/RESIZE 同一条每进程队列）。
+//   打点：`[WL64] volpush type=9 code=<n> letter=<n> n=<pid 数>`（≤96 行）。开关 = cross64.h 的 EXPLORER_CROSS64_CHANNEL。
+void wl64_broadcast_volume64(int code, int letter);
 
 // ==================== 给 proc64 的回收钩子（进程退出/销毁时调用）====================
 // surface 与它 attach 的 shm 引用都按 pid 回收（幂等：没有 surface 时只打一行 held=0 的 release 行）。
@@ -243,6 +249,11 @@ static const uint32_t WL64_ABI_SURFACE_MOVE64   = 27;   // ★ W3 第二批：�
 //         [WL64] deco paint surf=<n> rect=<x>,<y>,<w>,<h> title="<s>" btns=3 corner=<r> parts=<n>
 static const uint32_t WL64_ABI_SURFACE_DECOR64  = 28;
 static const uint32_t WL64_DECOR_F_WINDOW64     = 0x1u;   // 有装饰（合成器画标题栏/圆角/三按钮）
+// ★ 第三十四批（explorer 跨窗口接口批）：**纯覆盖层**位（28 号 flags 的 bit1；bit0 清 = 不装饰、不登记 Dock）。
+//   语义：不是窗口、**也不是点击/命中目标** —— /bin/wm 的命中测试跳过带这个位的面（EXPLORER_CROSS64_CHANNEL 门控）。
+//   为什么必须有它：wm 的 wmpanel/wmclock 是 decor=0 的**可点**裸面（wm64_test 断言 [WMPANEL] click … state=1），
+//   所以不能一刀切"裸面不命中"；幽灵残影用它声明"我在最上层但不吃点击"。
+static const uint32_t WL64_DECOR_F_NOHIT64      = 0x2u;
 static const uint32_t WL64_DECOR_H64            = 25;     // 装饰占掉的高度（标题栏 24 + 上边框 1）
 // ★ v0.11.2：30 = wl_surface_ctl(surf, action) —— 三个标题栏按钮的**真实语义**。
 //   为什么把它放进内核而不是各合成器自己记：同一个窗口会被两条合成路画（内核路 = 常态桌面、
@@ -270,6 +281,8 @@ static const uint32_t WL64_SURFINFO_MAXED64     = 0x20u;  // 已最大化（装�
 static const uint32_t WL64_CTL_MIN2DOCK64      = 4;       // 30 号动作：最小化收容到 Dock（frame 高 0）
 static const uint32_t WL64_CTL_RESTORE64       = 5;       // 30 号动作：从 Dock 恢复（几何逐像素还原）
 static const uint32_t WL64_SURFINFO_MINIMIZED64 = 0x40u;  // 已最小化（内容与标题带都不合成；不可命中）
+// ★ 第三十四批：23 号 flags 的 0x80 = 纯覆盖层（28 号设了 WL64_DECOR_F_NOHIT64）—— 合成器命中测试跳过它
+static const uint32_t WL64_SURFINFO_NOHIT64     = 0x80u;
 // 合成器/内核通知客户端的事件类型（Ev64Event.type；与 input64.h 的 1..6 不冲突）：
 //   7 = close ：窗口被关掉了（30 号 close 按钮）。x/y 是**窗口屏幕位置**（诊断用）。
 // ★ v0.14.1（B6）：8 = resize —— surface 尺寸被改过（客户端自己调 35 号 wl_surface_resize）。
@@ -278,6 +291,12 @@ static const uint32_t WL64_SURFINFO_MINIMIZED64 = 0x40u;  // 已最小化（内�
 //   t_ms = 当前 tick（与 CLOSE 同一条投递路径：ev64_push64 到拥有者的队列）。
 static const uint32_t WL64_EV_CLOSE64           = 7u;
 static const uint32_t WL64_EV_RESIZE64          = 8u;
+// ★ 第三十四批（explorer 跨窗口接口批）：9 = volume —— 卷/盘符表可能变了（USB 热插拔重扫后广播）。
+//   复用 40 B Ev64Event：ev.code = 0 attach / 1 detach / 2 其它重扫（attached(already-configured) 等）；ev.x = 0（盘符未知）。
+//   投递 = wl64_broadcast_volume64（只投给持有 wl surface 的 pid，按 pid 去重）；dispatch 的 type>=7 分支自动给
+//   surf=0/inside=0/sx=sy=-1（不做命中、不碰焦点）。客户端只认 type（recycle.c:823-843 同口径：未知 type 直接 continue）。
+//   开关 = kernel/cross64.h 的 EXPLORER_CROSS64_CHANNEL（0 -> 不广播、0 打点）。
+static const uint32_t WL64_EV_VOLUME64          = 9u;
 // ★ v0.11.2：29 = wl_surface_title(surf, out, cap) —— 合成器要画标题栏文字，得先能读到标题。
 //   out = 用户缓冲（cap 字节，含结尾 0），最多 31 B 有效内容；权限同 23 号（注册合成器 / 拥有者）。
 static const uint32_t WL64_ABI_SURFACE_TITLE64  = 29;

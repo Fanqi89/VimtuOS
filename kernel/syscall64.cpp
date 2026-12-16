@@ -144,6 +144,7 @@
 //   * 用户态没有 swapgs/per-CPU gs：SYSCALL 入口**不能**用 gs 取内核数据结构，所以内核栈顶
 //     只能靠内核内存里的镜像变量（见 syscall_entry64.asm；批次 C 起它是每任务一份的）。
 #include "syscall64.h"
+#include "cross64.h"     // ★ 第三十四批：EXPLORER_CROSS64_CHANNEL（ABI 54 op=4/op=5 的单变量开关）
 #include "usermode64.h"     // user64_range_ok64 / user64_exit_to_kernel64 / 用户窗口常量
 #include "vfs64.h"          // Linux open/read 走真实文件系统
 #include "fd64.h"           // 批次 B：FD 层（open/read/write/close/lseek/fstat/dup 的公共底座）
@@ -276,6 +277,18 @@ int desktopops64_vrecycle_kinds64(int*, int) __attribute__((weak));
 int desktopops64_vrecycle_restore64(int)     __attribute__((weak));
 int desktopops64_vrecycle_delete64(int)      __attribute__((weak));
 int desktopops64_count64()                   __attribute__((weak));   // ★ 第三十一批：ABI 54 op=3（桌面项总数 g_n）
+// ★ 第三十四批（explorer 跨窗口接口批）：ABI 54 op=4 lookup / op=5 drop_file 的转发目标
+//   （安装介质内核不链 gui64/startmenu64/desktopops64 -> 弱符号为 0 -> -ENOSYS + deny，与 op 0..3 同口径）
+int  gui64_hit_window64(int, int)            __attribute__((weak));
+int  gui64_dock_top64()                      __attribute__((weak));
+int  gui64_taskbar_h()                       __attribute__((weak));
+int  gui64_screen_w()                        __attribute__((weak));
+int  gui64_screen_h()                        __attribute__((weak));
+bool startmenu64_is_open64()                 __attribute__((weak));
+int  desktopops64_hit64(int, int)            __attribute__((weak));
+int  desktopops64_kind64(int)                __attribute__((weak));
+void desktopops64_pos64(int, int*, int*)     __attribute__((weak));
+int  desktopops64_add_file_ex64(int, const char*, int, int, int, const char*) __attribute__((weak));
 
 // task64.cpp 提供（安装程序内核不链接它 -> weak 引用后按"没有调度器"处理）
 extern "C" void     task_sleep_ms64(uint32_t ms) __attribute__((weak));
@@ -3722,7 +3735,20 @@ static int64_t sc64_dir_page64(uint64_t path_va, uint64_t out_va, uint64_t cap_v
 // ★ 单变量反向对照开关（scratch/rvirt_line.py off|on 只改下面这一行）：
 //   1 = 通道在；0 = 通道撤掉（case 54 直接 -ENOSYS + [SYSCALL] deny，其余一行不动）。
 #define RVIRT64_CHANNEL 1
-static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3) {
+// ★ 第三十四批（explorer 跨窗口接口批）：op=4/op=5 的打点上限（≤ RVIRT64_LOG_CROSS_MAX64 = 96 行）
+static uint32_t g_rv64_log_cross64 = 0;
+static void sc64_rv64_put32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static int sc64_rv64_log_room() {
+    if (g_rv64_log_cross64 >= RVIRT64_LOG_CROSS_MAX64) return 0;
+    g_rv64_log_cross64++;
+    return 1;
+}
+static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3, uint64_t a4) {
     // 安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> 如实 -ENOSYS（不假装成功）
     if (!desktopops64_vrecycle_kinds64 || !desktopops64_vrecycle_restore64 ||
         !desktopops64_vrecycle_delete64 || !desktopops64_vrecycle_count64) {
@@ -3792,6 +3818,149 @@ static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3) {
         dbg64_nl();
         dbg64_line_end64();
         return (int64_t)(dn > 0 ? dn : 0);
+    }
+    if (op == RVIRT64_OP_LOOKUP64) {                    // ★ 第三十四批：lookup(xy, out_va) —— 落点查询（24 B 定长记录）
+        if (!EXPLORER_CROSS64_CHANNEL) {                // 单变量反向对照：只撤本批面（op 0..3 逐字节不变）
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        if (!gui64_hit_window64 || !gui64_dock_top64 || !gui64_taskbar_h || !gui64_screen_w ||
+            !gui64_screen_h || !startmenu64_is_open64 || !desktopops64_hit64 ||
+            !desktopops64_kind64 || !desktopops64_pos64) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        const int32_t lx = (int32_t)(uint32_t)(a2 & 0xFFFFFFFFull);
+        const int32_t ly = (int32_t)(uint32_t)((a2 >> 32) & 0xFFFFFFFFull);
+        if (!user64_range_ok64(a3, (uint64_t)RVIRT64_LOOKUP_SIZE64)) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a3);
+            return -LX64_EFAULT;
+        }
+        const int sw = gui64_screen_w(), sh = gui64_screen_h();
+        if (lx < 0 || ly < 0 || lx >= sw || ly >= sh) {     // 坐标越界：如实拒（不钳成合法点）
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_EINVAL;
+        }
+        int kind = 0, idx = -1, rx = 0, ry = 0, rw = 0, rh = 0;
+        if (gui64_hit_window64((int)lx, (int)ly)) {
+            kind = 1;                                        // 内核 Window（ring-3 surface 不在 gui64 的账上，如实边界见头文件）
+        } else {
+            const int dock_top = gui64_dock_top64();
+            const int taskbar = gui64_taskbar_h();
+            if (dock_top > 0 && (int)ly >= dock_top) {
+                kind = 4; rx = 0; ry = dock_top; rw = sw; rh = sh - dock_top;
+            } else if ((int)ly >= sh - taskbar) {
+                kind = 5; rx = 0; ry = sh - taskbar; rw = sw; rh = taskbar;
+            } else if (startmenu64_is_open64()) {
+                kind = 6; rx = 0; ry = 0; rw = sw; rh = sh;     // 与 exp_desktop_target 同口径：开菜单时整屏不算桌面空白
+            } else {
+                const int k = desktopops64_hit64((int)lx, (int)ly);
+                if (k >= 0) {
+                    idx = k;
+                    kind = (desktopops64_kind64(k) == RVIRT64_DESK_KIND_RECYCLE64) ? 3 : 2;
+                    int ix = 0, iy = 0;
+                    desktopops64_pos64(k, &ix, &iy);
+                    rx = ix - 4; ry = iy - 4; rw = 56; rh = 70;   // 与 desktopops64_hit64（desktopops64.cpp:1232）同一格
+                }
+            }
+        }
+        uint8_t rec[RVIRT64_LOOKUP_SIZE64];
+        for (int i = 0; i < (int)RVIRT64_LOOKUP_SIZE64; i++) rec[i] = 0;
+        rec[0] = (uint8_t)(kind & 0xFF);
+        sc64_rv64_put32(rec + 4, (uint32_t)idx);
+        sc64_rv64_put32(rec + 8, (uint32_t)rx);
+        sc64_rv64_put32(rec + 12, (uint32_t)ry);
+        sc64_rv64_put32(rec + 16, (uint32_t)rw);
+        sc64_rv64_put32(rec + 20, (uint32_t)rh);
+        lx64_copy_to_user64(a3, rec, (uint64_t)RVIRT64_LOOKUP_SIZE64);
+        if (sc64_rv64_log_room()) {
+            dbg64_line_begin64();
+            dbg64_str("[RV64] lookup x="); dbg64_dec((uint64_t)(uint32_t)lx);
+            dbg64_str(" y=");              dbg64_dec((uint64_t)(uint32_t)ly);
+            dbg64_str(" kind=");           dbg64_dec((uint64_t)(uint32_t)kind);
+            dbg64_str(" idx=");
+            if (idx < 0) dbg64_str("-1"); else dbg64_dec((uint64_t)(uint32_t)idx);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+        return 0;
+    }
+    if (op == RVIRT64_OP_DROPFILE64) {                  // ★ 第三十四批：drop_file(letter|is_dir, xy, path) —— 放到桌面（源卷=入参）
+        if (!EXPLORER_CROSS64_CHANNEL) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        if (!desktopops64_add_file_ex64 || !desktopops64_count64) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        const uint32_t sel = (uint32_t)(a2 & 0xFFFFFFFFull);
+        char L = (char)(sel & 0xFFu);
+        const int is_dir = (int)((sel >> 8) & 1u);
+        if ((a2 >> 32) != 0u || (sel & ~0x1FFu) != 0u) {   // 只认低 32 位里的 bit0..7（字母）+ bit8（is_dir）；高 32 位与别的位一律拒
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_EINVAL;
+        }
+        if (L >= 'a' && L <= 'z') L = (char)(L - 'a' + 'A');
+        if (L != 0 && !(L >= 'A' && L <= 'Z')) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_EINVAL;
+        }
+        const int32_t lx = (int32_t)(uint32_t)(a3 & 0xFFFFFFFFull);
+        const int32_t ly = (int32_t)(uint32_t)((a3 >> 32) & 0xFFFFFFFFull);
+        char path[LX64_PATHR_MAX];
+        if (lx64_user_str64(a4, path, (uint32_t)sizeof(path)) != 0) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a4);
+            return -LX64_EFAULT;
+        }
+        if (path[0] != '/') {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a4);
+            return -LX64_EINVAL;
+        }
+        int src_vol = -1;
+        if (L == 0) {
+            src_vol = fs64_current_vol64();             // 0 = 当前卷（与旧行为一致）
+        } else {
+            int di = -1;
+            int drc = -1;
+            DriveInfo64 dinfo;
+            for (int k = 0; k < (int)sizeof(dinfo); k++) ((uint8_t*)&dinfo)[k] = 0;
+            if (panic64_watchdog_pause64) panic64_watchdog_pause64();   // drive64_info64 会刷实时容量（读位图/FSInfo）
+            di = drive64_by_letter64(L);
+            if (di >= 0) drc = drive64_info64(di, &dinfo);
+            if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+            if (di < 0 || drc != 0 || !dinfo.present) {
+                syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+                return -LX64_ENOENT;                    // 没有这个盘符 / 条目不在
+            }
+            src_vol = dinfo.vol;                        // ★ 源卷 = 入参（不是全局当前卷）
+        }
+        if (src_vol < 0) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_ENOENT;
+        }
+        int rc = 0;
+        if (desktopops64_count64() >= RVIRT64_DESK_MAX_ITEMS64) {
+            rc = -28;                                   // ENOSPC：桌面项满（不扩表）
+        } else {
+            if (panic64_watchdog_pause64) panic64_watchdog_pause64();  // 真移动（readdir/rename/写 /etc/desktop.links）
+            const int ok = desktopops64_add_file_ex64(src_vol, path, is_dir, (int)lx, (int)ly, "explorer-cross");
+            if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+            rc = ok ? 0 : -2;                           // 0 成功；-2 = move-failed（细分理由看 [DESK64] file add reject …）
+        }
+        if (sc64_rv64_log_room()) {
+            dbg64_line_begin64();
+            dbg64_str("[RV64] drop_file letter=");
+            if (L) { char ls[2]; ls[0] = L; ls[1] = 0; dbg64_str(ls); } else dbg64_str("-");
+            dbg64_str(" x="); dbg64_dec((uint64_t)(uint32_t)lx);
+            dbg64_str(" y="); dbg64_dec((uint64_t)(uint32_t)ly);
+            dbg64_str(" rc=");
+            if (rc == 0) dbg64_str("0"); else if (rc == -28) dbg64_str("-28"); else dbg64_str("-2");
+            dbg64_str(" path="); dbg64_str(path);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+        return (int64_t)rc;
     }
     syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
     return -LX64_EINVAL;
@@ -4826,7 +4995,7 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     //   本号**不是 enosys 号**：安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> -ENOSYS + deny。
     case 54:                                                    // recycle_virt(op, arg1, arg2)
         if (!RVIRT64_CHANNEL) { syscall64_deny64(nr, a1); ret = -LX64_ENOSYS; break; }
-        ret = sc64_recycle_virt64(a1, a2, a3);
+        ret = sc64_recycle_virt64(a1, a2, a3, r->r10);
         break;
 
     // ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol；op=0 current / 1 switch / 2 list）。

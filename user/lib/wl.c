@@ -83,3 +83,8 @@ int wl_text_raster(struct v64_text_req* req) {
 int wl_surface_geom(int surf, int* out_xywh) {
     return (int)__v64_int80(V64_NR_WL_SURFACE_GEOM, (long)surf, (long)(unsigned long)out_xywh, 0, 0);
 }
+
+/* ★ 第三十四批（explorer 跨窗口接口批）：27 = wl_surface_move(surf, x, y)（xy = x | y<<32，与内核同一打包） */
+int wl_surface_move(int surf, int x, int y) {
+    return (int)__v64_int80(V64_NR_WL_SURFACE_MOVE, (long)surf, pack2(x, y), 0, 0);
+}

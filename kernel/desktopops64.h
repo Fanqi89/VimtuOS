@@ -92,6 +92,12 @@ void desktopops64_restore_defaults64(const char* why);   // 恢复默认桌面�
 //   而"哪个条目在桌面上"不再由这个文件决定 —— 目录里有什么，桌面就有什么。
 //   add：落点吸附网格 + 占用避让 + **真移动**（同卷 rename / 跨卷复制+删源）；失败如实返回 0 并打点。
 int  desktopops64_add_file64(const char* path, int is_dir, int sx, int sy, char letter, const char* why);
+// ★ 第三十四批（explorer 跨窗口接口批）：`add_file64` 的**源卷显式**版（ABI 54 op=5 drop_file 的转发目标）。
+//   为什么：旧 add_file64 的 letter 入参被 (void) 忽略、源卷固定取全局 fs64_current_vol64()（:869/:874）——
+//   那是跨窗口串卷缺陷。本函数源卷 = src_vol（fs64 统一卷号：VimtuFS2 = vfs 槽号 / FAT = FS64_VOL_FAT_BASE+fatvol）；
+//   其余（吸附/避让/links 落盘/打点 [DESK64] file add …）与旧函数**逐字一致**；旧 add_file64 改成薄壳转调本函数（行为不变）。
+//   返回 1 = 成功；0 = 失败（bad-path / move-failed / not-in-listing，理由看 [DESK64] file add reject …）。
+int  desktopops64_add_file_ex64(int src_vol, const char* path, int is_dir, int sx, int sy, const char* why);
 int  desktopops64_file_path64(int i, char* out, int cap);   // 第 i 项是文件项 -> 卷内完整路径；否则 -1
 char desktopops64_file_letter64(int i);                      // 卷字母（'A'..'Z'；非文件项 = 0）
 int  desktopops64_is_file64(int i);                          // 1 = 该项是桌面上的真实文件/文件夹

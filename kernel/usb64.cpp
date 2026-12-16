@@ -69,6 +69,10 @@
 #include <stdint.h>
 #include <stddef.h>
 
+// ★ 第三十四批（explorer 跨窗口接口批）：wl 事件类型 9（卷/盘符表变了）的广播 —— 定义在 kernel/wl64.cpp；
+//   EXPLORER_CROSS64_CHANNEL 的门控在函数内（0 -> 不广播、0 打点）。这里只要原型。
+void wl64_broadcast_volume64(int code, int letter);
+
 extern "C" char __bss_end[];               // 内核镜像高半区上界（判断指针是否落在内核镜像里）
 #include <stddef.h>
 
@@ -1634,6 +1638,10 @@ static void usb_hotplug_rescan(const char* why) {
     dbg64_line_end64();
     (void)drive64_scan64();
     explorer64_rescan64("usb-hotplug");
+    // ★ 第三十四批（explorer 跨窗口接口批）：卷/盘符表可能变了 -> 广播 wl 事件类型 9（0 新 ABI 号）。
+    //   code：why 以 'd' 开头 = detached（1）；'a' 开头 = attached/attach 类重扫（0）；其它 = 2。
+    //   门控在 wl64_broadcast_volume64 内（EXPLORER_CROSS64_CHANNEL 0 -> 不广播、0 打点）。
+    wl64_broadcast_volume64((why && why[0] == 'd') ? 1 : (why && why[0] == 'a') ? 0 : 2, 0);
 }
 
 static void usb_hotplug_poll() {

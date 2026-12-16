@@ -61,6 +61,7 @@
 #include "wl.h"
 #include "fb.h"
 #include "wmabi.h"
+#include "../../kernel/cross64.h"   /* ★ 第三十四批：EXPLORER_CROSS64_CHANNEL（抓取者 + NOHIT 命中排除 的单变量开关） */
 
 #define WM_MAX_SURF     12   /* ★ v0.14.2 第十八批：8 -> 12，与内核 WL64_MAX_SURFACES64 对齐 */
 #define WM_FRAME_MS     16u          /* ★ v0.10.2：空闲轮询 = 一帧预算（原来是 40 ms，
@@ -174,6 +175,11 @@ static void wm_remember(struct WmSlot* slots) {
 /* 拖动状态 */
 static int g_drag_id = 0, g_drag_grab_x = 0, g_drag_grab_y = 0;
 static int g_drag_from_x = 0, g_drag_from_y = 0, g_drag_moved = 0, g_drag_posts = 0;
+#if EXPLORER_CROSS64_CHANNEL
+/* ★ 第三十四批（explorer 跨窗口接口批）：抓取者 —— 左键按在某客户端 surface 上之后，MOVE/UP 无条件投给它
+ *   （直到左键松开 / 该 surface 消失）。门控 = kernel/cross64.h 的 EXPLORER_CROSS64_CHANNEL（0 = 旧命中路由）。 */
+static int g_grab_id = 0;
+#endif
 
 /* ★ v0.14.1（B6-3）：缩放状态 —— 与 g_drag_id **互斥**（一个左键按下只会进其中一条路）。
  *   g_rs_w/g_rs_h 是"上一次成功的尺寸"，35 号返回 -6（ENOSPC）时夹回它，绝不让窗口画到缓冲外。 */
@@ -718,6 +724,12 @@ static struct WmSlot* wm_hit(struct WmSlot* slots, int x, int y) {
     for (int k = 0; k < WM_MAX_SURF; k++) {
         struct WmSlot* s = &slots[k];
         if (!s->used || !(s->info.flags & V64_WM_CONTENT)) continue;
+#if EXPLORER_CROSS64_CHANNEL
+        /* ★ 第三十四批（explorer 跨窗口接口批）：NOHIT 面（28 号 flags=0x2，纯覆盖层/幽灵）不当命中目标。
+         *   为什么不是"裸面一律不命中"：wmpanel/wmclock 是 decor=0 的**可点**裸面（wm64_test 断言
+         *   [WMPANEL] click … state=1），一刀切会把它们打断。 */
+        if (s->info.flags & V64_WM_NOHIT) continue;
+#endif
         /* ★ v0.11.2：命中测试用**装饰框**（折叠后只剩 25px；最大化后是整屏） */
         int fx, fy, fw, fh;
         wm_frame(s, &fx, &fy, &fw, &fh);
@@ -1322,6 +1334,18 @@ int main(void) {
                             printf("[WM] drag begin id=%d grab=%d,%d from=%d,%d\n",
                                    g_drag_id, g_drag_grab_x, g_drag_grab_y, g_drag_from_x, g_drag_from_y);
                         }
+#if EXPLORER_CROSS64_CHANNEL
+                        /* ★ 第三十四批（explorer 跨窗口接口批）：客户端**内容区**按下 = 抓取者
+                         *   （后续 MOVE/UP 出窗也投给它）。与标题栏拖动/缩放互斥：走完上面的分支后
+                         *   若 g_drag_id 仍为 0、g_rs_id 仍为 0、且没被三按钮 consumed 掉，才算抓取。 */
+                        /* ★ 新的一次按下命中**另一个** surface：上一次抓取就此结束（UP 包丢了的兜底，
+                         *   start/end 始终成对；同一 surface 上重复按下不重打）。 */
+                        if (!consumed && !g_rs_id && !g_drag_id && hs && g_grab_id != (int)hs->info.id) {
+                            if (g_grab_id) printf("[WM] grab end surf=%d\n", g_grab_id);
+                            g_grab_id = (int)hs->info.id;
+                            printf("[WM] grab start surf=%d\n", g_grab_id);
+                        }
+#endif
                     }
 
                     /* ★ v0.14.1（B6-3）：缩放拖动中 —— 每次指针移动都调 35 号（内部已做 -6 夹取与打点） */
@@ -1404,12 +1428,38 @@ int main(void) {
                     } else if (is_key) {
                         /* 键盘：不从合成器这里路由（见上，键盘只认内核焦点）。se.surf 保持 0。 */
                     } else {
-                        struct WmSlot* hs = wm_hit(slots, raw[i].x, raw[i].y);
-                        if (hs) {
-                            se.surf = hs->info.id;
-                            se.inside = 1;
-                            se.sx = raw[i].x - hs->info.x;
-                            se.sy = raw[i].y - hs->info.y;
+#if EXPLORER_CROSS64_CHANNEL
+                        /* ★ 第三十四批（explorer 跨窗口接口批）：抓取中 —— 左键按在客户端 surface 上之后，
+                         *   MOVE/UP **无条件投给它**（出窗/移到别的窗口都不断），直到左键松开（见下面的 grab end）。
+                         *   抓取者的槽没了 -> 如实清掉，**这一条事件回落命中路由**（不丢事件）。 */
+                        int grab_routed = 0;
+                        if (g_grab_id) {
+                            struct WmSlot* gs = NULL;
+                            for (int k = 0; k < WM_MAX_SURF; k++)
+                                if (slots[k].used && (int)slots[k].info.id == g_grab_id) { gs = &slots[k]; break; }
+                            if (gs) {
+                                se.surf = gs->info.id;
+                                se.inside = (raw[i].x >= (int)gs->info.x &&
+                                             raw[i].x < (int)gs->info.x + (int)gs->info.w &&
+                                             raw[i].y >= (int)gs->info.y &&
+                                             raw[i].y < (int)gs->info.y + (int)gs->info.h) ? 1u : 0u;
+                                se.sx = raw[i].x - (int)gs->info.x;
+                                se.sy = raw[i].y - (int)gs->info.y;
+                                grab_routed = 1;
+                            } else {
+                                g_grab_id = 0;
+                            }
+                        }
+                        if (!grab_routed)
+#endif
+                        {
+                            struct WmSlot* hs = wm_hit(slots, raw[i].x, raw[i].y);
+                            if (hs) {
+                                se.surf = hs->info.id;
+                                se.inside = 1;
+                                se.sx = raw[i].x - hs->info.x;
+                                se.sy = raw[i].y - hs->info.y;
+                            }
                         }
                     }
                     if (se.surf) {
@@ -1426,6 +1476,13 @@ int main(void) {
                         g_route_logged++;
                         printf("[WM] route none type=%d x=%d y=%d\n", (int)raw[i].type, (int)raw[i].x, (int)raw[i].y);
                     }
+#if EXPLORER_CROSS64_CHANNEL
+                    /* ★ 第三十四批：左键松开 = 抓取结束（这一条 UP 仍按抓取者投出去，见上面的抢占路由）。 */
+                    if (is_up && (raw[i].code & 1u) && g_grab_id) {
+                        printf("[WM] grab end surf=%d\n", g_grab_id);
+                        g_grab_id = 0;
+                    }
+#endif
                 }
             }
             /* 收到输入：外壳很可能刚把光标画进我们的窗口里 -> 立刻整窗重画一遍。

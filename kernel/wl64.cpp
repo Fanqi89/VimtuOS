@@ -16,6 +16,7 @@
 
 #include "debug64.h"
 #include "iso64.h"         // ★ v0.12.0：SMAP（把 rect 写回用户指针要开窗）
+#include "cross64.h"       // ★ 第三十四批：EXPLORER_CROSS64_CHANNEL（wl64_broadcast_volume64 的单变量开关）
 #include "x86_64.h"       // g_ticks64 / PIT_HZ_64 / pt_regs64 无关
 #include "fb.h"           // fb_width/fb_height/fb_surface64/fb_user_flip64（**只调用**）
 // ★ v0.11.1（第二步 wl_surface → Window）：装饰的**单一真源**在 gui64（内核窗口也用它）。
@@ -269,6 +270,9 @@ static Wl64Surface* wl64_top_of_pid64(int pid) {
     for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
         const Wl64Surface* s = &g_wl64_surfs[i];
         if (!s->used || s->pid != pid) continue;
+#if EXPLORER_CROSS64_CHANNEL
+        if (s->decor & WL64_DECOR_F_NOHIT64) continue;   // ★ 第三十四批：NOHIT 纯覆盖层不当键盘焦点兜底
+#endif
         if (s->minimized) continue;                 // ★ v0.11.3：最小化的窗口不抢键盘焦点
         if (!best || s->id > best->id) best = &g_wl64_surfs[i];
     }
@@ -325,6 +329,9 @@ static Wl64Surface* wl64_hit64(int x, int y) {
     for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
         Wl64Surface* s = &g_wl64_surfs[i];
         if (!s->used || !s->content) continue;
+#if EXPLORER_CROSS64_CHANNEL
+        if (s->decor & WL64_DECOR_F_NOHIT64) continue;   // ★ 第三十四批：NOHIT 纯覆盖层不当命中目标（不吞事件、不改键盘焦点）
+#endif
         if (!wl64_in_rect64(x, y, s->x, s->y, (int)s->w, (int)s->h)) continue;
         if (s->minimized) continue;                 // ★ v0.11.3：收容到 Dock 的窗口不可命中/不可拖
         if (!best || s->id > best->id) best = s;
@@ -1284,6 +1291,9 @@ static Wl64Surface* wl64_hit_frame64(int x, int y) {
     for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
         Wl64Surface* s = &g_wl64_surfs[i];
         if (!s->used || !s->content) continue;
+#if EXPLORER_CROSS64_CHANNEL
+        if (s->decor & WL64_DECOR_F_NOHIT64) continue;   // ★ 第三十四批：NOHIT 纯覆盖层不当装饰框命中目标
+#endif
         int fx = 0, fy = 0, fw = 0, fh = 0;
         wl64_frame64(s, &fx, &fy, &fw, &fh);
         if (x < fx || x >= fx + fw || y < fy || y >= fy + fh) continue;
@@ -1540,6 +1550,7 @@ int64_t wl64_surface_export64(uint64_t idx, uint64_t out_uptr) {
                  (s->shm_id  ? WL64_SURFINFO_HASBUF64  : 0u) |
                  // ★ v0.11.2：装饰/折叠/最大化状态也走 23 号导出 —— 合成器据此画装饰框与客户区
                  ((s->decor & WL64_DECOR_F_WINDOW64) ? WL64_SURFINFO_DECOR64 : 0u) |
+                 ((s->decor & WL64_DECOR_F_NOHIT64) ? WL64_SURFINFO_NOHIT64 : 0u) |   // ★ 第三十四批：纯覆盖层（wm 命中跳过）
                  (s->collapsed ? WL64_SURFINFO_COLLAPSED64 : 0u) |
                  (s->maxed     ? WL64_SURFINFO_MAXED64     : 0u) |
                  (s->minimized ? WL64_SURFINFO_MINIMIZED64 : 0u);   // ★ v0.11.3：Dock 收容态
@@ -1726,7 +1737,8 @@ int64_t wl64_surface_set_decor64(uint64_t surf, uint64_t flags, uint64_t title_u
     if (!s) return WL64_ENOENT64;
     const bool owner = (s->pid == (int32_t)pid);
     if (!owner && !wl64_is_wm64(pid)) return WL64_EPERM64;
-    if ((flags & ~(uint64_t)WL64_DECOR_F_WINDOW64) != 0) return WL64_EINVAL64;
+    // ★ 第三十四批：flags 允许 bit0（WINDOW）+ bit1（NOHIT = 纯覆盖层：不装饰、不登记 Dock、wm 命中跳过）；其它位仍如实拒绝。
+    if ((flags & ~(uint64_t)(WL64_DECOR_F_WINDOW64 | WL64_DECOR_F_NOHIT64)) != 0) return WL64_EINVAL64;
     char tb[WL64_TITLE_MAX64];                 // ★ v0.11.4：32 -> 64 B（中文标题 3 B/字）
     for (uint32_t i = 0; i < (uint32_t)sizeof(tb); i++) tb[i] = 0;
     if (title_uptr) {
@@ -2209,6 +2221,9 @@ int wl64_pointer_focus64(int x, int y) {
     for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
         Wl64Surface* s = &g_wl64_surfs[i];
         if (!s->used || !s->content) continue;
+#if EXPLORER_CROSS64_CHANNEL
+        if (s->decor & WL64_DECOR_F_NOHIT64) continue;   // ★ 第三十四批：NOHIT 纯覆盖层不迁键盘焦点（点击穿过它）
+#endif
         if (s->minimized) continue;
         if (g_wl64_wm_pid64 != 0 && s->pid == g_wl64_wm_pid64) continue;   // 合成器自己的层
         int fx = (int)s->x, fy = (int)s->y, fw = (int)s->w, fh = (int)s->h;
@@ -2224,6 +2239,9 @@ int wl64_active_surface64() {
     for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
         const Wl64Surface* s = &g_wl64_surfs[i];
         if (!s->used || !s->content || s->minimized) continue;
+#if EXPLORER_CROSS64_CHANNEL
+        if (s->decor & WL64_DECOR_F_NOHIT64) continue;   // ★ 第三十四批：NOHIT 纯覆盖层不当“活跃窗口”
+#endif
         if (s->id > best) best = s->id;
     }
     return (int)best;
@@ -2668,4 +2686,53 @@ int wl64_wm64(const char* wm_path) {
     wl64_nl64();
     wl64_end64();
     return 0;
+}
+
+// ==================== ★ 第三十四批（explorer 跨窗口接口批）：wl 事件类型 9 广播 ====================
+// 谁调：kernel/usb64.cpp 的 usb_hotplug_rescan（USB 热插拔重扫；UHCI 与 EHCI 两条差分共这一个函数）。
+// 语义：卷/盘符表可能变了 —— 推一条 Ev64Event（type=9 WL64_EV_VOLUME64）给「持有 wl surface 的 pid」
+//   （g_wl64_surfs 表按 pid 去重，<= WL64_MAX_SURFACES64；没注册过 wl 的进程收不到，如实边界）。
+// 形状：ev.code = 0 attach / 1 detach / 2 其它重扫；ev.x = letter（当前固定 0 = 盘符未知，客户端自己用
+//   ABI 55 op=2/op=3 拉盘符表）；其余 0；t_ms 与 CLOSE/RESIZE 同一条算式（g_ticks64 * TICK_MS_64）。
+//   dispatch 侧不用改：wl64.cpp 的 type>=7 分支自动给 surf=0/inside=0/sx=sy=-1、不做命中、不碰焦点。
+// 开关：kernel/cross64.h 的 EXPLORER_CROSS64_CHANNEL（0 -> 不广播、0 打点）。
+// 打点：`[WL64] volpush type=9 code=<n> letter=<n> n=<pid 数>`（≤96 行）。
+void wl64_broadcast_volume64(int code, int letter) {
+#if EXPLORER_CROSS64_CHANNEL
+    int pids[WL64_MAX_SURFACES64];
+    int n = 0;
+    for (uint32_t i = 0; i < WL64_MAX_SURFACES64; i++) {
+        const Wl64Surface* s = &g_wl64_surfs[i];
+        if (!s->used || s->pid <= 0) continue;
+        bool dup = false;
+        for (int k = 0; k < n; k++) if (pids[k] == (int)s->pid) { dup = true; break; }
+        if (!dup && n < (int)WL64_MAX_SURFACES64) pids[n++] = (int)s->pid;
+    }
+    int sent = 0;
+    for (int k = 0; k < n; k++) {
+        void* qv = proc64_evq_of64(pids[k]);
+        if (!qv) continue;
+        Ev64Event ev;
+        for (uint32_t b = 0; b < (uint32_t)sizeof(ev); b++) ((uint8_t*)&ev)[b] = 0;
+        ev.type = WL64_EV_VOLUME64;
+        ev.code = (uint32_t)code;
+        ev.x = (int32_t)letter;
+        ev.t_ms = (uint64_t)(g_ticks64 * (uint64_t)TICK_MS_64);
+        ev64_push64((Ev64Queue*)qv, pids[k], &ev);
+        sent++;
+    }
+    static uint32_t g_wl64_volpush_logged64 = 0;
+    if (g_wl64_volpush_logged64 < 96u) {
+        g_wl64_volpush_logged64++;
+        wl64_begin64();
+        wl64_puts64("[WL64] volpush type=9 code="); wl64_dec64((int64_t)code);
+        wl64_puts64(" letter=");                      wl64_dec64((int64_t)letter);
+        wl64_puts64(" n=");                           wl64_dec64((int64_t)sent);
+        wl64_nl64();
+        wl64_end64();
+    }
+#else
+    (void)code;
+    (void)letter;
+#endif
 }

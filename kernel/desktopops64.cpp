@@ -865,13 +865,17 @@ int desktopops64_file_count64() {
 //   跨卷单文件 = 复制 + 删源（explorer64_copy_file64 同一套分块复制）；撞名 -> stem(2).ext，绝不覆盖。
 //   位置 = 网格吸附 + 占用避让（与"摆图标"同一条路）；写盘失败**不撤文件**（文件真的搬过了），
 //   只如实打 links save ok=0 —— 位置丢了下次开机按空格重排，文件不会丢。
+// ★ 第三十四批（explorer 跨窗口接口批）：旧 add_file64 = **薄壳**（行为逐字不变：源卷仍取当前卷），
+//   新增 ex 版把源卷改成入参（ABI 54 op=5 drop_file 的转发目标；替掉跨窗口全局卷）。
 int desktopops64_add_file64(const char* path, int is_dir, int sx, int sy, char letter, const char* why) {
     (void)letter;                                  // 源卷 = "当前卷"（explorer 的拖拽永远发生在当前卷上）
+    return desktopops64_add_file_ex64(fs64_current_vol64(), path, is_dir, sx, sy, why);
+}
+int desktopops64_add_file_ex64(int src_vol, const char* path, int is_dir, int sx, int sy, const char* why) {
     if (!path || path[0] != '/') {
         dbg64_str("[DESK64] file add reject reason=bad-path\n");
         return 0;
     }
-    const int src_vol = fs64_current_vol64();
     char nm[DESKOPS_LINK_PATH_MAX];
     if (!deskdir64_move_in64(src_vol, path, why ? why : "desktop-drop", nm, (int)sizeof(nm))) {
         dbg64_line_begin64();

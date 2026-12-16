@@ -23,6 +23,7 @@ static volatile bool     g_panicking = false;
 static volatile bool     g_armed = false;
 static volatile bool     g_suspended = false;
 static volatile bool     g_paused = false;
+static volatile int      g_pause_depth = 0;   // pause 可嵌套（外层 term_run_redir64 + 内层 syscall 读盘）
 static volatile uint32_t g_last_kick = 0;
 static volatile int      g_fires = 0;
 static volatile uint64_t g_wd_checks = 0;
@@ -128,8 +129,21 @@ void panic64_watchdog_resume64() {
     dbg64_line_end64();
 }
 
-void panic64_watchdog_pause64()  { g_paused = true; g_last_kick = ticks64(); }
-void panic64_watchdog_unpause64() { g_paused = false; g_last_kick = ticks64(); }
+void panic64_watchdog_pause64() {
+    const uint64_t fl = dbg64_irq_save64();   // 深度计数必须原子：gui64 线程与 ring3 系统调用会并发 pause/unpause
+    if (g_pause_depth < 0) g_pause_depth = 0;
+    g_pause_depth++;
+    g_paused = true;
+    g_last_kick = ticks64();
+    dbg64_irq_restore64(fl);
+}
+void panic64_watchdog_unpause64() {
+    const uint64_t fl = dbg64_irq_save64();
+    if (g_pause_depth > 0) g_pause_depth--;
+    if (g_pause_depth == 0) g_paused = false;
+    g_last_kick = ticks64();
+    dbg64_irq_restore64(fl);
+}
 
 // ==================== BSOD 绘制 ====================
 #define BSOD_BG   0x000078D4u

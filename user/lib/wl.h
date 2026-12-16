@@ -53,12 +53,20 @@
 #define V64_WL_CTL_MAX            3
 #define V64_WL_CTL_MIN2DOCK       4   /* ★ v0.11.3：最小化收容到 Dock（整窗从屏幕摘掉） */
 #define V64_WL_CTL_RESTORE        5   /* ★ v0.11.3：从 Dock 恢复（几何逐像素还原） */
+/* ★ 第三十四批（explorer 跨窗口接口批）：27 = wl_surface_move(surf, x, y) —— 客户端自己摆位置
+ *   （幽灵残影跟指针用；内核 wl64_surface_move64 按 x|y<<32 打包；wm 不会把它挪回）。
+ *   权限：拥有者进程 或 注册合成器。返回 0 / -1 EPERM / -3 ENOENT（wl.h 错误码口径）。 */
+#define V64_NR_WL_SURFACE_MOVE    27
+int wl_surface_move(int surf, int x, int y);
 #define V64_WL_EV_CLOSE           7u
 /* ★ v0.14.1（B6）：8 = resize —— surface 尺寸被改过（客户端自己调 35 号 wl_surface_resize）。
  *   复用 40 B 事件结构（不扩结构）：ev.x = **新宽**、ev.y = **新高**（这条事件的 x/y 是尺寸，
  *   不是屏幕坐标 —— 内核 dispatch 也不会拿它做命中测试），其余字段 0，t_ms = 当前 tick。
  *   客户端拿到它就该按新尺寸重建/重画画布（内核已经改完 s->w/h，缓冲不够时 35 号会返回 -6）。 */
 #define V64_WL_EV_RESIZE          8u
+/* ★ 第三十四批（explorer 跨窗口接口批）：9 = volume —— 卷/盘符表可能变了（USB 热插拔重扫后的广播）。
+ * 只判 ev.type（控制类事件 surf 恒 0）；ev.code = 0 attach / 1 detach / 2 其它重扫；ev.x = 0（盘符未知，自己拉 ABI 55）。 */
+#define V64_WL_EV_VOLUME          9u
 /* ★ v0.11.4：31/32/33 —— 让"中文标题"和"应用图标"成为内核能力，而不是合成器自己的能力。
  *   为什么：/lib/wm.elf 的 ELF64 装载窗口只有 64 KiB（装不下 stb_truetype），v0.11.3 只能内置
  *   一张构建期预光栅化的 ASCII 字模 -> 中文标题在 wm 路下画不出来。这里改成向内核要字形/图标：
