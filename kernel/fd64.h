@@ -86,6 +86,14 @@
 #define FD64_PIPE_WAIT_MS 30000u
 #define FD64_PATH_MAX   64u          // 路径缓冲：支持多级路径（"/apps/demo/file.txt" 这种）
 #define FD64_NAME_MAX   32u          // 目录项名字缓冲（与 vfs64_ls 的 [][32] 对齐；v3 名字上限 31）
+
+// ★ 本批（explorer 前置接口批）单变量反向对照开关 —— **只撤本批新增的三个面**（其余一行不动）：
+//   1) ABI 55 op=3 info（盘符表定长记录：syscall64.cpp 的 VOL64_OP_INFO64 分支）
+//   2) ABI 56 dir_page（dir64 续读通道：syscall64.cpp 的 case 56）
+//   3) fd64_norm_path64 的字节白名单（接受 UTF-8 多字节 / 空格：fd64.cpp 的 #if 段）
+//   1 = 在（出厂）；0 = 撤（op=3 / 56 -> -38 ENOSYS + [SYSCALL] deny；norm_path 回到旧规则）。
+//   只改这一行（scratch/expif_line.py on|off）；VOL64_CHANNEL / RVIRT64_CHANNEL 不受影响。
+#define EXPLORER_PREP64_CHANNEL 1
 #define FD64_FILE_MAX   VFS64_MAX_FILE_BYTES   // ★ 批次 M：单文件上限 8 MiB（= VFS64_MAX_FILE_BYTES；
                                                //   v2 旧卷由 vfs64 按卷布局把关成 67584 B）
 #define FD64_IO_CHUNK   4096u                  // 单次 read/write 的**推荐**分块（缓冲由调用方给；
@@ -149,6 +157,10 @@
 // 路径规范化：接受 "/dir/sub/name" 与 "dir/sub/name"（相对路径 = 从根开始）；折叠连续的 '/'、
 // 去掉结尾 '/'、去前导空白；".." **原样保留**（父目录语义由 vfs64 负责）；拒绝空串、'/'、控制字符、超长。
 // 成功返回 0 并把规范形式（含 '/' 前缀）写进 out；失败返回负错误码。
+// ★ 本批（EXPLORER_PREP64_CHANNEL）：字节白名单与 vfs64 的名字尺子（name_utf8_ok64）同一口径 ——
+//   接受空格 0x20 与 UTF-8 多字节（>= 0x80）；仍拒控制字符 (<0x20) / 0x7F；只有 \t \r \n 仍是「空白终止符」。
+//   名字是否真合法仍由下游 FS（vfs64 / fat64 / iso9660）说了算。★ 与 FD64_PATH_MAX 64→128 无关：
+//   cap 由调用方给，本函数只按 cap 判长度（净长上限 cap-2）。
 int fd64_norm_path64(const char* in, char* out, int cap);
 
 // ==================== fd 表（每进程一张；有内核表兜底）====================

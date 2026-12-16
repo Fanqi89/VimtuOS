@@ -3597,6 +3597,119 @@ static int64_t sc64_dir_close64(uint64_t fd_va) {
     dir64_log_close64(fd, r);
     return (int64_t)r;
 }
+// ==================== ★ 本批：dir64 续读通道（自有 int 0x80 号 56 dir_page）====================
+// 语义 / 页头布局 / 错误码 / 打点唯一说明：kernel/syscall64.h 的「dir64 续读通道（56）」段。
+// 只做校验 + 转发：按游标调既有 fs64_list64(-1=当前卷, path, &one, 1, &cursor)（**0 行 FS 代码**）；
+//   ★ 不碰 fd64、**不扩任何表**（FD64_DIR_CACHE=64 / FD64_DIRC_MAX=4 / FD64_PATH_MAX=64 一个都没动）。
+// ★ 单变量反向对照开关 = kernel/fd64.h 的 EXPLORER_PREP64_CHANNEL（0 = 本批三个面全撤；case 56 -> -ENOSYS）。
+static uint32_t g_dirpage_log64 = 0;
+static const uint32_t DIRPAGE_LOG_MAX64 = 96;
+static void dirpage_log64(const char* path, int64_t rc, uint32_t total, int got, uint32_t cin, uint32_t cout) {
+    if (g_dirpage_log64 >= DIRPAGE_LOG_MAX64) return;
+    g_dirpage_log64++;
+    dbg64_line_begin64();
+    dbg64_str("[DIR64P] page path=");
+    dbg64_str(path);
+    dbg64_str(" rc=");
+    if (rc < 0) dbg64_str("-"); else dbg64_dec((uint64_t)rc);
+    dbg64_str(" total=");
+    dbg64_dec((uint64_t)total);
+    dbg64_str(" got=");
+    dbg64_dec((uint64_t)got);
+    dbg64_str(" cursor=");
+    dbg64_dec((uint64_t)cin);
+    dbg64_str("->");
+    dbg64_dec((uint64_t)cout);
+    dbg64_nl();
+    dbg64_line_end64();
+}
+// 56 dir_page(path_va, out_va, cap_va, cur_va)：rdi=path / rsi=out / rdx=cap / r10=起始游标（0 = 第一条）。
+static int64_t sc64_dir_page64(uint64_t path_va, uint64_t out_va, uint64_t cap_va, uint64_t cur_va) {
+    char path[LX64_PATHR_MAX];
+    if (lx64_user_str64(path_va, path, (uint32_t)sizeof(path)) != 0) {
+        syscall64_deny64(SYSCALL64_DIRPAGE_NR64, path_va);
+        return -LX64_EFAULT;
+    }
+    if (path[0] == 0) { syscall64_deny64(SYSCALL64_DIRPAGE_NR64, path_va); return -LX64_EINVAL; }
+    if (cap_va < (uint64_t)DIR64_BUF_MIN64 || cap_va > (uint64_t)DIR64PAGE_BUF64) {
+        syscall64_deny64(SYSCALL64_DIRPAGE_NR64, cap_va);         // ★ 64 位比：不截断高 32 位
+        return -LX64_EINVAL;
+    }
+    if (cur_va > 0xFFFFFFFFull) {
+        syscall64_deny64(SYSCALL64_DIRPAGE_NR64, cur_va);
+        return -LX64_EINVAL;
+    }
+    if (!user64_range_ok64(out_va, cap_va)) {
+        syscall64_deny64(SYSCALL64_DIRPAGE_NR64, out_va);
+        return -LX64_EFAULT;
+    }
+    const uint32_t outcap = (uint32_t)cap_va;      // <= DIR64PAGE_BUF64 = sizeof(g_dir64_page64)
+    // 存在性 / 目录性：与 dir_open(50) 同一组错误码（-2 ENOENT / -13 EACCES / -20 ENOTDIR）
+    if (panic64_watchdog_pause64) panic64_watchdog_pause64();     // 要读盘：临时停表（与 dir_read 同款）
+    Fs64Stat64 st;
+    const int sr = fs64_stat64(-1, path, &st);
+    if (sr != 0 || st.type != VFS64_TYPE_DIR) {
+        if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+        syscall64_deny64(SYSCALL64_DIRPAGE_NR64, path_va);
+        if (sr != 0) return (sr == -13) ? -LX64_EACCES : -LX64_ENOENT;
+        return -LX64_ENOTDIR;
+    }
+    // 页：从 cur 起最多 DIR64PAGE_MAX64(32) 条 / 不超 outcap（16 B 页头 + 记录区）
+    uint32_t cursor = (uint32_t)cur_va;
+    const uint32_t cursor_in = cursor;
+    uint32_t used = DIR64PAGE_HDR64;
+    int got = 0;
+    int err = 0;
+    for (;;) {
+        if (used + DIR64_ENT_MAX64 > outcap) break;               // 放不下下一条（按最长记录算）
+        if (got >= (int)DIR64PAGE_MAX64) break;
+        Fs64Dirent64 one;
+        const int r = fs64_list64(-1, path, &one, 1, &cursor);    // 每次 1 条：五个卷分支口径一致
+        if (r < 0) { err = (r == -13) ? -LX64_EACCES : -LX64_EIO; break; }
+        if (r == 0) break;                                        // EOF
+        uint32_t nl = 0;
+        while (nl < (uint32_t)VFS64_NAME_MAX && one.name[nl] != 0) nl++;
+        uint8_t* e = g_dir64_page64 + used;                       // 逐字节写（与 ABI 51 的记录逐字节同构）
+        e[0]  = (uint8_t)(nl & 0xFFu);                  e[1]  = (uint8_t)((nl >> 8) & 0xFFu);
+        e[2]  = (one.type == VFS64_TYPE_DIR) ? (uint8_t)DIR64_KIND_DIR64 : (uint8_t)DIR64_KIND_FILE64;
+        e[3]  = 0u;
+        const uint32_t esz = (one.type == VFS64_TYPE_DIR) ? 0u : one.size;
+        e[4]  = (uint8_t)(esz & 0xFFu);                 e[5]  = (uint8_t)((esz >> 8) & 0xFFu);
+        e[6]  = (uint8_t)((esz >> 16) & 0xFFu);         e[7]  = (uint8_t)((esz >> 24) & 0xFFu);
+        e[8]  = (uint8_t)(one.mtime & 0xFFu);           e[9]  = (uint8_t)((one.mtime >> 8) & 0xFFu);
+        e[10] = (uint8_t)((one.mtime >> 16) & 0xFFu);   e[11] = (uint8_t)((one.mtime >> 24) & 0xFFu);
+        for (uint32_t k = 0; k < nl; k++) e[DIR64_ENT_HDR64 + k] = (uint8_t)one.name[k];
+        e[DIR64_ENT_HDR64 + nl] = 0u;
+        used += DIR64_ENT_HDR64 + nl + 1u;
+        got++;
+    }
+    // 总条数：从 0 数到末尾（与传入游标无关；与内核 explorer 的计数同口径）
+    uint32_t total = 0;
+    if (err == 0) {
+        uint32_t c0 = 0;
+        for (;;) {
+            Fs64Dirent64 one;
+            const int r0 = fs64_list64(-1, path, &one, 1, &c0);
+            if (r0 <= 0) break;
+            total++;
+        }
+    }
+    if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+    if (err != 0) { dirpage_log64(path, (int64_t)err, total, got, cursor_in, cursor); return (int64_t)err; }
+    if (got == 0) { dirpage_log64(path, 0, total, 0, cursor_in, cursor); return 0; }   // EOF：不写任何字节
+    uint8_t* h = g_dir64_page64;                                  // 页头（16 B，LE）
+    h[0]  = (uint8_t)(total & 0xFFu);          h[1]  = (uint8_t)((total >> 8) & 0xFFu);
+    h[2]  = (uint8_t)((total >> 16) & 0xFFu);  h[3]  = (uint8_t)((total >> 24) & 0xFFu);
+    h[4]  = (uint8_t)(got & 0xFFu);            h[5]  = (uint8_t)((got >> 8) & 0xFFu);
+    h[6]  = (uint8_t)((got >> 16) & 0xFFu);    h[7]  = (uint8_t)((got >> 24) & 0xFFu);
+    h[8]  = (uint8_t)(cursor & 0xFFu);         h[9]  = (uint8_t)((cursor >> 8) & 0xFFu);
+    h[10] = (uint8_t)((cursor >> 16) & 0xFFu); h[11] = (uint8_t)((cursor >> 24) & 0xFFu);
+    h[12] = (uint8_t)(used & 0xFFu);           h[13] = (uint8_t)((used >> 8) & 0xFFu);
+    h[14] = (uint8_t)((used >> 16) & 0xFFu);   h[15] = (uint8_t)((used >> 24) & 0xFFu);
+    lx64_copy_to_user64(out_va, g_dir64_page64, (uint64_t)used);
+    dirpage_log64(path, (int64_t)used, total, got, cursor_in, cursor);
+    return (int64_t)used;
+}
 
 
 
@@ -3689,6 +3802,9 @@ static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3) {
 // ★ 单变量反向对照开关（scratch/vol_line.py off|on 只改下面这一行）：
 //   1 = 通道在；0 = 通道撤掉（case 55 直接 -ENOSYS + [SYSCALL] deny，其余一行不动）。
 #define VOL64_CHANNEL 1
+// ★ 本批（explorer 前置接口批）：op=3 info 的打点上限（≤96 行；验收 grep 用）
+static uint32_t g_vol64_log_info64 = 0;
+static const uint32_t VOL64_LOG_INFO_MAX64 = 96;
 static void sc64_vol64_log_letter(const char* tag, char L) {
     dbg64_str(tag);
     if (L) { char s[2]; s[0] = L; s[1] = 0; dbg64_str(s); } else dbg64_str("-");
@@ -3760,6 +3876,101 @@ static int64_t sc64_volume64(uint64_t op, uint64_t a2, uint64_t a3) {
         dbg64_nl();
         dbg64_line_end64();
         return (int64_t)n;
+    }
+    if (op == VOL64_OP_INFO64) {                       // ★ 本批：info(sel, out_va) —— 盘符表一条（48 B 定长记录）
+        if (!EXPLORER_PREP64_CHANNEL) {                // 单变量反向对照：只撤本批这个 op（op 0/1/2 逐字节不变）
+            syscall64_deny64(SYSCALL64_VOL64_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        const uint64_t sel = a2;
+        if (!user64_range_ok64(a3, (uint64_t)VOL64_INFO_SIZE64)) {
+            syscall64_deny64(SYSCALL64_VOL64_NR64, a3);
+            return -LX64_EFAULT;
+        }
+        int idx = -1;
+        char sel_letter = 0;                           // 0 = 按表下标选；非 0 = 按字母选（打点用）
+        if (sel < (uint64_t)DRV64_MAX_ENTRIES) {
+            idx = (int)sel;
+        } else if (sel < 256u) {
+            char L = (char)(unsigned char)sel;
+            if (L >= 'a' && L <= 'z') L = (char)(L - 'a' + 'A');
+            if (!(L >= 'A' && L <= 'Z')) {
+                syscall64_deny64(SYSCALL64_VOL64_NR64, a2);
+                return -LX64_EINVAL;
+            }
+            idx = drive64_by_letter64(L);
+            sel_letter = L;
+            if (idx < 0) {
+                syscall64_deny64(SYSCALL64_VOL64_NR64, a2);
+                return -LX64_ENOENT;                   // 没有这个盘符
+            }
+        } else {
+            syscall64_deny64(SYSCALL64_VOL64_NR64, a2);   // ★ 64 位比：不把超宽的 sel 截断成合法值
+            return -LX64_EINVAL;
+        }
+        if (idx < 0 || idx >= drive64_count64()) {
+            syscall64_deny64(SYSCALL64_VOL64_NR64, a2);
+            return -LX64_ENOENT;                       // 表下标越界
+        }
+        if (panic64_watchdog_pause64) panic64_watchdog_pause64();   // drive64_info64 会刷实时容量（读位图/FSInfo）
+        DriveInfo64 d;
+        const int ir = drive64_info64(idx, &d);
+        if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+        if (ir != 0 || !d.present) {
+            syscall64_deny64(SYSCALL64_VOL64_NR64, a2);
+            return -LX64_ENOENT;
+        }
+        uint8_t rec[VOL64_INFO_SIZE64];
+        for (uint32_t k = 0; k < VOL64_INFO_SIZE64; k++) rec[k] = 0u;
+        rec[0] = (uint8_t)(unsigned char)d.letter;
+        rec[1] = (uint8_t)d.fskind;
+        rec[2] = (uint8_t)d.skip;
+        rec[3] = (uint8_t)((d.present ? 0x01u : 0u) | (d.browsable ? 0x02u : 0u) | (d.system ? 0x04u : 0u) |
+                           (d.readonly ? 0x08u : 0u) | (d.total_known ? 0x10u : 0u) |
+                           (d.free_known ? 0x20u : 0u) | (d.usb_rw ? 0x40u : 0u));
+        rec[4] = (uint8_t)d.slot;
+        rec[5] = (uint8_t)d.fatvol;
+        rec[6] = (uint8_t)(int8_t)d.vol;
+        rec[7] = 0u;
+        const uint64_t u_disk = (uint64_t)(uint32_t)d.disk;
+        const uint64_t u_part = (uint64_t)(uint32_t)d.part;
+        const uint64_t u_lba  = (uint64_t)d.start_lba;
+        const uint64_t u_sec  = (uint64_t)d.sectors;
+        const uint64_t u_tot  = d.total_known ? d.total_kb : 0ull;
+        const uint64_t u_free = d.free_known  ? d.free_kb  : 0ull;
+        for (uint32_t k = 0; k < 4; k++) {
+            rec[8 + k]  = (uint8_t)((u_disk >> (8 * k)) & 0xFFu);
+            rec[12 + k] = (uint8_t)((u_part >> (8 * k)) & 0xFFu);
+        }
+        for (uint32_t k = 0; k < 8; k++) {
+            rec[16 + k] = (uint8_t)((u_lba  >> (8 * k)) & 0xFFu);
+            rec[24 + k] = (uint8_t)((u_sec  >> (8 * k)) & 0xFFu);
+            rec[32 + k] = (uint8_t)((u_tot  >> (8 * k)) & 0xFFu);
+            rec[40 + k] = (uint8_t)((u_free >> (8 * k)) & 0xFFu);
+        }
+        lx64_copy_to_user64(a3, rec, (uint64_t)VOL64_INFO_SIZE64);
+        if (g_vol64_log_info64 < VOL64_LOG_INFO_MAX64) {         // ≤96 行（防刷屏；验收 grep 用）
+            g_vol64_log_info64++;
+            dbg64_line_begin64();
+            dbg64_str("[VOL64] info idx=");
+            dbg64_dec((uint64_t)idx);
+            dbg64_str(" sel=");
+            if (sel_letter) sc64_vol64_log_letter("", sel_letter);
+            else dbg64_dec((uint64_t)idx);
+            dbg64_str(" letter=");
+            if (d.letter) sc64_vol64_log_letter("", d.letter); else dbg64_str("-");
+            dbg64_str(" fskind=");
+            dbg64_dec((uint64_t)d.fskind);
+            dbg64_str(" skip=");
+            dbg64_dec((uint64_t)d.skip);
+            dbg64_str(" total_kb=");
+            dbg64_dec(d.total_known ? d.total_kb : 0ull);
+            dbg64_str(" free_kb=");
+            dbg64_dec(d.free_known ? d.free_kb : 0ull);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+        return 0;
     }
     syscall64_deny64(SYSCALL64_VOL64_NR64, op);
     return -LX64_EINVAL;
@@ -4625,6 +4836,14 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     case 55:                                                    // vol(op, arg1, arg2)
         if (!VOL64_CHANNEL) { syscall64_deny64(nr, a1); ret = -LX64_ENOSYS; break; }
         ret = sc64_volume64(a1, a2, a3);
+        break;
+    // ★ 本批（explorer 前置接口批）：dir64 续读通道（自有 int 0x80 号 56 dir_page）。
+    //   语义 / 页头 / 错误码 / 打点唯一说明 = kernel/syscall64.h 的「dir64 续读通道（56）」段；
+    //   只按游标转发既有 fs64_list64（0 行 FS 代码；不碰 fd64、不扩任何表）。
+    //   通道开关 = kernel/fd64.h 的 EXPLORER_PREP64_CHANNEL（0 -> -ENOSYS + deny；op 50/51/52 不受影响）。
+    case 56:                                                    // dir_page(path, out, cap, cursor)
+        if (!EXPLORER_PREP64_CHANNEL) { syscall64_deny64(nr, a1); ret = -LX64_ENOSYS; break; }
+        ret = sc64_dir_page64(a1, a2, a3, r->r10);
         break;
     default:
         ret = -1;

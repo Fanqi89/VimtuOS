@@ -404,6 +404,11 @@ static const uint64_t RVIRT64_OP_DESKTOP64 = 3;    // ★ 第三十一批：桌�
 //   op=2 list(out_va, cap)    out_va = 用户字节缓冲；cap = 缓冲字节数（1..VOL64_LIST_MAX64）
 //        -> >= 0 = 可浏览卷**总条数** n（写进缓冲的是前 min(n,cap) 个盘符字节，按盘符表顺序，如 "CD"）
 //        -> -22 EINVAL（cap == 0 或 cap > VOL64_LIST_MAX64）；-14 EFAULT（缓冲不在用户可写范围）
+//   op=3 info(sel, out_va)    ★ 本批（explorer 前置接口批）：盘符表一条的**定长数值记录**（48 B，LE）
+//        sel = 表下标 0..DRV64_MAX_ENTRIES-1(23) 或 盘符字母 'A'..'Z'/'a'..'z'（**按 64 位比，不截断高 32 位**）
+//        -> 0 = 成功（out_va 里 48 B 记录，布局见 VOL64_OP_INFO64 上方注释）
+//        -> -2 ENOENT（下标越界 / 没有这个盘符 / 条目 present=0）；-22 EINVAL（sel 既不是下标也不是字母）；
+//           -14 EFAULT（out_va 不在用户可写范围）；-38 ENOSYS（EXPLORER_PREP64_CHANNEL=0，通道撤掉）
 //   其它 op -> -22 EINVAL
 // ★ 不是 enosys 号：drive64.cpp **两个内核都链**（SRCS/两条 $LD 显式清单里都有）=> 强引用（不是 weak）。
 //   但通道有**单变量反向对照开关**（scratch/vol_line.py off|on，只改 syscall64.cpp 的 VOL64_CHANNEL 一行）：
@@ -420,6 +425,48 @@ static const uint64_t VOL64_OP_CURRENT64   = 0;
 static const uint64_t VOL64_OP_SWITCH64    = 1;
 static const uint64_t VOL64_OP_LIST64      = 2;
 static const uint32_t VOL64_LIST_MAX64     = 32;
+static const uint64_t VOL64_OP_INFO64   = 3;    // ★ 本批：盘符表一条（定长记录）
+// 记录布局（48 B，LE，逐字节写，不依赖 struct 对齐/padding）：
+//   +0  u8  letter     'C'..'Z' 或 0
+//   +1  u8  fskind     DRV64_FS_*（0 unknown / 1 VimtuFS2 / 2 FAT32 / 3 FAT12-16 / 4 ISO9660 / 5 ext4）
+//   +2  u8  skip       DRV64_SKIP_*（0 none / 1 esp / 2 no-fs / 3 voltable-full）
+//   +3  u8  flags      bit0 present / bit1 browsable / bit2 system / bit3 readonly /
+//                      bit4 total_known / bit5 free_known / bit6 usb_rw
+//   +4  u8  slot       vfs64 卷槽号（0xFF = 没占）
+//   +5  u8  fatvol     fat64 卷号（0xFF = 没有）
+//   +6  i8  vol        统一卷号 fs64（-1 = 没有；按补码写）
+//   +7  u8  rsvd       0
+//   +8  u32 disk       驱动器号（ata64 统一编号）
+//   +12 u32 part       MBR 分区项 1..4（0 = 整盘）
+//   +16 u64 start_lba  分区起始绝对 LBA
+//   +24 u64 sectors    分区扇区数
+//   +32 u64 total_kb   总容量 KB（total_known=0 时如实 0）
+//   +40 u64 free_kb    可用容量 KB（free_known=0 时如实 0）
+// 打点（≤96 行，格式勿改）：[VOL64] info idx=<i> sel=<下标|字母> letter=<L|-> fskind=<n> skip=<n> total_kb=<n> free_kb=<n>
+static const uint32_t VOL64_INFO_SIZE64 = 48u;
+// ==================== ★ 本批：dir64 续读通道（自有 int 0x80 号 56 dir_page）====================
+// 目标：补上「>64 条目录被 FD64_DIR_CACHE=64 静默截断」的续读面（本镜像实测 /usr/bin 103、/usr/lib/tcc/include 95）。
+//   ★ **不扩任何表**：不动 FD64_DIR_CACHE / FD64_DIRC_MAX / FD64_PATH_MAX → 新号**不碰 fd64**，
+//     只按游标转发既有 fs64_list64(-1, path, &one, 1, &cursor)（vol=-1 = 当前卷）。
+//     /sys、VimtuFS2、ISO、ext4、FAT 五个分支都走同一条转发，**0 行 FS 代码**。
+// 号位：56。参数 rdi = 用户 NUL 结尾**绝对路径**；rsi = 用户缓冲；rdx = cap；r10 = 起始游标（不透明，0 = 第一条）。
+//   返回 > 0 = 本次写入的字节数（16 B 页头 + 记录区）；0 = 已到结尾（EOF，不写任何东西）；< 0 = -errno：
+//     -2  ENOENT   路径不存在        -13 EACCES  目录缺 r（★ 如实边界：**VimtuFS2 分支**的 fs64_list64
+//                  把 vfs64 的 -13 折成 -1（fs64.cpp:441）-> 这里给 -5 EIO；FAT/ISO 分支透传 -13 才给 -13）
+//     -20 ENOTDIR  不是目录          -14 EFAULT  path / out 指针越界
+//     -22 EINVAL   空路径 / cap < DIR64_BUF_MIN64(64) / cap > DIR64PAGE_BUF64(1024) / 游标高 32 位非 0（**不截断**）
+//     -38 ENOSYS   通道撤掉（EXPLORER_PREP64_CHANNEL=0）
+//     -5  EIO      fs64_list64 中途失败（-1 折成 -EIO，含上面那条 VimtuFS2 权限拒绝）
+//   页头（16 B，LE）：+0 u32 total（目录总条数，**每次调用都从 0 数到末尾**）；+4 u32 got（本页记录数 0..32）；
+//                    +8 u32 next（下次传入的游标）；+12 u32 bytes（= 16 + 记录区 = 返回值）
+//   记录区 = 与 ABI 51 dir_read **逐字节同构**的 Dir64Ent64 记录（12 B 头 + 名字 + NUL，≤44 B/条）；
+//     mtime 直接取 Fs64Dirent64.mtime（与内核 explorer 同一口径；0 = 未知）。
+//   **与 ABI 50/51/52 并存**：50/51/52 一行不动（旧 64 条截断语义照旧）。
+// 打点（≤96 行，格式勿改）：[DIR64P] page path=<p> rc=<bytes|-> total=<n> got=<n> cursor=<in>-><out>
+static const uint64_t SYSCALL64_DIRPAGE_NR64 = 56;
+static const uint32_t DIR64PAGE_BUF64  = 1024u;
+static const uint32_t DIR64PAGE_MAX64  = 32u;
+static const uint32_t DIR64PAGE_HDR64  = 16u;
 // ==================== ★ v0.12.14：自有 ABI 34 = text_raster64(req) ====================
 // 为什么要这个号（用户实测缺陷）：/bin/browser 的字形来源是构建期预烘的 ASCII 4-bit 字模
 //   （user/wm/wm_ttf.h），非 ASCII 一律画短横 -> **中文网页整页都是横线**。

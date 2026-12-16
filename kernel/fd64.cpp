@@ -346,8 +346,44 @@ static int fd64_is_ws(char c) { return c == ' ' || c == '\t' || c == '\r' || c =
 // 路径规范化：接受 "/a/b/c" 与 "a/b/c"（相对路径当成从根开始 —— VFS 层没有 cwd）。
 // v3 起支持**多级路径**：连续的 "//" 折叠成一个；"." 段丢掉；".." 段**保留**交给 vfs64 解析
 // （父目录语义只有 VFS 层知道，这里不重复实现）；结尾的 '/' 去掉。
-// 仍然拒绝：空串（= 根目录，本层不给文件句柄）、只有 '/'、含空白/控制字符、超过 cap。
+// 仍然拒绝：空串（= 根目录，本层不给文件句柄）、只有 '/'、控制字符 (<0x20 / 0x7F)、超过 cap。
 // 成功返回 0 并把规范形式（含 '/' 前缀）写进 out；失败返回负错误码。
+// ★ 本批（explorer 前置接口批；单变量开关 = kernel/fd64.h 的 EXPLORER_PREP64_CHANNEL）：
+//   字节白名单与 vfs64 的名字尺子（vfs64.cpp 的 name_utf8_ok64）对齐 —— **接受空格 0x20 与 UTF-8
+//   多字节（>= 0x80）**；这里不重复实现 UTF-8 状态机（非法序列在 VFS 里查不到 -> ENOENT；
+//   写盘时被 vfs64 拒）。只有控制空白 \t \r \n 仍是「空白终止符」；前导空白照旧跳过。
+//   ★ 与 FD64_PATH_MAX 64→128 无关：cap 由调用方给（FD64_PATH_MAX / sizeof(g_pathbuf)），
+//   本函数只按 cap 判长度（净长上限 cap-2）。放宽的是「哪些字节算名字」，不是「名字能有多长」。
+#if EXPLORER_PREP64_CHANNEL
+int fd64_norm_path64(const char* in, char* out, int cap) {
+    if (!in || !out || cap < 3) return -FD64_EINVAL;
+    int i = 0;
+    while (in[i] && fd64_is_ws(in[i])) i++;                 // 去前导空白（含空格：旧调用方的前导空白照旧被跳过）
+    int n = 0;
+    out[n++] = '/';
+    bool seg_has_char = false;                              // 当前段是否已经有内容
+    for (;;) {
+        const char c = in[i];
+        if (c == 0 || c == '\t' || c == '\r' || c == '\n') break;   // 只有控制空白仍终止（空格 0x20 现在是名字字节）
+        i++;
+        if (c == '/') {
+            if (!seg_has_char) continue;                     // "//" 与开头的 '/' 都折叠掉
+            if (n + 1 >= cap) return -FD64_EINVAL;
+            out[n++] = '/';
+            seg_has_char = false;
+            continue;
+        }
+        if ((unsigned char)c < 0x20 || (unsigned char)c == 0x7F) return -FD64_EINVAL;   // 控制字符仍拒
+        if (n + 1 >= cap) return -FD64_EINVAL;               // 太长（>= cap-1）
+        out[n++] = c;
+        seg_has_char = true;
+    }
+    if (n > 1 && out[n - 1] == '/') n--;                     // 结尾 '/' 去掉（"/a/" -> "/a"）
+    if (n == 1) return -FD64_EINVAL;                         // 只有 "/" = 根目录：本层不给文件句柄
+    out[n] = 0;
+    return 0;
+}
+#else   // ★ 单变量反向对照（EXPLORER_PREP64_CHANNEL 0）：本批之前的旧规则，逐字节不变
 int fd64_norm_path64(const char* in, char* out, int cap) {
     if (!in || !out || cap < 3) return -FD64_EINVAL;
     int i = 0;
@@ -376,6 +412,7 @@ int fd64_norm_path64(const char* in, char* out, int cap) {
     out[n] = 0;
     return 0;
 }
+#endif
 
 // 根目录判定："" 或 "/"（去空白后）就是根 —— 只有目录句柄能用它（文件按根打开 -> EISDIR）
 static int fd64_is_root_path64(const char* p) {
@@ -1740,11 +1777,21 @@ int fd64_selftest64() {
     }
 
     // bit0：路径规范化（v3 起支持多级：折叠 "//"、忽略结尾 '/'、保留 ".." 交给 vfs64；
-    //       仍然拒绝根目录/空串/空白字符/超长）
+    //       仍然拒绝根目录/空串/控制字符/超长）
+    // ★ 本批口径：EXPLORER_PREP64_CHANNEL=1 时空格/UTF-8 是名字字节（"/bad name" -> "/bad name"）；
+    //   通道撤掉（=0）回到旧规则（空白终止 -> "/bad"）。
     char out[FD64_PATH_MAX];                            // 自检用缓冲（上一轮被我的替换误删了）
     if (fd64_norm_path64("/t.txt", out, (int)sizeof(out)) != 0 || !fd64_streq(out, "/t.txt")) fail |= 1;
     if (fd64_norm_path64("t.txt", out, (int)sizeof(out)) != 0 || !fd64_streq(out, "/t.txt"))  fail |= 1;
+#if EXPLORER_PREP64_CHANNEL
+    if (fd64_norm_path64("/bad name", out, (int)sizeof(out)) != 0 || !fd64_streq(out, "/bad name")) fail |= 1;
+    if (fd64_norm_path64("/新建 folder/x", out, (int)sizeof(out)) != 0 ||
+        !fd64_streq(out, "/新建 folder/x")) fail |= 1;                 // ★ 本批：UTF-8 + 空格
+    if (fd64_norm_path64("/a\tb", out, (int)sizeof(out)) != 0 || !fd64_streq(out, "/a")) fail |= 1;   // \t 仍终止
+    if (fd64_norm_path64("/a\001b", out, (int)sizeof(out)) == 0) fail |= 1;                          // 控制字符仍拒
+#else
     if (fd64_norm_path64("/bad name", out, (int)sizeof(out)) != 0 || !fd64_streq(out, "/bad")) fail |= 1;
+#endif
     if (fd64_norm_path64("/", out, (int)sizeof(out)) == 0)     fail |= 1;   // 根目录：本层不给句柄
     if (fd64_norm_path64("", out, (int)sizeof(out)) == 0)      fail |= 1;
     if (fd64_norm_path64("/apps/demo/a.txt", out, (int)sizeof(out)) != 0 ||

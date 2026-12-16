@@ -1301,6 +1301,50 @@ assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+
 print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
 PYVOLPROBE
 echo "    build64/volprobe = $(stat -c%s "$BUILD/volprobe") B（**不进系统卷**；由 tests/vol_switch_ev.py 注入临时盘取证）"
+# ★ 本批（explorer 前置接口批）：expprobe = 接口探针（user/apps/expprobe.c）——**不进系统卷、不进内核**：
+#   只由 tests/explorer_prep_ev.py 注入到临时盘副本的 /bin/expprobe，再 `run /bin/expprobe` 取证。
+#   本批只开接口（ABI 55 op=3 info / ABI 56 dir_page / fd64 路径接受 UTF-8+空格），不搬 explorer、不扩表。
+echo "==> ★ 本批：explorer 前置接口探针 build64/expprobe（**不进系统卷**，仅测试夹具用）"
+EXPPROBE_DIR="$BUILD/uapps/expprobe"
+mkdir -p "$EXPPROBE_DIR"
+clang $EVSHM_UCFLAGS -c user/apps/expprobe.c -o "$EXPPROBE_DIR/expprobe.o"
+$LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/apps/evshm_demo.ld \
+    -o "$BUILD/expprobe" $FONTDEMO_OBJS "$EXPPROBE_DIR/expprobe.o"
+"$PY" - "$BUILD/expprobe" expprobe <<'PYEXPPROBE'
+import struct, sys
+path, name = sys.argv[1], sys.argv[2]
+d = open(path, "rb").read()
+assert d[:4] == b"\x7fELF" and d[4] == 2 and d[5] == 1, "%s 不是 ELF64 小端" % name
+e_phoff, = struct.unpack_from("<Q", d, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", d, 54)
+LO, HI = 0x100000000, 0x100010000
+entry, = struct.unpack_from("<Q", d, 24)
+nload = 0
+first_off = None
+segs = []
+for i in range(e_phnum):
+    poff = e_phoff + i * e_phentsize
+    ptype, = struct.unpack_from("<I", d, poff)
+    p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from("<QQQQQQ", d, poff + 8)
+    if ptype == 3:
+        raise SystemExit("ERROR: %s 出现 PT_INTERP（内核只做静态装载）" % name)
+    if ptype == 2:
+        raise SystemExit("ERROR: %s 出现 PT_DYNAMIC（静态链接不该有）" % name)
+    if ptype != 1:
+        continue
+    nload += 1
+    if first_off is None:
+        first_off, first_filesz = p_offset, p_filesz
+    assert p_memsz >= p_filesz and p_offset + p_filesz <= len(d), "%s 段文件范围越界" % name
+    assert LO <= p_vaddr and p_vaddr + p_memsz <= HI, "%s PT_LOAD 越出装载区（va=0x%x memsz=0x%x）" % (name, p_vaddr, p_memsz)
+    assert (p_vaddr + p_memsz + 0xFFF) & ~0xFFF <= HI, "%s PT_LOAD 页对齐后压到用户栈区" % name
+    segs.append((p_vaddr, p_memsz))
+assert nload and any(va <= entry < va + msz for va, msz in segs), "%s 入口不在任何 PT_LOAD 内" % name
+assert first_off == 0 and e_phoff + e_phnum * e_phentsize <= first_filesz, "%s 程序头表不在首个 PT_LOAD 内" % name
+assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+64KiB 的上限）" % name
+print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
+PYEXPPROBE
+echo "    build64/expprobe = $(stat -c%s "$BUILD/expprobe") B（**不进系统卷**；由 tests/explorer_prep_ev.py 注入临时盘取证）"
 echo "==> ★ A4-5：信号投递演示程序（user/apps/sig64_demo.c -> build64/sig64.elf -> **卷交付**）"
 # 交付方式与 /evshm.elf 完全同构（复用同一批 user/lib 目标文件 EVSHM_OBJS，只是多编一个 .c）：
 # 静态 ELF64（链接脚本 user/apps/evshm_demo.ld）-> **不内嵌内核**；
