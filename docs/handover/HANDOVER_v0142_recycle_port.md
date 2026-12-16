@@ -8,6 +8,7 @@
 > `build31_2_builtin.log`·`rc31_ev_builtin.log`·`build31_3_ring3.log`·`rc31_ev_ring3_3.log`·`reg31_summary.log`。
 > 补遗：`build32_1_rvirt_off.log`（ABI 54 off 反向整构建 EXIT=0）·**`rc32_virt_off.log`（recycle_virt_ev --expect off 44/44）**·
 > `build32_2_ring3_restore.log`·`rc32_virt_on.log`·`reg32_summary.log`（复原出厂镜像复核）。
+> 第三十二批判前裁决（只裁决、0 代码 0 构建 0 QEMU）：`docs/handover/DECISION_v0142_explorer_min_interface.md`。
 
 ---
 
@@ -191,10 +192,12 @@ calc / mines / taskmgr / monitor / about / notepad / **recycle**）。连续三�
 
 1. **② 7/24** —— 本批搬走**回收站**（第 7 个）。剩：终端（`sh64_serve64` ABI 替代）、我的电脑=explorer64（244 KB + 缺通道）、
    设置（202 KB）、dockmenu（弹层无窗口）、hwui（非窗口 / 进安装内核）、附录 A 壳级件（startmenu64 / panels64 / desktopops64 / gui64 / locklogin64）—— 带条件 · 下一批。
+   （第三十二批判前裁决重核了 explorer 的剩余挡点：不是「244 KB + 缺通道」两句话能概括——见 `docs/handover/DECISION_v0142_explorer_min_interface.md`。）
 2. **两块挡点的「影响面 + 最小接口面」**：
    * **A) trash64 语义在 ring-3 重写** —— **本批已交付**（`user/apps/recycle.c`，0 条新 ABI 号；wl 36 号只是读装饰框矩形、ABI 54 op=3 只是 `desktop()`）。
      与内核窗口的日志/行为差异见 §1 的 10 条（逐条有据，不许当成「逐字相同」）。
    * **B) 卷身份边界** —— ABI 55 已交付（第 29 批）：`current() / switch(letter) / list(out,cap)`；当前卷**全局**。
+     （第三十二批判前裁决：盘符表仍缺 fs 串/容量/只读/不可浏览卡片 → 最小接口 = ABI 55 加 `op=3 info`（同号加 op、不扩表）；见 `docs/handover/DECISION_v0142_explorer_min_interface.md` §2.A。）
 3. **老 GUI 测试未适配 ring-3（只登记、不顺手改；都不在五套回归里）**：
    * `tests/deskfolder64_test.py` 阶段 6 仍断言 `[DESKDIR] scan why=restore … added=1`（ring-3 现实是 `why=fs`）与「Ctrl+Shift+W 最小化 → 双击唤回旧窗口」；
    * `tests/desktopops64_test.py` 默认 `--img build64/system.img`（自 v0.12.9 未跑）；两套要跑必须先按 ring-3 现实改写（**不许放宽**，照 recycle_virt_ev 的办法）。
@@ -230,6 +233,11 @@ calc / mines / taskmgr / monitor / about / notepad / **recycle**）。连续三�
 1. **下一步（回 ②）**：继续搬下一个应用（终端 `sh64_serve64` 替代 / 我的电脑=explorer64 / 设置 —— 三选一，各是整批）；
    每批最多 2 个应用；搬前先数 `[START64] grid apps=` 与 `cells=`（**别拿「数格子」当门槛**）。
    （ABI 54 反向对照已在第三十一批补遗取证：`scratch/rvirt_line.py off` 整构建 → `recycle_virt_ev --expect off` 44/44 → 复原；见 §1「补遗」。）
+   ★ **第三十二批判前裁决（只裁决 · 0 代码 0 构建 0 QEMU）**：`docs/handover/DECISION_v0142_explorer_min_interface.md` ——
+   我的电脑/explorer **不能直接开搬**：mtime 不挡（0 新接口）· 无 ring-3 入口不挡（`APP_ID_MYPC=7` + 注册表行 + argv 通道已齐，按 recycle 同款单变量接线，0 扩表）；
+   **要 1 个新 op（ABI 55 `op=3 info` 盘符表）+ 1 条 dir64 续读通道（>64 条静默截断：/bin 77、/tcc/include 95 —— 据 fd64.cpp 注释，实盘计数未验证；/System/icons/system 干净构建 63 在限内；不扩 `FD64_DIR_CACHE=64`）+ 路径接受 UTF-8/空格**
+   （`FD64_PATH_MAX 64→128` 属扩表 → 单列、本轮不批）；另 ≈48 个内核符号无等价物 + 5 类跨窗口机制（残影/落点/捕获/桌面/热插拔）要单列裁决。
+   **若获批：先做「explorer 公共前置接口批」，再做「搬 explorer」批；直接搬 = 搬半个（本裁决不同意）。**
 2. 接线照旧：`build64.sh`（编译块 + 装卷参数）→ `kernel/app64.cpp` 注册表 exec 行 → `tools/fontdemo_pack_win.py`；
    整构建 → 端到端 → 单变量反向对照 → 复原出厂镜像。
 3. 回归五套不退化、每套后 `qemu=0`；flake 纪律：再红先带 `--keep` 复跑再判，别默认 flake、不改判据；`startmenu64_test` 单列；M3 站点判据未跑如实留。
