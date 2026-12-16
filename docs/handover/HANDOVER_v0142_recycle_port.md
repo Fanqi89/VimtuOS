@@ -6,6 +6,8 @@
 > `build31_1_ring3.log`（构建 #1 EXIT=0）·`smoke31.log`（冒烟）·`rc31_ev_ring3.log`（首跑 116/123）·**`rc31_ev_ring3_2.log`（--expect ring3 123/123）**·
 > `rc31_virt_on.log`（recycle_virt_ev --expect on 66/66）·`chk31_vol30.log`（vol_switch_ev --expect on 36/36）·`chk31_ghost30.log`（ghost_drag_ev --expect on 35/35）·
 > `build31_2_builtin.log`·`rc31_ev_builtin.log`·`build31_3_ring3.log`·`rc31_ev_ring3_3.log`·`reg31_summary.log`。
+> 补遗：`build32_1_rvirt_off.log`（ABI 54 off 反向整构建 EXIT=0）·**`rc32_virt_off.log`（recycle_virt_ev --expect off 44/44）**·
+> `build32_2_ring3_restore.log`·`rc32_virt_on.log`·`reg32_summary.log`（复原出厂镜像复核）。
 
 ---
 
@@ -17,8 +19,8 @@
 | tag / Release | 未打、未发；已发布附件与软件库仓库未动 |
 | `qemu-system-x86_64` | **0**（`QEMU_LEFT=0`） |
 | 工作区 | 只剩 ` D res/wallpapers/5.jpg` + `?? Fonts/*`（历史遗留，不提交） |
-| 构建 | 本批 **3 次整构建全 `EXIT=0`**（ring3 → builtin 反向对照 → ring3 复原出厂镜像） |
-| 镜像 | build #3（出厂）：`sysdisk.img` **45,740,544 B**、ISO **100,710,400 B**（`build64/recycle.elf` 27,744 B；三次构建 `sysdisk.img` 同大小） |
+| 构建 | 本批 **5 次整构建全 `EXIT=0`**（31 批 3 次：ring3 → builtin 反向 → ring3 复原；补遗 2 次：ABI 54 off 反向 → ring3 复原） |
+| 镜像 | build #5（补遗复原出厂，与 build #3 同大小）：`sysdisk.img` **45,740,544 B**、ISO **100,710,400 B**（`build64/recycle.elf` 27,744 B；五次构建 `sysdisk.img` 同大小） |
 
 **② 7/24**：本批把「回收站窗口」从内核（`kernel/desktopops64.cpp` 的 `rec_*`）搬到 ring-3 **`/bin/recycle.elf`**（第 7 个搬走的应用：
 calc / mines / taskmgr / monitor / about / notepad / **recycle**）。连续三批 0 搬运（28/29/30）到此终止。
@@ -110,11 +112,36 @@ calc / mines / taskmgr / monitor / about / notepad / **recycle**）。连续三�
 | `tests/recycle_virt_ev.py --expect on` | **66/66 PASS（367 s）**（`rc31_virt_on.log`） | 65 → 66 条（见下） |
 * `recycle_virt_ev` 改动（ring-3 现实，**不是放宽**）：阶段 3 **+1 条**「窗口由 ring-3 进程 `/bin/recycle.elf` 打开（`[APPREG64] appload … kind=elf rc=0`）」；
   P2 改为「按当前 geom 点 X → `[DOCK64] run-del win=` **且** `[WL64] ctl … destroyed=1`（两条销毁见证）→ 再双击 = 新进程/新窗口（几何变了按新 geom 重算行矩形）」；
-  `--expect off` 段改为**同一枚闸门的镜像判据**：ring-3 窗口读虚拟项走 ABI 54，通道撤掉 → `files why=open n=0 virt=0` / `count n=0 desktop=2` / **无** `row idx=`；
+  `--expect off` 段改为**同一枚闸门的镜像判据**：ring-3 窗口读虚拟项走 ABI 54，通道撤掉 → `files why=open n=0 virt=0` / `count n=0 desktop=0` / **无** `row idx=`；
   新增 **P1off 像素负对照**「行文字带（上半 12 px）暗像素 < 40」；虚拟项存活由内核侧三条钉住（`[RECYCLE64] add … persisted=1`、落盘 `'1,2|0'`、boot2 `[DESK64] init items=2 set=1,2|0 recycle=1`）；boot2 off 同口径。
   ABI 54 判据（list/restore/delete/badop/badkind + deny arg + 无 `[RV64]` 行）**一条不删、门槛不动**。
-* **`recycle_virt_ev --expect off` 分支本轮未重跑**（需要 `scratch/rvirt_line.py off` 的整构建；按第三十批惯例，每批只跑本批的反向对照）→
-  脚本已按 ring-3 现实改写但**未取证**：**UNVERIFIED**（下一批若跑 ABI 54 反向，先验它）。
+* **★ 补遗（第三十一批补遗）：`recycle_virt_ev --expect off` 已取证（ABI 54 单变量反向对照）** ——
+  `scratch/rvirt_line.py off`（只改 `kernel/syscall64.cpp:3611` `#define RVIRT64_CHANNEL 1→0`；`git diff kernel/syscall64.cpp` 仅这一行）→ 整构建 #4 **EXIT=0**（`build32_1_rvirt_off.log`）→
+  `tests/recycle_virt_ev.py --expect off --keep` → **44/44 PASS（302 s，rc=0，qemu=0）**（`rc32_virt_off.log`；现场保留 `%TEMP%\vimtu64_rvirt_x06wmria\serial1.log|serial2.log`）。
+  * 反向串口（boot#1）：`[DESK64] init items=3 set=0,1,2| recycle=0` · `[DESK64] drag to recycle idx=0 kind=0 target=1` ·
+    `[RECYCLE64] add kind=0 name=我的电脑 n=1 desktop=2 persisted=1`（内核侧照旧入回收站）· `[APPREG64] appload exec=/bin/recycle.elf pid=26 kind=elf rc=0 … size=27744` ·
+    `[SYSCALL] deny nr=54 arg=0000000000000000`（`rc_sync` op=0）· `[RECYCLE64] files why=open n=0 virt=0 vol=67` · `[APP] recycle opened` ·
+    `[SYSCALL] deny nr=54 arg=0000000000000003`（`rc_desktop` op=3）· **`[RECYCLE64] count n=0 desktop=0`** · `geom x=410 y=250 w=460 h=300 client=458x274 row_h=26` · `btn idx=0/1/2` ·
+    `[RECYCLE64] empty (recycle bin is empty)` · **没有** `[RECYCLE64] row idx=` 行 · **没有** `[RV64]` 行（整份日志）· **没有** `[DOCK64] run-del win=`。
+  * 探针（终端 `run /bin/rvirtprobe …`）：`RV54 list rc=-38 n=-38 kinds=-`（+ `[SYSCALL] deny nr=54 arg=0000000000000000`）·
+    `RV54 restore kind=0 rc=-38`（+ deny `…0001`；**没有** `[RECYCLE64] restore kind=0` 行）· `RV54 badop rc=-38`（+ deny `…0007`；通道关闭先于 op 校验）· `RV54 done=0`。
+  * 像素负对照 P1off：row-0 矩形 (419,309,442,24)，行文字带（上半 12px）**暗像素 0**（<40，没有虚拟行被画上屏）；全高 326（空态提示「回收站是空的。」仍在，从 row.y+12 起笔）。
+  * **宿主侧独立解析**（临时盘副本 `/store.a|b`，`read_store_latest`）：`cfg.ui.desktop.icons == '1,2|0'`（`/store.b` gen=2 count=2 keys=2）——
+    虚拟项 我的电脑 确实留在回收站里（ring-3 的写从未发生）。
+  * boot#2：`[DESK64] init items=2 set=1,2|0 recycle=1`（虚拟项跨重启存活的内核侧证据；桌面 kinds 恰好 {1,2}）· 窗口 `files why=open n=0 virt=0 vol=67` ·
+    `count n=0 desktop=0` · **没有** `row idx=` 行 · 探针 `RV54 list rc=-38`（+ deny `…0000`）· **没有** `[RV64]` 行。
+  * **唯一改动的期望值（不是放宽）**：off 模式 `count n=0 desktop=2` → **`count n=0 desktop=0`**（boot1/boot2 各一处）。
+    理由：`[RECYCLE64] count n=<virt> desktop=<g_n>` 是 ring-3 应用打的，`desktop=` 来自 ABI 54 **op=3 `desktop()`**（同一枚 RVIRT64_CHANNEL 闸门）；
+    通道撤掉时 `rc_desktop()`（`user/apps/recycle.c:325-328`）拿不到 g_n、返回 0，应用如实打 0、不假装 2。
+    内核侧真值「桌面 2 项 / 虚拟 1 条」仍由三条独立判据钉住：`[RECYCLE64] add … desktop=2 persisted=1`、宿主 `cfg.ui.desktop.icons == '1,2|0'`、
+    boot2 `[DESK64] init items=2 set=1,2|0 recycle=1`。判据条数 **44**、门槛（P1off band < 40 等）一字未动；
+    code-reviewer 复核结论 **YES（强度完整）**；评审建议的可选加固「断言开窗时 `[SYSCALL] deny nr=54 arg=…3`」本轮**未加**（加了须重跑 off 整构建；如实留作可选加固）。
+  * **复原出厂镜像复核（补遗）**：`scratch/rvirt_line.py on` 复原（`git diff kernel/syscall64.cpp` 为空）→ 整构建 #5 **EXIT=0**（`build32_2_ring3_restore.log`）→
+    `tests/recycle_virt_ev.py --expect on --keep` → **66/66 PASS（366 s，rc=0，qemu=0）**（`rc32_virt_on.log`）·
+    `tests/recycle_ev.py --expect ring3 --keep` → **123/123 PASS（793 s）**（`rc32_ev_ring3.log`）·
+    五套回归（`run_all_32.ps1`，`reg32_summary.log`，`LOAD_BEFORE=2`，每套后 `qemu=0`，`QEMU_LEFT=0`）：
+    `version64` **8/8**（104 s）· `store_min` **38/38**（238 s）· `appstore_icon` **79/79**（324 s）· `appstore` **50/50**（146 s）· `viewer64` **137/137**（401 s）。
+    补遗两次整构建起跑负载 24 / 76；补遗验收链前 36、回归前 7。
 
 ### 单变量反向对照（build #2：只把 `kernel/app64.cpp:536` 的 exec token 改回 `builtin:recycle`）
 `scratch/rc_line.py builtin`（只改那一行的一个 token；`git diff` 仅注释差异）→ 整构建 #2 **EXIT=0** → `tests/recycle_ev.py --expect builtin --keep`：
@@ -171,7 +198,7 @@ calc / mines / taskmgr / monitor / about / notepad / **recycle**）。连续三�
 3. **老 GUI 测试未适配 ring-3（只登记、不顺手改；都不在五套回归里）**：
    * `tests/deskfolder64_test.py` 阶段 6 仍断言 `[DESKDIR] scan why=restore … added=1`（ring-3 现实是 `why=fs`）与「Ctrl+Shift+W 最小化 → 双击唤回旧窗口」；
    * `tests/desktopops64_test.py` 默认 `--img build64/system.img`（自 v0.12.9 未跑）；两套要跑必须先按 ring-3 现实改写（**不许放宽**，照 recycle_virt_ev 的办法）。
-4. **`recycle_virt_ev --expect off` 未取证** —— 带条件 · 下一批（需 `rvirt_line.py off` 整构建；脚本已改，UNVERIFIED）。
+4. ~~**`recycle_virt_ev --expect off` 未取证**~~ → **已在第三十一批补遗收口**：`RVIRT64_CHANNEL 0` 整构建 #4 → `recycle_virt_ev --expect off` **44/44 PASS（302 s）**（见 §1「补遗」）。
 5. **已登记 pre-existing（不修）**：开机自检 `sigdemo` 偶发内核 PANIC（`sig64_copy_to_user64` 写 RX 用户页 → `[PANIC] cpu exception 14 …`；
    第 29 批 1/5 boot 发现；**本批全部验收 + 回归（3 次构建 + 冒烟 + 三套/新验收 + 五套回归，20+ 次 boot；各测试 forbid 判据全过）未复现**）；两条未定因（字体墙钟 / `stop_vm` kill 未 reap）；根索引 `HANDOVER.md` 停在第二十三批。
 6. **真值留痕（原样，不再改口径）**：注册表 `kBuiltinApps64` **12 条**；出厂 15 条；`[START64] grid apps=16` = 15 + 夹具 `/apps/store.lnk`；
@@ -202,7 +229,7 @@ calc / mines / taskmgr / monitor / about / notepad / **recycle**）。连续三�
 
 1. **下一步（回 ②）**：继续搬下一个应用（终端 `sh64_serve64` 替代 / 我的电脑=explorer64 / 设置 —— 三选一，各是整批）；
    每批最多 2 个应用；搬前先数 `[START64] grid apps=` 与 `cells=`（**别拿「数格子」当门槛**）。
-   若下一批跑 ABI 54 反向对照：先跑 `scratch/rvirt_line.py off` 整构建 → `recycle_virt_ev --expect off`（本轮改过、未取证）→ 复原。
+   （ABI 54 反向对照已在第三十一批补遗取证：`scratch/rvirt_line.py off` 整构建 → `recycle_virt_ev --expect off` 44/44 → 复原；见 §1「补遗」。）
 2. 接线照旧：`build64.sh`（编译块 + 装卷参数）→ `kernel/app64.cpp` 注册表 exec 行 → `tools/fontdemo_pack_win.py`；
    整构建 → 端到端 → 单变量反向对照 → 复原出厂镜像。
 3. 回归五套不退化、每套后 `qemu=0`；flake 纪律：再红先带 `--keep` 复跑再判，别默认 flake、不改判据；`startmenu64_test` 单列；M3 站点判据未跑如实留。

@@ -98,7 +98,11 @@
     虚拟项（照实画「空」：virt=0、没有 row 行）。旧口径（内核窗口「照旧看得到虚拟行 + P1 像素 >= 40」）
     是内核窗口时代的语义；ring-3 现实下改成同一枚闸门的镜像判据（ABI 判据一条不删、门槛不动）：
     O1  boot #1 拖 kind=0（我的电脑）进回收站（[RECYCLE64] add … persisted=1 仍由内核打）+ 开回收站窗口：
-          ring-3 窗口读不到虚拟项 -> files why=open n=0 virt=0、count n=0 desktop=2、**没有** row idx= 行；
+          ring-3 窗口读不到虚拟项 -> files why=open n=0 virt=0、count n=0 desktop=0、**没有** row idx= 行；
+          （★ 为什么 desktop=0 不是 2：`[RECYCLE64] count n=<virt> desktop=<g_n>` 是 ring-3 应用打的，
+            desktop= 来自 ABI 54 op=3 desktop() —— 同一枚 RVIRT64_CHANNEL 闸门；通道撤掉时 g_n 拿不到，
+            应用如实打 0、不假装 2。内核侧「桌面 2 项 / 虚拟项 1 条」由 O1 的 [RECYCLE64] add … desktop=2 persisted=1
+            与 O7 的 [DESK64] init items=2 set=1,2|0 recycle=1 两条独立钉住；判据条数不变、门槛不动。）
           P1off 像素（负对照）：按 geom 算 row-0 矩形，行文字带（上半 12px）暗像素 < 40（没有行被画上屏）
     O2  `list`    -> RV54 list rc=-38 n=-38 kinds=- + [SYSCALL] deny nr=54 arg=…0；整份日志没有 [RV64] 行
     O3  `restore 0` -> RV54 restore kind=0 rc=-38 + deny arg=…1；且**没有** [RECYCLE64] restore kind=0 行
@@ -106,7 +110,7 @@
     O5  虚拟项仍在内核里、窗口没被关：没有 [RECYCLE64] row idx= 行、没有 [DOCK64] run-del win= 行
     O6  落盘：cfg.ui.desktop.icons == "1,2|0"（ring-3 的写从未发生；我的电脑 仍留在回收站里）
     O7  boot #2：init set=1,2|0 recycle=1（虚拟项跨重启存活的内核侧证据）；桌面 kinds 恰好 {1,2}；
-          回收站窗口仍 files why=open n=0 virt=0 + count n=0 desktop=2（通道门控：跨重启仍不可见）；
+          回收站窗口仍 files why=open n=0 virt=0 + count n=0 desktop=0（通道门控：跨重启仍不可见；见下「desktop=0」）
           `list` -> rc=-38；没有 [RV64] 行
     两次开机都不得出现：PANIC / TRIPLE FAULT / [SYSCALL] enosys nr=54
 
@@ -664,8 +668,8 @@ def main():
             n_rows0 = len(re.findall(r"\[RECYCLE64\] row idx=", vm.log()[since:]))
             check("boot1[off]：通道关闭 -> 窗口里没有 [RECYCLE64] row idx= 行（虚拟项读不到、不假装有行）",
                   n_rows0 == 0, "row 行数=%d" % n_rows0)
-            m_c = dd.wait_re(vm, r"\[RECYCLE64\] count n=0 desktop=2", 15, since)
-            check("boot1[off]：窗口计数 [RECYCLE64] count n=0 desktop=2（虚拟项在窗口里不可见）",
+            m_c = dd.wait_re(vm, r"\[RECYCLE64\] count n=0 desktop=0", 15, since)
+            check("boot1[off]：窗口计数 [RECYCLE64] count n=0 desktop=0（virt=0 读不到；g_n 走 ABI 54 op=3 也拿不到 -> 如实 0，不假装 2）",
                   m_c is not None, m_c.group(0) if m_c else "（缺行）")
         geom1 = tuple(int(m_g.group(i)) for i in (1, 2, 3, 4)) if m_g else None
         row_rect = tuple(int(m_r.group(i)) for i in (1, 2, 3, 4)) if m_r else None
@@ -977,8 +981,8 @@ def main():
             m_f2 = dd.wait_re(vm, r"\[RECYCLE64\] files why=open n=0 virt=0(?: vol=\d+)?", 20, since)
             check("boot2[off]：通道被撤 -> ring-3 窗口仍看不到虚拟项（[RECYCLE64] files why=open n=0 virt=0）",
                   m_f2 is not None, m_f2.group(0) if m_f2 else "（缺行）")
-            m_c3 = dd.wait_re(vm, r"\[RECYCLE64\] count n=0 desktop=2", 15, since)
-            check("boot2[off]：窗口计数 [RECYCLE64] count n=0 desktop=2（与 boot1 同：通道门控，虚拟项不可见）",
+            m_c3 = dd.wait_re(vm, r"\[RECYCLE64\] count n=0 desktop=0", 15, since)
+            check("boot2[off]：窗口计数 [RECYCLE64] count n=0 desktop=0（与 boot1 同：通道门控，虚拟项不可见、g_n 也拿不到）",
                   m_c3 is not None, m_c3.group(0) if m_c3 else "（缺行）")
         # 终端 -> 探针 list
         check("boot2：打开终端（开始菜单 1 = 终端 -> [APP] term opened）", open_terminal(vm, mon))
