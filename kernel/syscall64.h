@@ -398,7 +398,18 @@ static const uint64_t NETRAW64_RX_MAX64   = 2048;  // e1000 单个 RX 缓冲
 //           -28 ENOSPC（桌面项已满 DESKOPS_MAX_ITEMS=16 —— 调用前按 desktopops64_count64() 判，不扩表）；
 //           -14 EFAULT（path 读不出）；-22 EINVAL（path 非绝对 / 空 / letter 非法 / a2 高位脏）；-38 ENOSYS。
 //        打点：`[RV64] drop_file letter=<L|-> x=<n> y=<n> rc=<0|-2|-28> path=<p>`（≤96 行）。
-//   op=6.. -> -EINVAL（op=6 to_recycle **只登记未实现**：带条件 · 下一批；不要把接口做出来放着）。
+//   op=6 to_recycle(letter, path_va)  —— ★ 第三十六批（P1）：删除入回收站；与内核 explorer 的 exp_delete_now
+//        （explorer64.cpp:2120）**同一份语义**：trash64_put64（同卷 rename + 写 /Recycle/.meta/<n>.txt 的 orig=<全路径>）
+//        a2 = letter（'A'..'Z'/'a'..'z'，小写归一；0 = 当前卷；只认低 8 位 —— 高 32 位与别的位 -> -22）
+//        a3 = path_va：卷内**绝对**路径（'/' 开头、NUL 结尾，lx64_user_str64 读入）
+//        -> 0 成功；-2 ENOENT（源不存在 / 改名失败 / 写 meta 失败 / 没有该盘符 —— 细分看 [TRASH64] put why=）；
+//           -30 EROFS（只读卷，trash64_put64 返回 -FS64_EROFS=30）；
+//           -14 EFAULT（path 指针读不了）；-22 EINVAL（letter 非法 / a2 脏位 / path 非绝对）；
+//           -38 ENOSYS（EXPLORER_P1_CHANNEL=0 或内核没链 trash64.cpp）
+//        打点：`[RV64] to_recycle letter=<L|-> path=<p> rc=<0|-2|-30>`（与 op=4/5 共用 RVIRT64_LOG_CROSS_MAX64=96 行）；
+//        成功时另有既有 `[TRASH64] put name=<条目名> orig=<原路径> type=file|dir vol=<n> rc=0 why=- meta=1`；
+//        被拒：syscall64_deny64 -> `[SYSCALL] deny nr=54 arg=<hex16>`；通道开关 = kernel/p1_64.h 的 EXPLORER_P1_CHANNEL。
+//   op>=7 -> -EINVAL。
 // ★ 安装介质内核不链 desktopops64.cpp -> 弱符号为 0 -> 返回 -ENOSYS 并打 [SYSCALL] deny（不假装成功）。
 // ★ 单变量反向对照开关（scratch/rvirt_line.py off|on，只改 syscall64.cpp 的 RVIRT64_CHANNEL 那一行）：
 //   0 = 通道撤掉 -> case 54 直接 -ENOSYS（-38）+ [SYSCALL] deny nr=54（复现"看不到也还原不了虚拟行"）。
@@ -417,10 +428,32 @@ static const uint64_t RVIRT64_OP_DESKTOP64 = 3;    // ★ 第三十一批：桌�
 // ★ 第三十四批（explorer 跨窗口接口批；开关 = kernel/cross64.h 的 EXPLORER_CROSS64_CHANNEL）
 static const uint64_t RVIRT64_OP_LOOKUP64   = 4;    // lookup(xy, out_va)：落点查询（24 B 定长记录）
 static const uint64_t RVIRT64_OP_DROPFILE64 = 5;    // drop_file(letter|is_dir, xy, path_va)：放到桌面（源卷=入参）
+static const uint64_t RVIRT64_OP_TORECYCLE64 = 6;   // ★ 第三十六批（P1）：to_recycle(letter, path_va)：删除入回收站（转发 trash64_put64）
 static const uint32_t RVIRT64_LOOKUP_SIZE64 = 24;   // lookup 出参定长（24 B LE）
 static const uint32_t RVIRT64_LOG_CROSS_MAX64 = 96; // lookup / drop_file 打点上限（≤96 行；验收 grep 用）
 static const int RVIRT64_DESK_KIND_RECYCLE64 = 1;   // 与 desktopops64.h 的 DESKOPS_KIND_RECYCLE 同值
 static const int RVIRT64_DESK_MAX_ITEMS64    = 16;  // 与 desktopops64.h 的 DESKOPS_MAX_ITEMS 同值（不扩表；满 -> -28）
+// ==================== ★ 本批（第三十六批 P1）：只读配置位 ABI（自有 int 0x80 号 37 cfg_read）====================
+// 目标：给 ring-3 的 explorer（P3）读两个**内核配置位**。为什么不是让 ring-3 读文件：这两个位的真源都在内核内存里 ——
+//   * ui.explorer.show_system = config64 的内存 KV（kernel/config64.cpp:843 的 cfg64_explorer_show_system64()，
+//     默认 0 = 隐藏系统分区；kDefs config64.cpp:138）；
+//   * 语言位 = GUI 运行时静态 g_lang_zh（kernel/gui64.cpp:159；只读出口 gui64_lang_zh() / gui64.h:177，默认 1 = 中文）。
+//   /etc 里看不到它们，也没有任何既有 ABI 能读（syscall64.cpp 里 cfg64_/config64_ 原本 0 处）。
+// 为什么是**新号 37**：int 0x80 的 switch 实占 1..36 + 48..56 -> 37..47 全空，37 是下一个空闲号（不重排既有号）。
+// 号位：37，参数 rdi = op（rsi/rdx 忽略；照「一条 ABI 一个 op 段」口径）。
+//   op=0 show_system()   -> >=0：ui.explorer.show_system 的值（0 = 隐藏（默认）/ 1 = 显示）
+//   op=1 lang_zh()       -> >=0：GUI 运行时中文位（1 = 中文（默认）/ 0 = 英文）
+//   其它 op              -> -22 EINVAL
+//   -> -38 ENOSYS：EXPLORER_P1_CHANNEL == 0（反向对照）或内核没链 config64/gui64（安装介质内核：弱符号为 0）
+// 只做校验 + 转发（**只读**：不写、不落盘、不新增策略）。
+// 通道开关 = kernel/p1_64.h 的 EXPLORER_P1_CHANNEL（scratch/p1_line.py on|off 只改这一行）。
+// 打点（自动验收 grep 用）：`[CFG64] get key=<show_system|lang_zh> val=<0|1>`，上限 CFG64_LOG_MAX64 = 96 行。
+// 被拒：syscall64_deny64 -> `[SYSCALL] deny nr=37 arg=<16 位大写 hex>`
+static const uint64_t SYSCALL64_CFG_NR64        = 37;
+static const uint64_t CFG64_OP_SHOW_SYSTEM64    = 0;
+static const uint64_t CFG64_OP_LANG_ZH64        = 1;
+static const uint32_t CFG64_LOG_MAX64           = 96;
+
 // ==================== ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol）====================
 // 目标：让 ring-3 能**读/切当前卷**。系统只有**一个全局"当前卷"**（kernel/fs64.cpp 的 g_cur）；此前只有
 //   内核终端 `vol X:`（terminal64.cpp cmd_vol）与资源管理器盘符双击能改它 —— ring-3 既读不到也切不了，

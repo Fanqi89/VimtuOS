@@ -145,6 +145,7 @@
 //     只能靠内核内存里的镜像变量（见 syscall_entry64.asm；批次 C 起它是每任务一份的）。
 #include "syscall64.h"
 #include "cross64.h"     // ★ 第三十四批：EXPLORER_CROSS64_CHANNEL（ABI 54 op=4/op=5 的单变量开关）
+#include "p1_64.h"       // ★ 第三十六批（P1）：EXPLORER_P1_CHANNEL（ABI 54 op=6 / int 0x80 37 cfg_read 的单变量开关）
 #include "usermode64.h"     // user64_range_ok64 / user64_exit_to_kernel64 / 用户窗口常量
 #include "vfs64.h"          // Linux open/read 走真实文件系统
 #include "fd64.h"           // 批次 B：FD 层（open/read/write/close/lseek/fstat/dup 的公共底座）
@@ -289,6 +290,11 @@ int  desktopops64_hit64(int, int)            __attribute__((weak));
 int  desktopops64_kind64(int)                __attribute__((weak));
 void desktopops64_pos64(int, int*, int*)     __attribute__((weak));
 int  desktopops64_add_file_ex64(int, const char*, int, int, int, const char*) __attribute__((weak));
+// ★ 第三十六批（P1 explorer ring-3 最小前置接口批）：ABI 54 op=6 to_recycle + int 0x80 号 37 cfg_read 的转发目标
+//   （trash64.cpp / config64.cpp / gui64.cpp 同样**只进系统内核**，安装介质内核不链 -> weak + 判空 -> -ENOSYS + deny）
+int  trash64_put64(int, const char*, char*, int)   __attribute__((weak));
+int  cfg64_explorer_show_system64()                __attribute__((weak));
+bool gui64_lang_zh()                               __attribute__((weak));
 
 // task64.cpp 提供（安装程序内核不链接它 -> weak 引用后按"没有调度器"处理）
 extern "C" void     task_sleep_ms64(uint32_t ms) __attribute__((weak));
@@ -3962,8 +3968,122 @@ static int64_t sc64_recycle_virt64(uint64_t op, uint64_t a2, uint64_t a3, uint64
         }
         return (int64_t)rc;
     }
+    if (op == RVIRT64_OP_TORECYCLE64) {                 // ★ 第三十六批（P1）：to_recycle(letter, path) —— 删除入回收站
+        if (!EXPLORER_P1_CHANNEL) {                     // 反向对照：只撤本批接口（不校验参数，照 op=4/5 口径）
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        if (!trash64_put64) {                           // 安装介质内核不链 trash64.cpp -> 如实 -ENOSYS
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        const uint32_t sel = (uint32_t)(a2 & 0xFFFFFFFFull);
+        char L = (char)(sel & 0xFFu);
+        if ((a2 >> 32) != 0u || (sel & ~0xFFu) != 0u) { // 只认低 8 位盘符字母；高 32 位与别的位一律拒（照 op=5 口径）
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_EINVAL;
+        }
+        if (L >= 'a' && L <= 'z') L = (char)(L - 'a' + 'A');
+        if (L != 0 && !(L >= 'A' && L <= 'Z')) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_EINVAL;
+        }
+        char path[LX64_PATHR_MAX];
+        if (lx64_user_str64(a3, path, (uint32_t)sizeof(path)) != 0) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a3);
+            return -LX64_EFAULT;
+        }
+        if (path[0] != '/') {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a3);
+            return -LX64_EINVAL;
+        }
+        int vol = -1;
+        if (L == 0) {
+            vol = fs64_current_vol64();                 // 0 = 当前卷
+        } else {
+            int di = -1;
+            int drc = -1;
+            DriveInfo64 dinfo;
+            for (int k = 0; k < (int)sizeof(dinfo); k++) ((uint8_t*)&dinfo)[k] = 0;
+            if (panic64_watchdog_pause64) panic64_watchdog_pause64();   // drive64_info64 会刷实时容量（读位图/FSInfo）
+            di = drive64_by_letter64(L);
+            if (di >= 0) drc = drive64_info64(di, &dinfo);
+            if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+            if (di < 0 || drc != 0 || !dinfo.present) {
+                syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+                return -LX64_ENOENT;                    // 没有这个盘符 / 条目不在
+            }
+            vol = dinfo.vol;
+        }
+        if (vol < 0) {
+            syscall64_deny64(SYSCALL64_RVIRT_NR64, a2);
+            return -LX64_ENOENT;
+        }
+        char moved[64];                                 // 条目名出参（≥ FS64_NAME_MAX+1；不引 trash64.h）
+        moved[0] = 0;
+        if (panic64_watchdog_pause64) panic64_watchdog_pause64();   // 真改名 + 写 /Recycle/.meta/<n>.txt
+        const int putrc = trash64_put64(vol, path, moved, (int)sizeof(moved));
+        if (panic64_watchdog_unpause64) panic64_watchdog_unpause64();
+        int rc;
+        if (putrc == 0) rc = 0;
+        else if (putrc == -30) rc = -30;                // -FS64_EROFS（fs64.h:41 = 30）：只读卷
+        else rc = -2;                                   // -ENOENT：源不存在 / 改名失败 / 写 meta 失败（看 [TRASH64] put why=）
+        if (sc64_rv64_log_room()) {
+            dbg64_line_begin64();
+            dbg64_str("[RV64] to_recycle letter=");
+            if (L) { char ls[2]; ls[0] = L; ls[1] = 0; dbg64_str(ls); } else dbg64_str("-");
+            dbg64_str(" path="); dbg64_str(path);
+            dbg64_str(" rc=");
+            if (rc == 0) dbg64_str("0"); else if (rc == -30) dbg64_str("-30"); else dbg64_str("-2");
+            dbg64_nl();
+            dbg64_line_end64();
+        }
+        return (int64_t)rc;
+    }
     syscall64_deny64(SYSCALL64_RVIRT_NR64, op);
     return -LX64_EINVAL;
+}
+// ★ 第三十六批（P1）：int 0x80 号 37 cfg_read(op) —— 只读两个配置位（op=0 show_system / op=1 lang_zh）。
+//   语义 / 错误码 / 打点唯一说明 = kernel/syscall64.h 的「只读配置位 ABI（37）」段。
+//   只做校验 + 转发：config64 的内存 KV（cfg64_explorer_show_system64）+ GUI 运行时语言位（gui64_lang_zh）。
+//   弱符号为 0（安装介质内核不链 config64/gui64）-> -ENOSYS + deny，不假装有值。
+static uint32_t g_cfg64_log64 = 0;
+static int64_t sc64_cfg_read64(uint64_t op) {
+    if (!EXPLORER_P1_CHANNEL) {                         // 反向对照：只撤本批接口
+        syscall64_deny64(SYSCALL64_CFG_NR64, op);
+        return -LX64_ENOSYS;
+    }
+    int val = -1;
+    const char* key = nullptr;
+    if (op == CFG64_OP_SHOW_SYSTEM64) {
+        if (!cfg64_explorer_show_system64) {
+            syscall64_deny64(SYSCALL64_CFG_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        val = cfg64_explorer_show_system64() ? 1 : 0;
+        key = "show_system";
+    } else if (op == CFG64_OP_LANG_ZH64) {
+        if (!gui64_lang_zh) {
+            syscall64_deny64(SYSCALL64_CFG_NR64, op);
+            return -LX64_ENOSYS;
+        }
+        val = gui64_lang_zh() ? 1 : 0;
+        key = "lang_zh";
+    } else {
+        syscall64_deny64(SYSCALL64_CFG_NR64, op);
+        return -LX64_EINVAL;
+    }
+    if (g_cfg64_log64 < CFG64_LOG_MAX64) {
+        g_cfg64_log64++;
+        dbg64_line_begin64();
+        dbg64_str("[CFG64] get key=");
+        dbg64_str(key);
+        dbg64_str(" val=");
+        dbg64_dec((uint64_t)(uint32_t)val);
+        dbg64_nl();
+        dbg64_line_end64();
+    }
+    return (int64_t)val;
 }
 // ==================== ★ 本批：卷切换 ABI（自有 int 0x80 号 55 vol）====================
 // 语义 / 错误码 / 打点唯一说明：kernel/syscall64.h 的「卷切换 ABI（55）」段。
@@ -5013,6 +5133,13 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
     case 56:                                                    // dir_page(path, out, cap, cursor)
         if (!EXPLORER_PREP64_CHANNEL) { syscall64_deny64(nr, a1); ret = -LX64_ENOSYS; break; }
         ret = sc64_dir_page64(a1, a2, a3, r->r10);
+        break;
+    // ★ 第三十六批（P1 explorer ring-3 最小前置接口批）：只读配置位 ABI（自有 int 0x80 号 37 cfg_read）。
+    //   语义 / 错误码 / 打点唯一说明 = kernel/syscall64.h 的「只读配置位 ABI（37）」段；
+    //   只转发 config64 的内存 KV 与 GUI 运行时语言位（只读、不落盘、不新增策略）。
+    //   通道开关 = kernel/p1_64.h 的 EXPLORER_P1_CHANNEL（0 -> -ENOSYS + deny）；安装介质内核弱符号为 0 -> -ENOSYS。
+    case 37:                                                    // cfg_read(op)
+        ret = sc64_cfg_read64(a1);
         break;
     default:
         ret = -1;
