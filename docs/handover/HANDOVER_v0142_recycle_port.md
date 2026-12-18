@@ -1,6 +1,6 @@
 <!-- 本交接单 = docs/handover/HANDOVER_v0142_recycle_port.md（docs/handover/ 里最新那份） -->
 
-# HANDOVER v0.14.2 —— 当前状态（第三十六批「P1 explorer ring-3 最小前置接口批」已收）〔② 进行中 7/24〕
+# HANDOVER v0.14.2 —— 当前状态（第三十七批「P2 用户态 GUI 工具箱/重写样板批」已收）〔② 进行中 7/24〕
 
 > 版本真源 `build64.sh:106` = **`"0.14.1"`**；未打 tag、未发 Release；已发布附件与软件库仓库（VimtuOS-Software）未动。
 > 前序：[DECISION_v0142_explorer_ring3_gate.md](DECISION_v0142_explorer_ring3_gate.md)（第三十五批门禁裁决书 = P1/P2/P3 的唯一需求源）·
@@ -11,13 +11,50 @@
 
 ## 1. 当前状态
 
-* **代码提交 = `1036663f`（本批 P1）+ 交接单提交 = `a9df2dc5`；写单时 `HEAD` = `origin/main` = `a9df2dc5`（已推 `a1913cae..a9df2dc5`；本次交接单更新单独提交在其后）。
-  第三十五批（只读门禁批）提交 = `a1913cae`（只落两份文档，0 代码 0 构建 0 QEMU）。
+* **代码提交 = `f3ee2fee`（本批 P2，7 文件 +1973）+ 交接单提交 = 单独一笔（在其后）；写单时 `origin/main` = `589bc7ba`（第三十六批交接单定稿），两笔一起推 `589bc7ba..HEAD`。
+  前序：第三十六批 = 代码 `1036663f` + 交接单 `a9df2dc5` -> 定稿 `589bc7ba`；第三十五批（只读门禁批）= `a1913cae`（只落两份文档，0 代码 0 构建 0 QEMU）。
 * 版本真源 `build64.sh:106` = **`"0.14.1"`**；**未打 tag、未发 Release**；**`qemu-system-x86_64` = 0**；已发布附件与软件库仓库未动。
 * 工作区只剩 ` D res/wallpapers/5.jpg` + `?? Fonts/*`（历史遗留，不提交）。
 * 四段：① 读回值（已完成）→ **② GUI + 内核内应用搬用户态（进行中，7/24）** → ③ 地址空间 → ④ 页面滚轮。
 * **② 7/24**：calc · mines · notepad · taskmgr · monitor · about · recycle（本批没搬任何应用）。
 * **③④ 只登记未启动**；**页表只在 ③ 动一次**。
+
+* **第三十七批「P2 用户态 GUI 工具箱/重写样板批」已收（0 行内核改动、0 新 ABI、0 扩表、不动 `FD64_PATH_MAX`、不写 `user/apps/explorer.c`）**：
+  * **工具箱 `user/lib/utk.{h,c}`（utk.c 977 行；前缀 `utk_` —— `p2ui_*`/`P2UI_ICON_*` 已被内核 `startmenu64.h:41-86` 占用 398 处/26 文件）**：
+    主题令牌（`struct UtkTokens` 36 字段 + `kUtkThemes[7]`，脚本从 `theme64.cpp:15-273` 解析生成、7×36 字段交叉核对 0 处不同；默认 id 0 white）·
+    圆角/描边/阴影（`gfx64.cpp:79-122/125-186/189-229/231-436`：4×4 亚像素 cov 表、1px=外cov−内cov、双层半分辨率盒式模糊 near a20/far a31、`ma<=2` 不落笔；mask 在**栈**上 22,528 B，BSS 只 6,408 B）·
+    弹层/线/圆（`startmenu64.cpp:124-329`：mixed_cov 单点中心距 AA、`a*cov/255` 与 `a*cov/256`、弹层四步 阴影只用 rt → 亚克力底 → 白描边 A_EDGE=90 → dark 顶高光 38）·
+    文字（走既有 ABI 34 `wl_text_raster`，face2 em16 行高 20 ASCII 8px/CJK 16px；分块/逐行合成照 `recycle.c:171-253`；`utk_text_w` **逐码点量宽**）·
+    图标几何（`startmenu64.cpp:344-503` 回落矢量几何，kind = icons64 号 1..19；**case 21 CHEV_UP 本批补**：内核回落矢量没有，按 `icon_chev64` right 旋转 −90°，注释写明）·
+    双语串表（`gui64.cpp:820` `gui64_tr` 同式，无查找表）。
+  * **★ 像素口径：一律 `0xFFRRGGBB`**（`/lib/wm.elf` 合成器把顶字节当 alpha，`0x00` 整块跳过，`wm.c:830-834`）—— 不能照抄内核 `gfx64` 往内核 fb 写 `0x00RRGGBB` 的口径。
+  * **如实边界（写进 `utk.h` + 文档）**：主题固定 white（ring-3 读不到 `ui.theme`；`utk_theme_by_id/set_id` 只在内存换表）·
+    `UTK_SH_MASK_MAX=22528` 超限的那一层静默丢阴影（约 >250px 宽矩形远层；样板 180×104 / 220×100 在限内；内核堆分配无上限）·
+    r>32 夹到 32（内核 `cov_px` 用原 r 越界读表）· 亚克力底取画布当前像素（不做壁纸模糊）· **iconpack 位图路线不在 P2** ·
+    `utk_line_h()` 硬编码 20 · `utk_text` 对 `y<y_min` 整串不画（recycle 同口径）。
+  * **单变量反向对照开关 = `user/lib/p2_64.h` 的 `EXPLORER_P2_CHANNEL`（`scratch/p2_line.py on|off` 只改这一行）**：
+    0 = 圆角→直角 / gfx64 描边→四条直边 / **mixed 描边→空操作** / 阴影→no-op / 弹层→整块 `p2_blend` 平填 / 图标→实心方块占位 / `utk_tr`→永远 en；
+    平填/线/环/圆/文字一字不动。
+  * **样板/判据**：`user/apps/p2probe.c` -> `build64/p2probe`（on **36,072 B** / off **16,832 B**；`build64.sh` 新块紧随 p1probe 块；**不进系统卷/内核**，测试注入临时盘 `/bin/p2probe`）；
+    520×380 decor 窗口 + 相位机 base→panel→popup→icons；`tests/p2_toolkit_ev.py`（新，`--expect on|off --keep`；on 38 条 / off 36 条）：
+    串口（`[P2] ver/geom/tr/phase/done` + `[ELF64] load/run cmd` + `[PROC64] exit` + `[SYSCALL] enosys nr=34` forbid）+ 像素（屏幕坐标 = geom + surface：
+    panel 内点 / 圆角角点 / 角点非白描边 / 阴影带；popup 内点 / 上圆角角点 / **角弧描边点 (rt-1,0)** / 阴影带；icons 首图标角点 / 图标行暗像素 / 文本左段 / 文本带最右有墨列；对照矩形 (100,650,40,40)）；
+    `docs/应用层与系统调用说明.md` 追加「P2 用户态 GUI 工具箱/重写样板批（第三十七批）」附录段（+82 行 → 4654 行）。
+  * **证据**：整构建 4 次（#3/#4 明确 `BUILD_EXIT=0`；#1/#2 未捕到退出码但日志走到 ISO 收尾、产物刷新、其上验收通过）·
+    `p2_toolkit_ev` on **38/38**（build #1 为 37/37，加「角点不是白描边」判据前；复原 on 38/38 = build #3；最终 on 38/38 = build #4）·
+    off **36/36**（build #2）· 关键数字：on `geom (380,210) w=520 h=380` · `tr lang=1 s0=[回收站] s1=[属性]` · panel 内点 dist=385 / 角点 vs 内点=376 / 角点 vs 白=54 / 阴影带 n=1324 ·
+    popup 内点 dist=362 / 角点=353 / 角弧描边点=147 / 阴影带 n=1320 · icons 角点 dist=0 / 暗像素 3124 / 文本左段 235 / 最右有墨列 31 · far n=0 ·
+    off：`tr lang=0 s0=[Recycle Bin] s1=[Properties]` · panel 角点==白 (dist 0) / 阴影带 0 · popup 角点/角弧==内点 (0/0) / 阴影带 0 · icons 角点 dist=560 / 暗像素 8192 / 最右有墨列 78。
+  * **复核（build #3 复原 on，`run_all_37.ps1` / `reg37_summary.log`，12 套）**：p2_toolkit on 38/38 · explorer_cross on 50/50 · vol_switch on 36/36 · recycle_virt on 66/66 ·
+    ghost_drag on 35/35 · recycle_ev ring3 123/123 · explorer_prep on 47/47 · version64 8/8 · store_min 38/38（239 s 首跑即过）· appstore_icon 79/79 · appstore 50/50 · viewer64 137/137；`QEMU_LEFT=0`。
+    只读复审（code-reviewer）A/B/C/D/E/G/H/J/L 全 PASS，指出 `utk_text_w` 宽度少报（已修，`--gc-sections` 下不进探针二进制，两版同尺寸 36,072 B 已核无该符号）与 3 处注释口径（已改）。
+  * **本批两条实测细节（下批别再踩）**：
+    1. **合成器把鼠标指针画进帧缓冲**：指针停 (512,384) 正落在探针窗口 surface (132,174) → off 态 base 帧带指针、panel 帧不带 → 阴影带凭空多 30 个差异点。
+       测试在敲命令前 `goto_abs(mon, 5, 5)` 把指针挪出窗口（wm 不跟鼠标焦点，`wm.c:516` 只调 27/35 号）。
+    2. **`utk_stroke_mixed` 照内核语义只在四角弧落边**（`startmenu64.cpp:218-231`：直边 `inner` 恒 255 → `edge=0`）—— 别按「四边都有描边」写判据；
+       `gfx64` 的 `stroke_round` 才是整圈 1px（角点 co=0 不落笔；off 态改走「四条直边」会把角像素画成白描边）。
+  * scratch：`p2_line.py` · `build37_1_on.log` / `build37_2_off.log` / `build37_3_on.log` / `build37_4_on.log` · `p2_on1.log` / `p2_off1.log` / `p2_off2.log` / `p2_on2.log` / `p2_on4.log` ·
+    `run_all_37.ps1` / `run_all_37_console.log` / `reg37_summary.log` · 保留现场 `%TEMP%\vimtu64_p2_*`。
 * **第三十六批「P1 explorer ring-3 最小前置接口批」已收（上一批的 P1；只开接口不搬 explorer）**：
   * **两个接口**（同一个宏 `kernel/p1_64.h` 的 `EXPLORER_P1_CHANNEL=1`（出厂 on）；`scratch/p1_line.py on|off` 只改这一行）：
     * **ABI 54 同号加 `op=6 to_recycle(letter, path_va)`**：只校验 + 转发 `trash64_put64`（与 `explorer64.cpp:2120 exp_delete_now` 同一份语义：
@@ -128,15 +165,17 @@
 
 ## 2. ★ 未收口项（逐条标「带条件 · 下一批」，一条都不许写成已收）
 
-1. **`user/apps/explorer.c` 仍未写（P1 接口已收；P2/P3 未做）—— P1→P2→P3 顺位：P2 为下一刀，P3 才轮 `user/apps/explorer.c`**（还须同批对齐 `app64.cpp:520` / `:1284` 自检、`status_report.py` 10 cap / 52 处（含 `:1549` 字面钩子）、83 处 `[UI] explorer` 打点（82 行））：
+1. **`user/apps/explorer.c` 仍未写（P1 已收 36 批 · P2 已收 37 批；只剩 P3）—— 下一刀 = P3「explorer 搬用户态主批」**（还须同批对齐 `app64.cpp:520` / `:1284` 自检、`status_report.py` 10 cap / 52 处（含 `:1549` 字面钩子）、83 处 `[UI] explorer` 打点（82 行））：
    第三十六批落了 P1 的两个前置接口（ABI 54 op=6 / 号 37 cfg_read）与两条裁定；
-   还剩 **P2「用户态 GUI 工具箱/重写样板」**（theme tokens / gfx 圆角阴影 / p2ui 弹层 / icons 几何 / 双语串表）与
-   **P3「explorer 搬用户态主批」**（`explorer.c` + 大映像构建块 + 同批必改契约：`app64.cpp:520` 与 `:1284` 自检、`status_report.py` 10 cap / 52 处（含 `:1549` 字面钩子）、
+   第三十七批落了 P2 的用户态工具箱 `user/lib/utk.{h,c}`（主题令牌 / 圆角·描边·阴影 / 弹层·线·圆·文字 / 图标几何 / 双语串表）+ 样板 `p2probe` + 判据 `tests/p2_toolkit_ev.py`；
+   还剩 **P3「explorer 搬用户态主批」**（`explorer.c` 主体 + 大映像构建块（`build64.sh` 新块 + 单开 packer + `probe64 --mode mid`）+ 同批必改契约：`app64.cpp:520` 与 `:1284` 自检、`status_report.py` 10 cap / 52 处（含 `:1549` 字面钩子）、
    内核 10 符号调用者 + 4 死导出、83 处 `[UI] explorer`（82 行）+ `[UI] exp layout`×2 + `[APP] mypc opened/closed/reset`×3 + `[EXPL] selftest`×2 逐字保留、
-   tests `[UI] explorer` 16 文件 171 处 / `[APP] mypc` 14 文件 25 处、docs 三份同步）—— **不搬半个、不拆半批** —— 带条件 · 下一批（P2 → P3，见 §3）。
+   tests `[UI] explorer` 16 文件 171 处 / `[APP] mypc` 14 文件 25 处、docs 三份同步）—— **不搬半个、不拆半批** —— 带条件 · 下一批（P3，见 §3）。
    **实测体量：`explorer64.cpp` 4,815 行 / 249,451 B / ≈48 个内部符号无等价物**；`≤64 KiB` 门禁可走 **mode 1 大映像**（`elf64.cpp` mode 1 + `/bin/viewer` 128,712 B 先例），
-   但**第三十五批门禁判定「一次搬完整」不通过（当时 4 硬接口缺口：`.vap` 启动 / 删除入回收站 / cfg·语言位 / FAT32 覆写；其中删除入回收站与 cfg·语言位已由 P1 开接口，`.vap` 启动与 FAT32 覆写已裁定带条件不做）** —— 带条件 · 下一批。
+   但**第三十五批门禁判定「一次搬完整」不通过（当时 4 硬接口缺口：`.vap` 启动 / 删除入回收站 / cfg·语言位 / FAT32 覆写；删除入回收站与 cfg·语言位已由 P1 开接口；`.vap` 启动与 FAT32 覆写已裁定带条件不做；P2 的用户态工具箱已收）** —— 带条件 · 下一批。
+   **P2 交接给 P3 的如实边界**：主题固定 white（ring-3 读不到 `ui.theme`）· `UTK_SH_MASK_MAX=22528` 超限的那一层丢阴影（约 >250px 宽矩形远层）· iconpack 位图路线不在 P2（explorer 只用 CHEV_L/R/UP@16；CHEV_UP 几何已补）· 亚克力底取画布当前像素（不做壁纸模糊）· `utk_line_h()` 20。
 2. **`ABI 54 op=6 to_recycle` + int 0x80 号 37 `cfg_read` 已收（第三十六批）**；**号段 37 已用（原「37..47 空」作废），ABI 54 同号已到 op=6**；`op>=7 remove_file` 无判据仍不批 —— 带条件 · 下一批。
+   （第三十七批 P2 是纯用户态批：**未开任何新 ABI、ABI 54 仍到 op=6、ABI 55/56/37 一字未动**。）
    **FAT32 覆写 / `.vap` 启动 = 「带条件不做」**（不开 ABI、不做用户态 VAP64 装载器；FAT32 覆写为裁定降级）—— P3 的 explorer 对这两项在 UI **如实失败并登记**（不是已做、也不是不搬）—— 带条件 · 下一批。
 2b. **第三十四批全局枢纽改动别漏（已收、勿倒退）**：看门狗 pause 可嵌套（`kernel/panic64.cpp` `g_pause_depth` 深度计数 + `dbg64_irq_save64/restore64`）→ **unpause 必须严格成对**；
    `[ELF64] run cmd …` 套行锁（`kernel/terminal64.cpp:5087-5106`）—— 带条件 · 下一批（新 pause/打点先查全仓）。
@@ -155,7 +194,8 @@
 9. **已收的别倒退（本批复核过，数字见 §1）**：ABI 54 op 0..3（off 反向 44/44 · `fe986455`）· ABI 54 op=4/5（第三十四批，off 44/44）·
    ABI 54 op=6 `to_recycle` · **int 0x80 号 37 `cfg_read`**（第三十六批，`explorer_p1_ev` off 39/39 反向）· ABI 55 op=3 · ABI 56 `dir_page` ·
    wl 事件 9 · decor `NOHIT` · `/bin/wm` 抓取者 · **kind=0 拖进回收站已由 ghost drag 修好，现为主判据** ·
-   **回收站 ring3 反向 125/125** · `recycle_ev ring3` 123/123 · `rvirt` 66/66 · `ghost` 35/35 · `vol` 36/36 · `explorer_prep` on 47/47 · `explorer_cross` on 50/50。
+   **回收站 ring3 反向 125/125** · `recycle_ev ring3` 123/123 · `rvirt` 66/66 · `ghost` 35/35 · `vol` 36/36 · `explorer_prep` on 47/47 · `explorer_cross` on 50/50 ·
+   **P2 `p2_toolkit_ev` on 38/38 · off 36/36**（开关 `user/lib/p2_64.h` 的 `EXPLORER_P2_CHANNEL`；`p2probe` on 36,072 B / off 16,832 B）。
 10. **原样留（真值，不再改口径）**：表位 **6/12/16** 与**第 7 个回落槽 0**；注册表真值（`kBuiltinApps64` **12** / 出厂 **15** /
     `[START64] grid apps=16` = 15 + 夹具注入 `/apps/store.lnk` / **10 格满** / **搬 `APP_ID` 行不改 bucket 不占格** / **「余量 2」是扩容增量**）；`/proc` 四条事实、
     taskmgr 只读第一版限制、notepad 行高 20、VA 余量表（**wl 窗 24 MiB 已用满** / **到 KPTI 余 904 MiB**）；
@@ -174,13 +214,12 @@
 
 四段：① 读回值（已完成）→ **② GUI + 内核内应用搬用户态（7/24）** → ③ 地址空间 → ④ 页面滚轮。
 
-**下一刀 = 先立「P2 用户态 GUI 工具箱/重写样板」批（P3 explorer 主搬批的前置；P1 已在 `1036663f` 收口）—— 先报 P2 规格与影响面、再落地**：
+**下一刀 = P3「explorer 搬用户态主批」—— 先报 P3 规格与影响面、再落地**（P1 已在 `1036663f` 收口 · P2 已在 `f3ee2fee` 收口）：
 P1（已收 · 第三十六批 `1036663f`）：ABI 54 `op=6 to_recycle` · 新 int 0x80 号 37 `cfg_read(op)`（开关 `kernel/p1_64.h` 的 `EXPLORER_P1_CHANNEL`，
   `scratch/p1_line.py on|off`）；两条裁定：FAT32 覆写降级 · `.vap` 启动带条件不做；**号段 37 已用（原「37..47 空」作废）**。
-P2「用户态 GUI 工具箱/重写样板」：theme tokens（`theme64.cpp:366`）+ gfx 圆角/阴影（`gfx64.cpp:181/189/430`）+ p2ui 弹层（`startmenu64.cpp:238/293/331/333`）
-  + icons 几何（`icons64.cpp:796`）+ 双语串表 —— 样板要能过像素判据。
-  验收：整构建 → 端到端串口 + 像素 → **单变量反向对照（只撤本批接口）** → 复原重建复核；
-  **54（op 0..6）/ 55 / 56 / 37 与 cross / p1 / rvirt / ghost / recycle / vol / prep 既有判据强度一字不放宽**。
+P2（已收 · 第三十七批 `f3ee2fee`）：用户态 GUI 工具箱 `user/lib/utk.{h,c}`（theme tokens + gfx 圆角·描边·阴影 + p2ui 弹层·线·圆·文字 + icons 矢量几何 + 双语串表）
+  + 样板 `user/apps/p2probe.c` + 判据 `tests/p2_toolkit_ev.py`（on 38 / off 36）+ `build64.sh` p2probe 块（紧跟 p1probe 块）；
+  **开关 `user/lib/p2_64.h` 的 `EXPLORER_P2_CHANNEL`（`scratch/p2_line.py on|off`）**；如实边界见 §1 该批 + §2 第 1 条。
 P3「explorer 搬用户态主批」：`user/apps/explorer.c` + 大映像构建块（`build64.sh` 新块 + 单开 packer + `probe64 --mode mid`）+ **同批必改**：
   `kernel/app64.cpp:520`（exec -> `/bin/explorer.elf`，**单变量反向对照 = 只把这一行改回 `builtin:mypc`**）· `kernel/app64.cpp:1284` 自检字面断言 ·
   `tests/status_report.py` 10 个 cap / 52 处扫描面（`:1549` 字面钩子、`:1550` kernel64 自检）· 内核 10 符号调用者 + 4 死导出 ·
@@ -188,7 +227,7 @@ P3「explorer 搬用户态主批」：`user/apps/explorer.c` + 大映像构建�
   tests `[UI] explorer` 16 文件 171 处 / `[APP] mypc` 14 文件 25 处 · docs 三份同步。
   验收（到时候照做）：整构建 → 端到端串口+像素 → **单变量反向对照（只撤 `app64.cpp:520` 回 `builtin:mypc`）** → 复原重建 → 五套回归 + 五套取证复核；
   反向对照口径先钉在裁决书 §5（正向有 `[APPREG64] launch exec=/bin/explorer.elf` + `[ELF64] load … layout=1` + 新 surface；反向无这些且 `[APPREG64] selftest` 仍 PASS）。
-★ **不跳 P3、不一次做两段、不硬啃 4815 行、不搬半个、不写 `user/apps/explorer.c`（P2 期间）、不拆半批、不扩表、不动 `FD64_PATH_MAX`**。
+★ **不硬啃 4815 行、不搬半个、不拆半批、不扩表、不动 `FD64_PATH_MAX`、不跳 P3、不一次做两段；FAT32 覆写与 `.vap` 启动维持「带条件不做」（P3 的 explorer 如实失败并登记）**。
 ★ 顺手项：`vol_switch_ev --expect on --keep` 连跑 3 次补逐字节证据（不改判据）；`viewer64_test` ① 期抢按键竞态（改测试需批）。
 **③④ 各自单独整构建、登记不启动**（③ 不是「添加」而是**补 UEFI 降级面**、**已有 KPTI 双页表不重做**、**跨地址空间递东西的四处
 ——零拷贝共享内存 / `/bin/wm` / 图标缓存 mmap 池 / `iconpool`——全要重验**；④ 只写「**滚轮方向 = 拖右侧滑块的方向**」、
@@ -215,7 +254,8 @@ P3「explorer 搬用户态主批」：`user/apps/explorer.c` + 大映像构建�
   `rvirt_line.py on|off`（`kernel/syscall64.cpp`）· `vol_line.py on|off`（`VOL64_CHANNEL`）· `ghost_line.py on|off`（`kernel/desktopops64.h:46`）·
   `rc_line.py ring3|builtin`（`kernel/app64.cpp:536`）· `expif_line.py on|off`（`kernel/fd64.h` 的 `EXPLORER_PREP64_CHANNEL`）·
   `cross_line.py on|off`（`kernel/cross64.h` 的 `EXPLORER_CROSS64_CHANNEL`）·
-  **`p1_line.py on|off`（第三十六批新增；`kernel/p1_64.h` 的 `EXPLORER_P1_CHANNEL`）**。
+  **`p1_line.py on|off`（第三十六批新增；`kernel/p1_64.h` 的 `EXPLORER_P1_CHANNEL`）** ·
+  **`p2_line.py on|off`（第三十七批新增；`user/lib/p2_64.h` 的 `EXPLORER_P2_CHANNEL` —— 纯用户态开关）**。
 * ring-3 三条硬约束：① 0..24 行标题栏、内容从 `y=25` 起画；② 颜色 `0xFFRRGGBB`（合成器把顶字节当 alpha，`0x00…` 会被整块跳过）；
   ③ 未 commit + `wl_display_dispatch` 不上屏；产物 **≤64 KiB**（大映像 ELF 走 `kernel/elf64.cpp` mode 1/2，先例 viewer）——explorer 走大映像，**不受 64 KiB 门**。
 * 终端与桥接事实：`run <path> <arg…>` -> `[TERM] run argv …` + `[TERM] run redir …`，**会阻塞 gui64 线程**且 argv≤8；
