@@ -46,6 +46,11 @@ sys.path.insert(0, HERE)
 
 import proc64_test as p64        # noqa: E402  find_qemu
 import fs_tree_test as fst       # noqa: E402  复用：Python 侧 v3 卷夹具 + open_terminal/wait_for 等
+EXPLORER_ELF = os.path.join(ROOT, "build64", "explorer.elf")   # ★ P3：ring-3「我的电脑」产物
+EXPL_VOL_PATH = "/bin/explorer.elf"                            # 注册表 exec 的卷内路径
+WM_ELF = os.path.join(ROOT, "build64", "wm.elf")               # ★ P3：ring-3 合成器（拖边/拖角缩放 = [WM] resize）
+WM_VOL_PATH = "/bin/wm.elf"                                    # 内核 wl64_wm64("/bin/wm.elf") 的卷内路径
+VOL_SEC = 512                                                  # v3 卷块/扇区字节数（fst.vimtufs3_format 同值）
 
 # ==================== 与 kernel/explorer64.cpp 一致的几何/配色常量 ====================
 WIN_X, WIN_Y = 120, 60            # 窗口外框（gui64 的 DECO：BORDER=1、TITLE_H=24）
@@ -67,6 +72,170 @@ C_BAR_BG = (224, 224, 224)
 C_BAR_FILL = (0, 120, 215)
 C_HEAD = (240, 240, 240)
 C_SEP = (200, 200, 200)
+
+
+def inject_explorer_v3(disk_path):
+    """把 build64/explorer.elf 与 build64/wm.elf 写进**临时小盘**主分区的 VimtuFS2 v3 卷（/usr/bin/{explorer,wm}.elf + /bin -> /usr/bin）。
+
+    ★ P3（第三十八批）：出厂注册表 APP_ID_MYPC 的 exec = /bin/explorer.elf，ring-3 启动要真去卷里读它；
+      并且内核 wl64 的启动期驱动 wl64_wm64("/bin/wm.elf") 只在卷里有它时才起 ring-3 合成器 /bin/wm
+      （拖动/缩放窗口由 wm 打 [WM] resize …；没有它就走内核合成器路、wl surface 不能拖边缩放）。
+      本测试的小盘是 fst.make_small_system_disk() **全新格式化**的 v3 卷（两者都没有，也没有 /bin 软链）。
+      这里按 fst.vimtufs3_format() 的同一套 v3 几何直接写：inodes = 386（total//64 夹 16..512）、
+      inode 128 B、保留区 [75,124) 必须全 0（内核 vfs64.cpp inode_ok 的 rsvd3 判据）——
+      构建期的 tools/tcc_pack_win.VolumeEdit 是 v6 几何（inodes=512）+ v4 权限字段，**不能**用在 v3 小盘上。
+      只改临时盘副本，绝不碰 build64/system.img。
+    """
+    with open(EXPLORER_ELF, "rb") as f:
+        data = f.read()
+    if data[:4] != b"\x7fELF":
+        print("[explorer] 注入失败：%s 不是 ELF（%d B）" % (EXPLORER_ELF, len(data)))
+        return False
+    with open(WM_ELF, "rb") as f:
+        wmdata = f.read()
+    if wmdata[:4] != b"\x7fELF":
+        print("[explorer] 注入失败：%s 不是 ELF（%d B）" % (WM_ELF, len(wmdata)))
+        return False
+    base = fst.PART_MAIN_LBA * VOL_SEC
+    with open(disk_path, "rb") as f:
+        disk = bytearray(f.read())
+    vol = disk[base:]
+    if vol[0:8] != b"VIMTUFS2":
+        print("[explorer] 注入失败：主分区不是 VIMTUFS2（magic=%r）" % bytes(vol[0:8]))
+        return False
+    total = int.from_bytes(vol[20:24], "little")
+    bm_start = int.from_bytes(vol[28:32], "little")
+    bmn = int.from_bytes(vol[32:36], "little")
+    ino_start = int.from_bytes(vol[36:40], "little")
+    inodes = int.from_bytes(vol[40:44], "little")
+    ino_bytes = int.from_bytes(vol[44:48], "little")
+    data_start = int.from_bytes(vol[48:52], "little")
+    if ino_bytes != 128 or data_start >= total:
+        print("[explorer] 注入失败：不是预期的 v3 几何（inodes=%d ino_bytes=%d total=%d data_start=%d）"
+              % (inodes, ino_bytes, total, data_start))
+        return False
+
+    # ---- 位图读完 -> 从 data_start 起找空闲块 ----
+    used = set()
+    for m in range(bmn):
+        blk = vol[(bm_start + m) * VOL_SEC:(bm_start + m + 1) * VOL_SEC]
+        for k in range(4096):
+            b = m * 4096 + k
+            if b < total and ((blk[k >> 3] >> (k & 7)) & 1):
+                used.add(b)
+
+    def alloc():
+        for b in range(data_start, total):
+            if b not in used:
+                used.add(b)
+                return b
+        raise RuntimeError("卷空间不足")
+
+    def wr_blk(bno, buf):
+        off = bno * VOL_SEC
+        vol[off:off + len(buf)] = buf
+
+
+    # ---- inode 槽：type == 0 的就是空槽 ----
+    def ino_off(i):
+        return ino_start * VOL_SEC + i * 128
+
+    def find_free():
+        for i in range(1, inodes):
+            if vol[ino_off(i)] == 0:
+                return i
+        raise RuntimeError("inode 用完")
+
+    def mk_inode(i, typ, size, dl, ind_b, dind_b, parent, name, kind):
+        rec = bytearray(128)
+        rec[0] = typ
+        nb = name.encode("ascii")
+        rec[1] = len(nb)
+        struct.pack_into("<I", rec, 4, size)
+        for k in range(4):
+            struct.pack_into("<I", rec, 8 + 4 * k, dl[k] if k < len(dl) else 0)
+        struct.pack_into("<I", rec, 24, ind_b)
+        struct.pack_into("<I", rec, 28, parent)
+        struct.pack_into("<I", rec, 32, 0)                      # mtime = 0（未知）
+        struct.pack_into("<H", rec, 36, 1)                      # nlink
+        rec[38] = kind
+        rec[40:40 + len(nb)] = nb
+        struct.pack_into("<I", rec, 71, dind_b)
+        # [75,124) 保持全 0 —— v3 保留区（权限三字段位置在 v3 必须为 0，否则 inode_ok -> rsvd3）
+        struct.pack_into("<I", rec, 124, zlib.crc32(bytes(rec[:124])) & 0xFFFFFFFF)
+        vol[ino_off(i):ino_off(i) + 128] = rec
+
+    ino_usr = find_free()
+    mk_inode(ino_usr, 2, 0, [], 0, 0, 0, "usr", 2)
+    ino_bin = find_free()
+    mk_inode(ino_bin, 2, 0, [], 0, 0, ino_usr, "bin", 2)
+
+    def put_file(parent, name, blob):
+        """把一个 ELF 写进 v3 卷：正文块（direct 4 + ind + dind）+ type=1 inode（kind=4 ELF）。"""
+        nblk = (len(blob) + VOL_SEC - 1) // VOL_SEC
+        blocks = []
+        for i in range(nblk):
+            bno = alloc()
+            blocks.append(bno)
+            wr_blk(bno, blob[i * VOL_SEC:(i + 1) * VOL_SEC])
+        dl = blocks[:4]
+        rest2 = blocks[4:]
+        ind2 = 0
+        if rest2:
+            ind2 = alloc()
+            ib = bytearray(VOL_SEC)
+            for i in range(128):
+                struct.pack_into("<I", ib, 4 * i, rest2[i] if i < len(rest2) else 0)
+            wr_blk(ind2, ib)
+            rest2 = rest2[128:]
+        dind2 = 0
+        if rest2:
+            dind2 = alloc()
+            db = bytearray(VOL_SEC)
+            for c in range(128):
+                part = rest2[c * 128:(c + 1) * 128]
+                if not part:
+                    continue
+                child = alloc()
+                struct.pack_into("<I", db, 4 * c, child)
+                cb = bytearray(VOL_SEC)
+                for i in range(128):
+                    struct.pack_into("<I", cb, 4 * i, part[i] if i < len(part) else 0)
+                wr_blk(child, cb)
+            wr_blk(dind2, db)
+        ino = find_free()
+        mk_inode(ino, 1, len(blob), dl, ind2, dind2, parent, name, 4)
+        return ino
+
+    ino_elf = put_file(ino_bin, "explorer.elf", data)
+    # ★ 小盘夹具还要 /bin/wm.elf：内核 wl64 的启动期驱动 wl64_wm64("/bin/wm.elf") 只在卷里找到它时
+    #   才起 ring-3 合成器；没有它 = 内核合成器路（wl surface 不能拖边缩放 —— 阶段 9 的 [WM] resize
+    #   判据无从谈起）。wm 是"窗口层"（只画窗口矩形；桌面/开始菜单/Dock 仍由内核外壳画），
+    #   卷里没有 /etc/wm_probe -> 短模式（只起 wm 自己）。
+    ino_wm = put_file(ino_bin, "wm.elf", wmdata)
+    # /bin -> /usr/bin（与出厂系统卷同一条 FHS 软链；type=3，目标字节在 direct[0] 的块里）
+    tgt = b"/usr/bin"
+    lb = alloc()
+    wr_blk(lb, tgt)
+    ino_lnk = find_free()
+    mk_inode(ino_lnk, 3, len(tgt), [lb], 0, 0, 0, "bin", 5)
+
+    # ---- 位图写回（块 < data_start 或 >= total 恒置 1，其余按 used）----
+    for m in range(bmn):
+        blk = bytearray(VOL_SEC)
+        for k in range(4096):
+            b = m * 4096 + k
+            if b >= total or b < data_start or b in used:
+                blk[k >> 3] |= 1 << (k & 7)
+        vol[(bm_start + m) * VOL_SEC:(bm_start + m + 1) * VOL_SEC] = blk
+
+    disk[base:] = vol                                      # vol 是切片拷贝 -> 必须回写进整盘（否则等于没注入）
+    with open(disk_path, "wb") as f:
+        f.write(disk)
+    print("[explorer] 已注入 %s（%d B）+ %s（%d B）v3 卷（ino usr=%d bin=%d explorer.elf=%d wm.elf=%d lnk=%d；"
+          "/bin -> /usr/bin；只改临时盘副本）"
+          % (EXPL_VOL_PATH, len(data), WM_VOL_PATH, len(wmdata), ino_usr, ino_bin, ino_elf, ino_wm, ino_lnk))
+    return True
 
 
 def sx(cx):
@@ -561,6 +730,12 @@ def main():
     if not os.path.exists(fst.SYSTEM_IMG):
         sys.stderr.write("缺少构建产物：%s（先跑 bash build64.sh）\n" % fst.SYSTEM_IMG)
         return 2
+    if not os.path.exists(EXPLORER_ELF):
+        sys.stderr.write("缺少构建产物：%s（先跑 bash build64.sh / bash user/apps/build_explorer.sh）\n" % EXPLORER_ELF)
+        return 2
+    if not os.path.exists(WM_ELF):
+        sys.stderr.write("缺少构建产物：%s（先跑 bash build64.sh）\n" % WM_ELF)
+        return 2
 
     tmp = tempfile.mkdtemp(prefix="vimtu64_explorer_")
     disk = os.path.join(tmp, "small.img")
@@ -581,6 +756,9 @@ def main():
 
     if info is None:
         print("  [FAIL] 无法生成小系统盘夹具（build64/system.img 缺失或过大）")
+        return 2
+    if not inject_explorer_v3(disk):
+        print("  [FAIL] 无法把 build64/explorer.elf 注入小盘夹具的 /bin/explorer.elf（只改临时盘副本）")
         return 2
 
     port = fst.free_port()
@@ -625,6 +803,18 @@ def main():
         ls_entries = int(ml[-1]) if ml else -1
         check("根目录条目数（终端 ls，独立计数源）= %d" % ls_entries, ls_entries >= 7,
               "entries=%d" % ls_entries)
+        # ★ P3（第三十八批）：用终端 `elfrun bg /bin/wm.elf` 起一个**独立子进程** wm ——
+        #   内核启动期 wl64_wm64("/bin/wm.elf") 是有界等待（short 20 s；实测 [WL64] wm TIMEOUT / wm done
+        #   发生在 [GUI64] ready 之前），boot 那个 wm 已经收掉了；这里起的是不受内核有界等待管的实例
+        #   （与既有 EV 探针自己 elfrun wm 同一条路）。阶段 9 的 [WM] resize begin/move/end 只由它打。
+        since_wm = len(vm.log())
+        mon.type_line("elfrun bg /bin/wm.elf")
+        wm_ok = wait_re(vm, r"\[WL64\] composer pid=\d+ seat=\d+", 25, since_wm)
+        if not wm_ok:
+            print("      [WARN] 终端 elfrun bg /bin/wm.elf 后 25s 内没看到 [WL64] composer（阶段 9 会红）")
+        else:
+            print("      [信息] wm 已起（独立实例，不受内核有界等待管）")
+        time.sleep(0.6)
 
         # ==================== 阶段 3：打开"此电脑" + 像素 ====================
         print("=== 阶段 3：打开文件管理器（此电脑）===")
@@ -981,33 +1171,43 @@ def main():
             mon.send("mouse_button 0", wait=0.8)
             time.sleep(1.0)
         grew = grew or (cur_client_w() >= cw0 + 100)
-        check("右边缘拖拽缩放成立（[UI] win resize … client=…，尝试 %d 次）" % tried, grew,
+        check("右边缘拖拽缩放成立（[WM] resize … size=…，尝试 %d 次）" % tried, grew,
               "client_w %d -> %d" % (cw0, cur_client_w()))
         rlog = vm.log()[n_before:]
-        # 窗口外框原点（像素判定的参照系）：**两次都取同一次拖拽的 resize 打点** ——
-        # "begin" 行 = 拖动前的外框；最后一条 "dir/end" 行 = 拖动后的外框。两者必然是同被拖的
-        # 那个窗口（explorer 主窗）。★ 旧 WIP 用 `[UI] win geom … app=7` 的最后一行，实测取到了
-        # **"文本预览"窗口**（它也是 APP_ID_MYPC=7，且 title 无空格所以能过 `title=\S+`）——
-        # 实测拿到 (820,430)（预览窗）而不是 explorer 的 (120,60)，于是锚点全扫在错误的位置上。
-        begins = re.findall(r"\[UI\] win resize begin dir=\S+ x=(\d+) y=(\d+) w=(\d+) h=(\d+)", rlog)
-        dirs = re.findall(r"\[UI\] win resize (?:dir|end) dir=\S+ x=(\d+) y=(\d+) w=(\d+) h=(\d+)", rlog)
-        mg0 = begins[0] if begins else None
-        mg1 = dirs[-1] if dirs else None
-        win0 = (int(mg0[0]), int(mg0[1])) if mg0 else (WIN_X, WIN_Y)
-        win1 = (int(mg1[0]), int(mg1[1])) if mg1 else win0
-        # ★ v0.10.6：原来只打 win0/win1；两者在"日志缺行"时会**退化成脚本常量 (120,60)**，
-        #   和"真的取到了"长得一模一样（实测偶发红一次，看日志误以为是几何错了）。
-        #   现在把 begin/dir 两行各自有没有取到也打出来 —— 判据不变，证据自明。
-        check("★ 缩放参照系：拖动前后的外框原点都取到（且都 == 脚本常量 (120,60)，resize 只改宽高）",
-              mg0 is not None and mg1 is not None and win0 == (WIN_X, WIN_Y) and win1 == win0,
-              "win0=%s win1=%s（resize begin 行=%s / dir|end 行=%s）" % (
-                  win0, win1,
-                  "有" if mg0 is not None else "缺(已退化为常量)",
-                  "有" if mg1 is not None else "缺(已退化为常量)"))
+        # ★ P3（第三十八批）：ring-3 explorer 的窗口尺寸归 /bin/wm —— 拖右边缘时是 wm 调 35 号
+        #   wl_surface_resize 并打 `[WM] resize begin/move/end`（user/wm/wm.c:44-47 的格式），内核 explorer
+        #   原来那条 `[UI] win resize …` 不再出现（基准重立）。取同一次拖拽的第一条 begin 行（拖动前外框）
+        #   与最后一条 end 行（拖动后外框）：两者窗口 id 必须相同（= 被拖的 explorer 主窗），dir 必须是 r，
+        #   begin 的 from 必须是脚本常量 660x470，end 的 size 只允许变宽（高不变）且宽 >= 660+100。
+        #   ★ 原点 (120,60)：wm 的 resize 行不带坐标；dir=r 只改宽高不动原点 —— 原点由下面带像素锚点
+        #   （分隔线 145..160 / 状态栏 440..452，相对外框原点 ±2px）与 ring-3 explorer 自己的
+        #   `[UI] explorer click … x= y= sx= sy=`（sx = 客户区原点 121 + x、sy = 85 + y）双钉死。
+        begins = re.findall(r"\[WM\] resize begin id=(\d+) dir=(\S+) from=(\d+)x(\d+)", rlog)
+        ends = re.findall(r"\[WM\] resize end\s+id=(\d+) size=(\d+)x(\d+) steps=(\d+)", rlog)
+        mb0 = begins[0] if begins else None
+        me1 = ends[-1] if ends else None
+        pre = rlog.split("[WM] resize begin", 1)[0]
+        clks = re.findall(r"\[UI\] explorer click x=(\d+) y=(\d+) sx=(\d+) sy=(\d+)", pre)
+        oc = ((int(clks[-1][2]) - int(clks[-1][0]) - 1, int(clks[-1][3]) - int(clks[-1][1]) - 25)
+              if clks else None)
+        win0 = (WIN_X, WIN_Y)
+        win1 = (WIN_X, WIN_Y)
+        # ★ v0.10.6 的教训仍在：日志缺行时直接退回脚本常量会和"真的取到了"长得一样 ——
+        #   所以把 begin/end 两行各自有没有取到、以及 click 打点量出来的原点都打出来，判据自明。
+        check("★ 缩放参照系：拖动前后的外框都取到（[WM] resize begin dir=r from=660x470 → end size=WxH 同 id；"
+              "原点实测 (120,60)，resize 只改宽高）",
+              mb0 is not None and me1 is not None and mb0[1] == "r"
+              and (int(mb0[2]), int(mb0[3])) == (WIN_W, WIN_H)
+              and me1[0] == mb0[0] and int(me1[2]) == WIN_H and int(me1[1]) >= WIN_W + 100
+              and oc == (WIN_X, WIN_Y),
+              "begin=%s end=%s click原点=%s" % (
+                  ("id=%s dir=%s from=%sx%s" % mb0) if mb0 is not None else "缺",
+                  ("id=%s size=%sx%s steps=%s" % me1) if me1 is not None else "缺",
+                  "%s" % (oc,)))
         check("缩放帧打点含右边缘方向（dir=r）",
-              re.search(r"\[UI\] win resize dir=r x=\d+ y=\d+ w=\d+ h=\d+ client=\d+x\d+", rlog) is not None,
-              (re.search(r"\[UI\] win resize (begin|end|dir)[^\r\n]*", rlog).group(0)
-               if re.search(r"\[UI\] win resize", rlog) else "（无 [UI] win resize 行）"))
+              re.search(r"\[WM\] resize begin id=\d+ dir=r from=\d+x\d+", rlog) is not None,
+              (re.search(r"\[WM\] resize begin[^\r\n]*", rlog).group(0)
+               if re.search(r"\[WM\] resize begin", rlog) else "（无 [WM] resize begin 行）"))
         after = layout_lines()[len(before):]
         lay1 = lay(after[-1]) if after else None
         check("缩放后**重新打了一条** [UI] exp layout（重排真的发生）", lay1 is not None,

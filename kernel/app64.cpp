@@ -517,7 +517,11 @@ struct AppRegRec64 {
 // icon = kernel/icons64.h 的 kIcon64Names 名字（取不到就程序化绘制，绝不空）。
 static const AppRegRec64 kBuiltinApps64[] = {
     { "终端",       "Terminal",       "builtin:term",     "terminal",    "term shell console",            APP_ID_TERM,     1, 0, 0, 0 },
-    { "我的电脑",   "My Computer",    "builtin:mypc",     "mypc",        "mypc computer explorer files",  APP_ID_MYPC,     1, 0, 0, 0 },
+    /* ★ 第三十八批（P3）：explorer 搬用户态主批 —— exec 从 builtin:mypc 改成 ring-3 大映像 /bin/explorer.elf。
+     *   内核里那份 explorer64.cpp 暂时保留（共存期：boot 的 [EXPL] selftest / 导出符号 / 反向对照兜底），
+     *   但开始菜单/Dock/桌面图标（gui64 的 app_mypc_open64 按本行 exec 分派）走的是 ring 3。
+     *   反向对照（单变量）= 只把这一行改回 builtin:mypc 再重建 -> 走内置窗口、无 [ELF64] load layout=1。 */
+    { "我的电脑",   "My Computer",    "/bin/explorer.elf", "mypc",       "mypc computer explorer files",  APP_ID_MYPC,     1, 0, 0, 0 },
     { "设置",       "Settings",       "builtin:settings", "settings",    "settings cfg control",          APP_ID_SETTINGS, 1, 0, 0, 0 },
     /* ★ v0.14.2 第十七批：计算器**搬出内核** —— exec 从 builtin:calc 改成用户态 /bin/calc.elf。
      *   内核里那份 calc64.cpp 暂时保留（共存期），但开始菜单/Dock 走的路径已经是 ring 3；
@@ -1281,7 +1285,7 @@ int app64_reg_selftest64() {
     int fail = 0;
     if (APPREG64_BUILTIN_N < 8) fail |= 1;
     if (kBuiltinApps64[0].id != APP_ID_TERM) fail |= 2;            // 固定网格第 0 格 = 终端
-    if (!ar_eq(kBuiltinApps64[1].exec, "builtin:mypc")) fail |= 4;
+    if (!ar_eq(kBuiltinApps64[1].exec, "/bin/explorer.elf")) fail |= 4;
     for (int i = 0; i < APPREG64_BUILTIN_N; i++) {
         if (!kBuiltinApps64[i].en[0] || !kBuiltinApps64[i].exec[0] || !kBuiltinApps64[i].icon[0]) fail |= 8;
         for (int k = i + 1; k < APPREG64_BUILTIN_N; k++)

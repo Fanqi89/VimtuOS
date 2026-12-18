@@ -357,15 +357,56 @@ class Pad:
         return False
 
 
-def point_over(mon, tx, ty):
+def cur_pos(vm, since, timeout=4.0):
+    """读内核桌面 perf 行自报的光标绝对坐标 `[UI] perf sec=N … cur=X,Y`。
+
+    kernel/gui64.cpp:5679 的注释写明：perf 行是夹具拿光标绝对坐标的唯一实时手段（cur=x,y）。
+    只认 since 之后**新出现**的行（QEMU `-serial file:` 有 1~3 s 落盘延迟）。
+    """
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        last = None
+        for ln in vm.log()[since:].split("\n"):
+            if "[UI] perf sec=" in ln:
+                m = re.search(r" cur=(-?\d+),(-?\d+)", ln)
+                if m:
+                    last = (int(m.group(1)), int(m.group(2)))
+        if last is not None:
+            return last
+        time.sleep(0.2)
+    return None
+
+
+def point_over(vm, mon, tx, ty, rounds=6, tol=4):
     """把指针挪到屏幕 (tx,ty) 并点一下（不需要探针：查看器/预览窗口不打 click）。
 
     点一下是必要的：内核只在"指针命中 surface"时把键盘焦点给它，ESC 才送得到。
+
+    ★ 第三十八批 P3（基准重立，判据一字不改）：以前这里是**开环**盲走（park -> move_px）。
+      `move_px` 一步最多 48×24 = 1152 px（实测最远只能到 x=1247）；ring-3「我的电脑」自己占了一个
+      wl surface -> wm 的 place 序号比内核版 +1 -> /bin/notepad.elf 的窗从 (594,342) 落到 (660,380)
+      （右边正好贴屏右缘 1280）：关闭格在 [1249,1279)，开环落在 x=1247（差 2 px）点成了「最大化」，
+      窗口盖满屏 -> 后面 13 条级联红。现在按内核自报的 cur=x,y 闭环纠偏（与 Pad.to 同一思路）。
     """
     park_cursor(mon)
     move_px(mon, 0, +1, max(0, tx))
     move_px(mon, 1, +1, max(0, ty))
-    time.sleep(0.3)
+    for _ in range(rounds):
+        time.sleep(0.35)
+        since = len(vm.log())
+        cur = cur_pos(vm, since)
+        if cur is None:
+            break
+        dx, dy = tx - cur[0], ty - cur[1]
+        if abs(dx) <= tol and abs(dy) <= tol:
+            break
+        if abs(dx) > tol:
+            mag = max(1, int(round(abs(dx) / 1.7)))
+            mon.send("mouse_move %d 0" % (mag if dx > 0 else -mag), wait=0.18)
+        if abs(dy) > tol:
+            mag = max(1, int(round(abs(dy) / 1.7)))
+            mon.send("mouse_move 0 %d" % (mag if dy > 0 else -mag), wait=0.18)
+        time.sleep(0.2)
     single_click(mon)
 
 
@@ -395,7 +436,7 @@ def new_terminal(mon, vm):
     后续按键就全丢了。新窗口自带焦点 —— 这也是真机上用户的做法（再点一次终端图标）。
     坐标取自 `[DOCK64] item idx=3 app=3 name=终端 cx=583 cy=754`。"""
     n0 = vm.n()
-    point_over(mon, 583, 754)
+    point_over(vm, mon, 583, 754)
     return vm.wait_re(r"\[TERM\] opened inst=(\d+)", 15, since=n0) is not None
 
 
@@ -414,6 +455,42 @@ def sx(cx):
 
 def sy(cy):
     return CL_Y + cy
+
+
+def explorer_origin(vm, default=(WIN_X, WIN_Y)):
+    """mypc 窗口（wl surface）当前外框原点。
+
+    串口先取 `[WL64] app id=<n> pid=<p> name="mypc" …` 拿 surf id，再取该 id 的
+    `[WL64] surface create … pos=X,Y` 与最后一条 `[WL64] move id=<n> pid=… pos=X,Y`
+    （owner 自己摆、合成器 place/拖动都算）。
+
+    ★ 第三十八批 P3：ring-3「我的电脑」是一个 wl surface —— 每次从它里面拉起 /bin/viewer，
+      viewer 会起自己的 `/lib/wm.elf`，**新合成器实例**对已存在的 surface 重新 place(center)
+      （实测 explorer 窗从 (120,60) 被挪到 (310,165)）。内核版 explorer 是内核窗口、不受影响。
+      坐标模型必须跟着窗口当前原点走，否则 icon_cell() 算出的目标整体偏掉。
+    """
+    log = vm.log()
+    sid = None
+    for m in re.finditer(r'\[WL64\] app id=(\d+) pid=\d+ name="mypc"', log):
+        sid = int(m.group(1))
+    if sid is None:
+        return default
+    ox, oy = default
+    m = re.search(r"\[WL64\] surface create id=%d w=\d+ h=\d+ shm=\d+ pid=\d+ px=\d+ fmt=\d+ slot=\d+"
+                  r" pos=(-?\d+),(-?\d+)" % sid, log)
+    if m:
+        ox, oy = int(m.group(1)), int(m.group(2))
+    for m in re.finditer(r"\[WL64\] move id=%d pid=\d+ pos=(-?\d+),(-?\d+)" % sid, log):
+        ox, oy = int(m.group(1)), int(m.group(2))
+    return ox, oy
+
+
+def sync_explorer_origin(vm):
+    """把 sx()/sy() 的基准（CL_X/CL_Y）刷成 mypc 窗口当前原点 + (1, 25)（客户区原点）。"""
+    global CL_X, CL_Y
+    ox, oy = explorer_origin(vm)
+    CL_X, CL_Y = ox + 1, oy + 25
+
 
 
 def card_center(idx):
@@ -607,7 +684,7 @@ def main():
             vw, vh = info["size"]
             print("[viewer64] %s 屏上矩形 = (%d,%d) %dx%d  来源=%s"
                   % (path, vx, vy, vw, vh, info["origin"]))
-            point_over(mon, vx + vw // 2, vy + vh // 2)      # 指针进窗口（ESC 才送得到）
+            point_over(vm, mon, vx + vw // 2, vy + vh // 2)      # 指针进窗口（ESC 才送得到）
             # ★ 必须等**合成器真的出一帧**再截图：big.png 的 surface 是 695x541 = 1.5 MB / 368 页，
             #   合成器要一帧才画得出来。只 sleep 会截到"已擦除、还没画上"的黑块
             #   （实测 frame=0 / red=0 / blue=0，而窗口明明在 (292,129)）。
@@ -743,6 +820,7 @@ def main():
             if name not in items:
                 return None, None
             idx = items[name][0]
+            sync_explorer_origin(vm)        # ★ P3：mypc 是 wl surface，viewer 起的新 wm 会把它重摆（见该函数）
             tgt = icon_cell(idx)
             if not pad.to(tgt[0], tgt[1], want_hit="item:"):
                 return None, None
@@ -812,7 +890,7 @@ def main():
               pvx is not None,
               ("x=%d y=%d w=%d" % (pvx, pvy, pvw)) if pvx is not None else "两种几何都没出现")
         if pvx is not None:
-            point_over(mon, pvx + pvw - 16, pvy + 12)        # 关闭按钮（右起 30px 那格）
+            point_over(vm, mon, pvx + pvw - 16, pvy + 12)        # 关闭按钮（右起 30px 那格）
             time.sleep(0.8)
 
         # ---- ③ 图片：三种扩展名都拉起 /bin/viewer ----
@@ -846,7 +924,7 @@ def main():
                     vy = int(mrw.group(2))
                     vw = int(mrw.group(3))
                     vh = int(mrw.group(4))
-                    point_over(mon, vx + vw // 2, vy + vh // 2)
+                    point_over(vm, mon, vx + vw // 2, vy + vh // 2)
             check("③ %s：ESC 关掉查看器窗口" % name,
                   esc_close_viewer(vm, mon, n_before))
 

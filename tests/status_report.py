@@ -274,7 +274,7 @@ def cap_fat_readonly():
                       ["kernel/fat64.cpp"])
     disp = exists("kernel/fs64.cpp") and exists("kernel/fs64.h")
     ro = grep_count(r"FS64_EROFS|reject_ro|is_readonly", ["kernel/fs64.cpp", "kernel/fd64.cpp",
-                                                          "kernel/explorer64.cpp"])
+                                                          "kernel/explorer64.cpp", "user/apps/explorer.c"])
     script = exists("tests/fatread64_test.py")
     ev = ["FAT 读取器（BPB 校验/簇数判类型/簇链/LFN/UTF-16）：kernel/fat64.cpp 命中 %d 处；"
           "统一分派层 kernel/fs64.*：%s" % (read, "有" if disp else "★ 缺")]
@@ -683,7 +683,7 @@ def cap_fs_bigfile():
       * tests/bigfile64_test.py：1 MiB / 8 MiB 写读 CRC、上限 +1 被拒、回收回基线、跨卷复制、宿主侧块链核对。
     """
     need = ["kernel/vfs64.cpp", "kernel/vfs64.h", "kernel/fd64.cpp", "kernel/explorer64.cpp",
-            "kernel/terminal64.cpp", "tests/bigfile64_test.py"]
+            "kernel/terminal64.cpp", "tests/bigfile64_test.py", "user/apps/explorer.c"]
     for f in need:
         if not exists(f):
             return "MISSING", ["缺文件：%s" % f]
@@ -694,7 +694,7 @@ def cap_fs_bigfile():
     l2 = grep_count(r"VFS64_DIND_CHILDREN|VFS64_L2_FIRST_BLOCK", ["kernel/vfs64.h", "kernel/vfs64.cpp"])
     ra = grep_count(r"vfs64_read_at64|vfs64_write_at64|vfs64_write_stream64", ["kernel/vfs64.cpp"])
     norwbuf = 0 if grep_count(r"g_fd64_rbuf|g_fd64_wbuf", ["kernel/fd64.cpp"]) else 1
-    chunk = grep_count(r"fs64_write_at64|fs64_read_range64", ["kernel/explorer64.cpp"])
+    chunk = grep_count(r"fs64_write_at64|fs64_read_range64", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
     test = exists("tests/bigfile64_test.py")
     ev = ["单文件上限 = VFS64_MAX_FILE_BLOCKS(1048576 块) x 512B = **512 MiB（536870912 B，v6 卷）**；"
           "  vfs64.h 的上限表达式（VFS64_MAX_FILE_BYTES = 块数 x 512）：命中 %d" % lim,
@@ -718,7 +718,7 @@ def cap_multivol():
     vfs64_*_on64(vfs64_system_slot64(), ...) —— 只在单次调用里临时切卷、返回前切回（LIFO），
     所以用户浏览 D: 时 3 秒自动落盘不会写到 D:；inode 缓存按 (slot, drive, lba) 三元组键控。"""
     need = ["kernel/vfs64.cpp", "kernel/vfs64.h", "kernel/drive64.cpp", "kernel/drive64.h",
-            "kernel/explorer64.cpp", "kernel/terminal64.cpp"]
+            "kernel/explorer64.cpp", "kernel/terminal64.cpp", "user/apps/explorer.c"]
     for f in need:
         if not exists(f):
             return "MISSING", ["缺 %s（多卷链路）" % f]
@@ -734,7 +734,7 @@ def cap_multivol():
     slotfull = grep_count(r"voltable-full|DRV64_SKIP_NOSLOT", ["kernel/drive64.cpp"])
     term = grep_count(r"cmd_vol|df_print_volumes", ["kernel/terminal64.cpp"])
     expl = grep_count(r"enter letter=|drive64_activate_letter64|exp_sync_volume",
-                      ["kernel/explorer64.cpp"])
+                      ["kernel/explorer64.cpp", "user/apps/explorer.c"])
     fdtst = grep_count(r"fd64_open_on64|of->slot", ["kernel/fd64.cpp", "kernel/fd64.h"])
     tst = exists("tests/multivol64_test.py")
     ev = ["vfs64 多卷 API（卷槽表 / 激活 / 当前卷参数化 / on64 守卫）命中 %d 处" % slots,
@@ -1537,24 +1537,28 @@ def cap_hw_report():
 
 def cap_explorer_ui():
     """★ 文件资源管理器 / 此电脑（UI 与交互：导航窗格 / 面包屑 / 双视图 / 容量条 / 双击运行）。"""
-    if not (exists("kernel/explorer64.cpp") and exists("kernel/explorer64.h")):
-        return "MISSING", ["kernel/explorer64.cpp/.h 不存在（没有文件管理器 UI）"]
+    if not (exists("kernel/explorer64.cpp") and exists("kernel/explorer64.h") and
+            exists("user/apps/explorer.c")):
+        return "MISSING", ["kernel/explorer64.cpp/.h 或 user/apps/explorer.c 不存在（没有文件管理器 UI）"]
     n = lines("kernel/explorer64.cpp")
+    n3 = lines("user/apps/explorer.c")
     api = grep_count(r"explorer64_open64|explorer64_reset64|explorer64_window64|explorer64_selftest64",
-                     ["kernel/explorer64.cpp", "kernel/explorer64.h"])
+                     ["kernel/explorer64.cpp", "kernel/explorer64.h", "user/apps/explorer.c"])
     log = grep_count(r"\[UI\] explorer (thispc|drive|card|nav|enter|run|preview|back|up|view|click)",
-                     ["kernel/explorer64.cpp"])
-    bar = grep_count(r"C_EXP_BAR_FILL|C_EXP_BAR_BG|fmt_kb64", ["kernel/explorer64.cpp"])
-    views = grep_count(r"EXP_DET_ROW|EXP_ICON_CELL|g_view", ["kernel/explorer64.cpp"])
-    hook = grep_count(r"app_mypc_open64\(\) \{ explorer64_open64", ["kernel/gui64.cpp"])
+                     ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    bar = grep_count(r"C_EXP_BAR_FILL|C_EXP_BAR_BG|fmt_kb64", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    views = grep_count(r"EXP_DET_ROW|EXP_ICON_CELL|g_view", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    # ★ 第三十八批 P3：外壳钩子改成注册表 exec 分派（/bin/explorer.elf -> appload_push；builtin:mypc 兜底内核 explorer64）
+    hook = grep_count(r'app_launch_exec64\(ex, "mypc"\)', ["kernel/gui64.cpp"])
     boot = grep_count(r"explorer64_selftest64\(\)", ["kernel/kernel64.cpp"])
     bld = grep_count(r"explorer64\.cpp", ["build64.sh"])
     test = exists("tests/explorer64_test.py")
     shots = (exists("docs/screenshots/explorer_thispc64.png") and
              exists("docs/screenshots/explorer_drive64.png") and
              exists("docs/screenshots/explorer_details64.png"))
-    ev = ["explorer64.cpp %d 行（单窗口导航：此电脑页 + 盘内图标/详细信息双视图；导航窗格 + 面包屑 + 历史栈）" % n,
-          "外壳钩子（gui64 的 app_mypc_open64 只转调 explorer64）：命中 %d" % hook,
+    ev = ["explorer64.cpp %d 行（单窗口导航：此电脑页 + 盘内图标/详细信息双视图；导航窗格 + 面包屑 + 历史栈）；"
+          "★ 第三十八批 P3：ring-3 主实现 user/apps/explorer.c %d 行（= 逐字拷贝 + 兼容运行时）" % (n, n3),
+          "外壳钩子（gui64 的 app_mypc_open64 按注册表 exec 分派：/bin/explorer.elf -> appload_push；builtin:mypc 兜底内核 explorer64）：命中 %d" % hook,
           "启动期自检 explorer64_selftest64（单位换算/路径/滚动钳制/历史栈）：命中 %d" % boot,
           "build64.sh 链接 explorer64.cpp：命中 %d" % bld,
           "驱动器卡片：容量条（灰底 + 蓝填充）+ KB->GB/MB 一位小数换算：命中 %d" % bar,
@@ -1574,18 +1578,19 @@ def cap_explorer_ui():
 # -------------------------------------------------------------------------------- ★ 批次 J
 def cap_fileops_ui():
     """★ 文件操作（右键菜单 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 新建文件夹 / 多选/框选 / 工具栏 / 快捷键）。"""
-    if not (exists("kernel/explorer64.cpp") and exists("kernel/explorer64.h")):
-        return "MISSING", ["kernel/explorer64.cpp/.h 不存在（没有文件管理器 UI）"]
+    if not (exists("kernel/explorer64.cpp") and exists("kernel/explorer64.h") and
+            exists("user/apps/explorer.c")):
+        return "MISSING", ["kernel/explorer64.cpp/.h 或 user/apps/explorer.c 不存在（没有文件管理器 UI）"]
     ren = grep_count(r"vfs64_rename64|vfs64_rename_on64|vfs64_free_on64",
-                     ["kernel/vfs64.cpp", "kernel/vfs64.h", "kernel/explorer64.cpp"])
+                     ["kernel/vfs64.cpp", "kernel/vfs64.h", "kernel/explorer64.cpp", "user/apps/explorer.c"])
     keys = grep_count(r"KBD_KEY_DELETE|KBD_KEY_F2|kbd_ctrl_pressed", ["kernel/input.h", "kernel/input.cpp"])
     log = grep_count(r"\[UI\] explorer (ctxmenu|clip|paste|rename|delete|mkdir|sel|props)",
-                     ["kernel/explorer64.cpp"])
-    tb = grep_count(r"IDC_MKDIR|IDC_PASTE|IDC_RENAME|EXP_TB2_N|exp_tb_enabled", ["kernel/explorer64.cpp"])
-    box = grep_count(r"g_box_active|exp_cell_hits_box|draw_selbox|exp_box_finish", ["kernel/explorer64.cpp"])
-    edit = grep_count(r"EXP_EDIT_RENAME|EXP_EDIT_MKDIR|exp_edit_commit|draw_edit", ["kernel/explorer64.cpp"])
-    clip = grep_count(r"g_clip\[|exp_clip_set|exp_paste|exp_copy_tree|exp_copy_file", ["kernel/explorer64.cpp"])
-    suffix = grep_count(r"suffix_name_pure|name_ok_pure", ["kernel/explorer64.cpp"])
+                     ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    tb = grep_count(r"IDC_MKDIR|IDC_PASTE|IDC_RENAME|EXP_TB2_N|exp_tb_enabled", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    box = grep_count(r"g_box_active|exp_cell_hits_box|draw_selbox|exp_box_finish", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    edit = grep_count(r"EXP_EDIT_RENAME|EXP_EDIT_MKDIR|exp_edit_commit|draw_edit", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    clip = grep_count(r"g_clip\[|exp_clip_set|exp_paste|exp_copy_tree|exp_copy_file", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    suffix = grep_count(r"suffix_name_pure|name_ok_pure", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
     test = exists("tests/fileops64_test.py")
     shots = (exists("docs/screenshots/explorer_ctxmenu64.png") and
              exists("docs/screenshots/explorer_rename64.png"))
@@ -2784,14 +2789,14 @@ def cap_textrender_fix():
 
 def cap_explorer_adaptive():
     """★ P7a-①「窗口内容不随尺寸变化」：explorer64 布局**写死** -> 全部改成按客户区现算。"""
-    need = ["kernel/explorer64.cpp", "tests/explorer64_test.py"]
+    need = ["kernel/explorer64.cpp", "tests/explorer64_test.py", "user/apps/explorer.c"]
     miss = [x for x in need if not exists(x)]
     if miss:
         return "MISSING", ["缺文件：%s" % ", ".join(miss)]
-    cw = grep_count(r"exp_client_w64", ["kernel/explorer64.cpp"])
-    cl = grep_count(r"client_w|client_h", ["kernel/explorer64.cpp"])
-    cols = grep_count(r"cols", ["kernel/explorer64.cpp"])
-    lay = grep_count(r"\[UI\] exp layout", ["kernel/explorer64.cpp"])
+    cw = grep_count(r"exp_client_w64", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    cl = grep_count(r"client_w|client_h", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    cols = grep_count(r"cols", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
+    lay = grep_count(r"\[UI\] exp layout", ["kernel/explorer64.cpp", "user/apps/explorer.c"])
     ev = [
         "修法锚点（kernel/explorer64.cpp 命中）：按客户区现算的几何入口 `exp_client_w64` %d、客户区取值 %d、"
         "列数 `cols` %d、布局打点 `[UI] exp layout` %d" % (cw, cl, cols, lay),
@@ -3860,7 +3865,7 @@ def cap_vfs_snapshot():
 
 def cap_ext4_gui():
     """★ v0.9.40「GUI 里真能双击 ext4 盘并看文件」：从 fs64 分派通 升级到 像素+点击级。"""
-    need = ["tests/ext4gui64_test.py", "kernel/explorer64.cpp", "kernel/drive64.cpp", "kernel/fs64.cpp"]
+    need = ["tests/ext4gui64_test.py", "kernel/explorer64.cpp", "kernel/drive64.cpp", "kernel/fs64.cpp", "user/apps/explorer.c"]
     miss = [x for x in need if not exists(x)]
     if miss:
         return "MISSING", ["缺文件：%s" % ", ".join(miss)]

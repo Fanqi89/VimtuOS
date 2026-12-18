@@ -3470,7 +3470,22 @@ void app_monitor_reset64() {
 // 外壳这里只保留**钩子**：窗口本身、导航状态机、绘制与交互都在 kernel/explorer64.cpp，
 // 理由见 kernel/explorer64.h 顶部（避免把 gui64.cpp 撑成第二个 32 位 gui.cpp）。
 // 注意："[APP] mypc opened" / "[APP] mypc closed" 这两行由 explorer64 打印（历史断言依赖）。
-void app_mypc_open64() { explorer64_open64(); }
+void app_mypc_open64() {
+    // ★ 第三十八批（P3）：explorer 搬 ring-3 —— 入口按**注册表 exec** 分派（唯一开关 = kernel/app64.cpp 的
+    //   APP_ID_MYPC 那一行）：exec 以 '/' 开头（出厂 = /bin/explorer.elf）-> 起 ring-3 进程（与 recycle/calc 同一套
+    //   appload_push）；否则（builtin:mypc = 单变量反向对照）-> 内核 explorer64_open64()（共存期）。
+    //   `[APP] mypc opened` 打点两边各自照原格式打（ring-3 应用自己打）。
+    //   所有入口（桌面图标双击 / 右键「打开」/ Dock / 开始菜单 / 会话恢复 / builtin:mypc 分派）都走这里。
+    const int n = app64_registry_count64();
+    for (int i = 0; i < n; i++) {
+        if (app64_reg_id64(i) == APP_ID_MYPC) {
+            const char* ex = app64_reg_exec64(i);
+            if (ex && ex[0] == '/') { (void)app_launch_exec64(ex, "mypc"); return; }
+            break;
+        }
+    }
+    explorer64_open64();
+}
 
 static Window* g_about_win = nullptr;
 static void about_draw(Window* w) {

@@ -2323,6 +2323,29 @@ else
     echo "ERROR: 缺少 $BUILD/peinfovol.img 或 build64/viewer.elf —— 图片查看器没装进系统卷" >&2
     exit 1
 fi
+# ============================================================================
+# ★ 第三十八批 P3：ring-3「我的电脑 / 资源管理器」/bin/explorer.elf（全用户态；内核 explorer64.cpp 共存保留）
+#   1) user/apps/build_explorer.sh 编 /bin/explorer.elf（explorer.c = kernel/explorer64.cpp 逐字拷贝 +
+#      explorer_rt.c ring-3 运行时 + explorer_main.c 入口 + wl/utk/用户态 C 运行时），脚本内自检
+#      "静态 ELF64 / 无 PT_INTERP/PT_DYNAMIC / PT_LOAD 落在大映像窗口 / 没有一页同时 W 与 X"；
+#   2) tools/explorer_pack_win.py 把产物写进系统卷并**逐字节回读**，再重拼 sysdisk.img（卷链：
+#      viewervol.img -> explorervol.img；下一环 TLS_VOL_IN 改成它）；**无 64 KiB 门**（大映像 mode 1）；
+#   3) probe64 断言内核二进制里搜不到 /bin/explorer.elf 的字节（交付 = 卷里的文件）。
+#   端到端验收：python tests/explorer64_test.py（单变量反向对照 = kernel/app64.cpp:520 的 exec 列）
+# ============================================================================
+echo "==> ★ 第三十八批 P3：资源管理器 /bin/explorer.elf（ring-3，「我的电脑」）"
+bash user/apps/build_explorer.sh
+"$PY" tools/probe64.py --kernel "$BUILD/kernel64_os.bin" --mode mid "$BUILD/explorer.elf"
+echo "==> 资源管理器装卷"
+if [ -f "$BUILD/viewervol.img" ] && [ -f "$BUILD/explorer.elf" ]; then
+    "$PY" tools/explorer_pack_win.py \
+          --vol-in "$BUILD/viewervol.img" --vol-out "$BUILD/explorervol.img" \
+          --explorer "$BUILD/explorer.elf" \
+          --system "$BUILD/system.img" --disk "$BUILD/sysdisk.img"
+else
+    echo "ERROR: 缺少 $BUILD/viewervol.img 或 build64/explorer.elf —— 资源管理器没装进系统卷" >&2
+    exit 1
+fi
 
 # ★ v0.12.4：**ring3 HTTPS 探针**（/bin/httpsprobe = mbedTLS 3.6.2 + musl 静态 ELF64）
 # 交付纪律与 /bin/netd、/bin/viewer 完全同一条：**内核里一个字节都不加**，产物只落 build64/，
@@ -2359,7 +2382,8 @@ else
 fi
 
 echo "==> ★ v0.12.4：HTTPS 探针装卷"
-TLS_VOL_IN="$BUILD/viewervol.img"
+TLS_VOL_IN="$BUILD/explorervol.img"
+[ -f "$TLS_VOL_IN" ] || TLS_VOL_IN="$BUILD/viewervol.img"
 [ -f "$TLS_VOL_IN" ] || TLS_VOL_IN="$BUILD/peinfovol.img"
 if [ "$TLS_PROBE_OK" = "1" ] && [ -f "$TLS_VOL_IN" ]; then
     "$PY" tools/tls_pack_win.py --vol-in "$TLS_VOL_IN" --vol-out "$BUILD/tlsvol.img" \
