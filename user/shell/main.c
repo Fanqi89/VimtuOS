@@ -235,7 +235,23 @@ static int pend_get(void) {
             g_pend_n--;
             return c;
         }
+#if SH64IN_USE_FD0_64
+        /* ★ 第四十批（终端前置接口第二刀）：stdin 走通用 fd 0（/dev/tty 前端口）。
+         *   内核 cmd_shell 已把 /dev/tty 绑到本进程 fd 0；read(0) 阻塞到有键（fd64 TTY read
+         *   -> term64_stdin_read64 的 shell 分支读邮箱 in 环）。一次一字节：与旧路 mb_in_get 同粒度，
+         *   回显/退格/控制字节的过滤仍全在本函数上方的 read_line 里（一字不改）。
+         *   fd 0 不可用（r < 0，理论上不该发生）时**如实退回邮箱读**，绝不假装没输入。 */
+        {
+            unsigned char c0 = 0;
+            const long r = sh_read(0, &c0, 1);
+            if (r == 1) return (int)c0;
+            if (r < 0) { if (!pump_mailbox()) sh_sleep_ms(3); }
+            else sh_sleep_ms(3);
+            continue;
+        }
+#else
         if (!pump_mailbox()) sh_sleep_ms(3);
+#endif
     }
 }
 
@@ -634,6 +650,13 @@ static int run_external(int argc, char** argv) {
                 g_out_fd = saved;
             }
         }
+#if SH64IN_USE_FD0_64
+        /* ★ 第四十批：外部命令子进程**不继承 fd 0**（旧行为：shell 本来没有 fd 0）。
+         *   本批为了 stdin 前端口把 /dev/tty 绑到了 shell 的 fd 0；fork 会把它复制给子进程，
+         *   读 stdin 的程序（cat / busybox sh …）就会一直等键并偷走 shell 的输入。这里关掉，
+         *   恢复「外部命令没有 stdin（read(0) -> -EBADF）」的既有语义。 */
+        (void)sh_close(0);
+#endif
         (void)sh_execve(path, av, 0);
         sh_exit_group(127);                          /* 装载失败：本内核按 127 终止（如实） */
     }

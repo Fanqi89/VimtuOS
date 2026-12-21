@@ -5266,6 +5266,9 @@ static int       g_sh_col64  = 0;         // 1 = 正在收一行请求
 static int       g_sh_line64 = 1;         // 1 = 下一个输出字节处于"行首"（请求只认行首）
 static char      g_sh_req64[160];
 static int       g_sh_req_n64 = 0;
+// ★ 第四十批（终端前置接口第二刀）：fd0 stdin 前端的会话计数（首读一行见证 / 退出总量见证）
+static uint32_t  g_sh_fd0_bytes64 = 0;
+static bool      g_sh_fd0_logged64 = false;
 
 // ==================== ★★ v0.11.0：终端前台 ring3 的 stdin 通道 ====================
 // 为什么需要它（这是"终端里跑交互式解释器"的前提）：
@@ -5279,7 +5282,44 @@ static int       g_sh_req_n64 = 0;
 // fd64.cpp 用（弱引用：安装介质内核不链 terminal64.cpp -> 符号为 0 -> 那里保持 EOF）
 extern "C" int term64_stdin_read64(char* buf, uint32_t len) {
     TerminalState* ts = g_r3_ts64;
+    const int cur_pid = proc64_current_pid64();   // -1 = 不在进程上下文
+
+    // ★ 第四十批（终端前置接口第二刀）：**ring-3 shell 会话的通用 stdin 前端** —— 只服务 shell 进程本身。
+    //   以前 shell 的键盘输入只有一条私有路：直接读邮箱 in 环（user/shell/main.c 的 mb_in_get）。
+    //   现在 fd 0（/dev/tty）也读得到它：内核把 shell 会话的 in 环当作这个前端的输入队列
+    //   （cmd_shell 把 /dev/tty 绑到子进程 fd 0；壳侧单变量开关 SH64IN_FD0_64 决定读哪条）。
+    //   三态与下面的前台 r3 通道同形：>0 字节数 / 0 通道在但暂无按键（fd64 让出等）/ -1 无会话 -> EOF。
+    //   读指针只有一份（m->in_r）：开关两态互斥，不会双读。
+    //   ★ 必须按**调用者 pid** 判别（不能只看全局状态）：① 另一终端跑 micropython 时（ts->r3_pid>0）
+    //     shell 的 read(0) 仍要读**自己**的 in 环，不能去拿 sinb；② shell 的外部命令子进程继承了 fd 0
+    //     （fork 复制 fd 表），它们的 pid != g_sh_pid64 -> 落到下面的 -1（EOF），不偷 shell 的按键。
+    if (g_sh_mail64 && g_sh_mail64->magic == SH64_MAGIC64 && cur_pid >= 0 && cur_pid == g_sh_pid64) {
+        Sh64Mail* m = g_sh_mail64;
+        if (!buf || len == 0) return 0;
+        uint32_t n = 0;
+        const uint64_t if_save0 = dbg64_irq_save64();
+        while (n < len && m->in_r != m->in_w) {
+            buf[n++] = (char)m->inb[m->in_r];
+            m->in_r = (m->in_r + 1u) % (uint32_t)sizeof(m->inb);
+        }
+        dbg64_irq_restore64(if_save0);
+        if (n > 0) {
+            g_sh_fd0_bytes64 += n;
+            if (!g_sh_fd0_logged64) {              // 首读见证（每会话一行，有界）
+                g_sh_fd0_logged64 = true;
+                dbg64_line_begin64();
+                dbg64_str("[SH64] stdin fd0 pid=");
+                dbg64_dec((uint64_t)(uint32_t)g_sh_pid64);
+                dbg64_str(" bytes=");
+                dbg64_dec((uint64_t)n);
+                dbg64_nl();
+                dbg64_line_end64();
+            }
+        }
+        return (int)n;
+    }
     if (!ts || !ts->used || ts->r3_pid <= 0) return -1;   // 没有前台 r3：调用方按旧语义 EOF
+    if (cur_pid >= 0 && cur_pid != ts->r3_pid) return -1; // 只服务那个前台 r3 进程本身（别偷 sinb）
     if (!buf || len == 0) return 0;
     uint32_t n = 0;
     const uint64_t if_save = dbg64_irq_save64();
@@ -5405,6 +5445,13 @@ static void sh64_stop64(TerminalState* ts, int code) {
         dbg64_dec((uint64_t)(code < 0 ? 0 : code));
         dbg64_nl();
         dbg64_line_end64();
+        if (g_sh_fd0_bytes64 > 0) {                   // ★ 第四十批：fd0 stdin 前端的会话总量证（有界一行；先打再收尾）
+            dbg64_line_begin64();
+            dbg64_str("[SH64] stdin fd0 total=");
+            dbg64_dec((uint64_t)g_sh_fd0_bytes64);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
         if (proc64_find64(g_sh_pid64)) {
             (void)proc64_kill64(g_sh_pid64, 9);
             proc64_destroy64(g_sh_pid64);
@@ -5431,6 +5478,8 @@ static void sh64_stop64(TerminalState* ts, int code) {
     g_sh_pend_w64 = 0;
     g_sh_drop64 = 0;
     g_sh_drop_logged64 = false;
+    g_sh_fd0_bytes64 = 0;
+    g_sh_fd0_logged64 = false;
 }
 
 // term_tick 调：抽干 shell 的输出 -> 本窗口 + 串口；处理请求行；看它是否已退出
@@ -5515,6 +5564,15 @@ static bool cmd_shell(TerminalState* ts, const char* arg1) {
                                         PTE_USER_64 | PTE_WRITE_64 | PTE_NX_64);
         proc64_switch_to_kernel64();
         user64_paging_sync64();
+        // ★ 第四十批（终端前置接口第二刀）：给 shell 进程绑 **fd 0 = /dev/tty**（stdin 的通用前端口：
+        //   fd64 TTY read -> term64_stdin_read64 的 shell 分支读邮箱 in 环）。
+        //   **只绑 fd 0**：fd 3 必须保持未打开 —— shell 的 mb_probe() 靠 read(3,…) 的 -EBADF/-EFAULT 判别邮箱。
+        {
+            const int tfd = fd64_open64("/dev/tty", FD64_O_RDWR);
+            FdTable64* ct = proc64_fdtab_of64(pid);
+            if (tfd >= 0 && ct) (void)fd64_dup_into64(ct, tfd, 0);
+            if (tfd >= 0) (void)fd64_close64(tfd);
+        }
         if (mapped && proc64_start_elf64(pid, SH64_PATH64) == 0) {
             panic64_watchdog_unpause64();
             g_sh_mail64 = (Sh64Mail*)pg;

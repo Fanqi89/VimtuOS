@@ -69,4 +69,14 @@ typedef char sh64_layout_size_ok[(sizeof(struct Sh64Mail) <= 4096) ? 1 : -1];
  *   scratch/shs_line.py abi|rpc 只改这一行（幂等）；改完必须重编 user/shell/build_shell.sh。 */
 #define SH64LS_ABI64 1
 
+/* ★ 第四十批（终端前置接口第二刀）：shell 的 **stdin** 走哪条路 —— 单变量反向对照开关
+ *   1 = 通用 fd 0（/dev/tty；内核把 shell 会话的邮箱 in 环当这个前端的输入队列；串口见证
+ *       `[SH64] stdin fd0 pid=<p> bytes=<n>` 首读一行 + 退出时 `[SH64] stdin fd0 total=<n>`）
+ *   0 = 旧路：直接读邮箱 in 环（mb_in_get / pump_mailbox）
+ *   scratch/shin_line.py fd0|mb 只改这一行（幂等）；改完必须重编 user/shell/build_shell.sh。
+ *   ★ 与第三十九批开关的关系：rpc 反向态（SH64LS_ABI64=0）下 in 环还要承载 0x02 应答行，
+ *     所以 stdin 外置只在 ABI 态生效 -> 用派生宏 SH64IN_USE_FD0_64（编译期常量，死路被折叠）。 */
+#define SH64IN_FD0_64 1
+#define SH64IN_USE_FD0_64 (SH64IN_FD0_64 && SH64LS_ABI64)
+
 #endif /* VIMTU64_SH64_H */
