@@ -371,6 +371,47 @@ static int bi_mkdir(int argc, char** argv);
 static int bi_rm(int argc, char** argv);
 static int run_external(int argc, char** argv);
 
+/* ★ 第三十九批（终端前置接口第一刀）：ls 的内核侧**自有 ABI 50/51/52** 自助实现
+ *   —— 契约唯一说明：kernel/syscall64.h 的"目录枚举 ABI（50/51/52）"段。
+ *   50 dir_open(path) -> fd(>=3) | -errno；51 dir_read(fd, out, cap) -> 写入字节数 | 0(EOF) | -errno；
+ *   52 dir_close(fd) -> 0 | -errno。记录（缓冲里连续排布，与内核逐字节同构）：
+ *     {u16 name_len; u8 kind; u8 rsvd; u32 size; u32 mtime; char name[name_len + 1]}
+ *     记录长度 = 12 + name_len + 1；kind = 1 普通文件 / 2 目录（0xFFFF/未知一律按文件打，不猜）。
+ *   打印格式与旧路 rpc_line() **逐字节一致**：目录 "  <name>/\n"；文件 "  <name>  <十进制 size> bytes\n"。
+ *   次序：ABI 51 与旧 RPC 同走 fd64_readdir64（同一条枚举次序 / 同一个 FD64_DIR_CACHE=64 上限）。
+ *   ★ 附带修好：`-c` 模式（没有邮箱，g_mb==NULL）以前 ls 会空指针解引用，现在自然能跑。 */
+static int bi_ls_dir64(const char* path) {
+    const long fd = sh_intsys(50, (long)(uintptr_t)path, 0, 0, 0);
+    if (fd < 0) return (int)(-fd);                 /* 打不开 / 不是目录：返回正 errno（与旧路 E <n> 同形） */
+    static char buf[2048];
+    int err = 0;
+    for (;;) {
+        const long n = sh_intsys(51, fd, (long)(uintptr_t)buf, (long)sizeof(buf), 0);
+        if (n < 0) { err = (int)(-n); break; }
+        if (n == 0) break;
+        int o = 0;
+        while (o + 12 <= (int)n) {
+            const int nl = (int)(unsigned char)buf[o] | ((int)(unsigned char)buf[o + 1] << 8);
+            const int kind = (int)(unsigned char)buf[o + 2];
+            const unsigned long sz = (unsigned long)(unsigned char)buf[o + 4] |
+                                     ((unsigned long)(unsigned char)buf[o + 5] << 8) |
+                                     ((unsigned long)(unsigned char)buf[o + 6] << 16) |
+                                     ((unsigned long)(unsigned char)buf[o + 7] << 24);
+            if (o + 12 + nl + 1 > (int)n) break;
+            out_str("  ");
+            out_bytes(buf + o + 12, nl);
+            if (kind == 2) {
+                out_str("/\n");
+            } else {
+                out_str("  "); out_dec((long)sz); out_str(" bytes\n");
+            }
+            o += 12 + nl + 1;
+        }
+    }
+    (void)sh_intsys(52, fd, 0, 0, 0);
+    return err;
+}
+
 static int bi_ls(int argc, char** argv) {
     char path[SH_PATH_MAX];
     if (argc > 2) { out_str("ls: usage: ls [path]\n"); return 2; }
@@ -380,12 +421,19 @@ static int bi_ls(int argc, char** argv) {
         return 2;
     }
     out_str(path); out_str(":\n");
-    g_rpc_err = 0;
-    g_rpc_state = 1;
-    rpc_send_ls(path);                            /* 应答行由 rpc_line 直接打印（见那里的说明） */
-    const int err = rpc_wait(4000);               /* 等应答（期间按键进挂起队列） */
-    g_rpc_state = 0;
-    if (err == 9) { out_str("ls: no reply from the terminal service\n"); return 9; }
+    int err;
+    if (SH64LS_ABI64) {
+        /* ★ 第三十九批：自有 ABI 50/51/52 自助枚举（见 bi_ls_dir64 的说明）。
+         *   常量分支 -> 编译器会把没走的那条路整段删掉（每个构建只有一个路在镜像里）。 */
+        err = bi_ls_dir64(path);
+    } else {
+        g_rpc_err = 0;
+        g_rpc_state = 1;
+        rpc_send_ls(path);                        /* 应答行由 rpc_line 直接打印（见那里的说明） */
+        err = rpc_wait(4000);                     /* 等应答（期间按键进挂起队列） */
+        g_rpc_state = 0;
+        if (err == 9) { out_str("ls: no reply from the terminal service\n"); return 9; }
+    }
     if (err != 0) {
         out_str("ls: cannot list "); out_str(path);
         out_str(" (service err="); out_dec(err); out_str(")\n");

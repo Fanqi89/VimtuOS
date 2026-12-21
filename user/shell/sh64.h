@@ -62,4 +62,11 @@ typedef char sh64_layout_in_ok[(offsetof(struct Sh64Mail, inb) == 32) ? 1 : -1];
 typedef char sh64_layout_out_ok[(offsetof(struct Sh64Mail, outb) == 544) ? 1 : -1];
 typedef char sh64_layout_size_ok[(sizeof(struct Sh64Mail) <= 4096) ? 1 : -1];
 
+/* ★ 第三十九批（终端前置接口第一刀）：ring-3 shell 的 `ls` 走哪条路 —— 单变量反向对照开关
+ *   1 = 自有 ABI 50/51/52（dir_open / dir_read / dir_close）**自助枚举**（出厂；shell 不再向内核
+ *       邮箱发 `LS <path>` 请求，内核侧 kernel/terminal64.cpp 的 sh64_serve64 保留共存期为兜底）
+ *   0 = 旧路：邮箱代列 RPC（0x01 LS -> 内核 fd64 目录原语 -> 0x02 应答行）
+ *   scratch/shs_line.py abi|rpc 只改这一行（幂等）；改完必须重编 user/shell/build_shell.sh。 */
+#define SH64LS_ABI64 1
+
 #endif /* VIMTU64_SH64_H */
