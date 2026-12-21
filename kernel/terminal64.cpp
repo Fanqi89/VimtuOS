@@ -5269,6 +5269,10 @@ static int       g_sh_req_n64 = 0;
 // ★ 第四十批（终端前置接口第二刀）：fd0 stdin 前端的会话计数（首读一行见证 / 退出总量见证）
 static uint32_t  g_sh_fd0_bytes64 = 0;
 static bool      g_sh_fd0_logged64 = false;
+// ★ 第四十一批（终端前置接口第三刀）：fd1 stdout 前端的会话计数（首写一行见证 / 退出总量见证）
+static uint32_t  g_sh_out_bytes64 = 0;
+static bool      g_sh_out_logged64 = false;
+static bool      g_sh_out_dirty64 = false;        // 1 = fd1 有输出待提交脏区（tick 上下文的 sh64_poll64 调 gui64）
 
 // ==================== ★★ v0.11.0：终端前台 ring3 的 stdin 通道 ====================
 // 为什么需要它（这是"终端里跑交互式解释器"的前提）：
@@ -5329,6 +5333,62 @@ extern "C" int term64_stdin_read64(char* buf, uint32_t len) {
     }
     dbg64_irq_restore64(if_save);
     return (int)n;                                        // 0 = 通道在、暂无按键（调用方等）
+}
+
+// ==================== ★ 第四十一批（终端前置接口第三刀）：shell 的 stdout 走通用 fd 1 ====================
+// 以前 shell 的输出只有一条私有路：壳自己把字节写进邮箱 out 环（user/shell/main.c 的 mb_out_bytes），
+//   内核 sh64_poll64 每 tick 抽干 -> 终端窗口 + 串口。
+// 现在 fd 1（/dev/tty；cmd_shell 已把它绑到 shell 进程的 fd 1）也写得通：fd64 的 TTY write 先问这里 ——
+//   是 shell 会话就由内核**直接把字节画进本会话的终端窗口 + 写串口**（与 sh64_poll64 的抽干段同款：
+//   整段 dbg64_line_begin64/end64 + ts_putc + dbg64_putc + gui64_invalidate_window），返回 1 = 已处理；
+//   不是 shell 会话返回 0 -> 调用方走原 console 路。
+// 两条**有界**见证：首写 `[SH64] stdout fd1 pid=<p> bytes=<n>` + 退出 `[SH64] stdout fd1 total=<N>`。
+// ★ 只服务 shell 进程本身（pid == g_sh_pid64）：外部命令子进程（fd 1 未绑，pid 也不同）与另一个终端的
+//   程序一律不受影响；`-c` 模式（不經 cmd_shell）也走不到这里。
+// ★ 壳侧每行输出 = 一次 write(1)：syscall64.cpp 的 trace 对「shell 会话的 write(1)」不再打
+//   `[SYSCALL] insn nr=1`（见 term64_shell_is_current64 的调用点），否则一屏 help 就是 ~100 行 × 106 B。
+static TerminalState* ts_by_inst64(int inst) {
+    for (int i = 0; i < g_count; i++) {
+        if (g_inst_no[i] == inst && ts_slot_live(i)) return ts_of(g_win[i]);
+    }
+    return nullptr;
+}
+extern "C" int term64_shell_out64(const char* buf, uint32_t len) {
+    if (!g_sh_mail64 || g_sh_mail64->magic != SH64_MAGIC64) return 0;
+    if (g_sh_pid64 <= 0 || proc64_current_pid64() != g_sh_pid64) return 0;
+    TerminalState* ts = ts_by_inst64(g_sh_inst64);
+    if (!ts || !buf || len == 0) return 0;
+    // ★ 收口修正（r1）：一次最多吃 512 B —— 与 sh64_poll64 的每 tick 预算同款（IF=0 最长 ~44 ms）。
+    //   壳的单次 out_bytes 最大 2048 B，不分块会把 PIT/看门狗压 ~180 ms。**返回已处理字节数**（部分写；
+    //   壳 out_bytes 的 while 循环会接着写剩下的）。
+    uint32_t cap = len;
+    if (cap > 512u) cap = 512u;
+    dbg64_line_begin64();                            // 整段行原子（与 sh64_poll64 的抽干段同款）
+    for (uint32_t i = 0; i < cap; i++) {
+        ts_putc(ts, (uint32_t)(unsigned char)buf[i]); // 终端窗口（'\b'/'\n'/ANSI 转义由 ts_putc 处理）
+        dbg64_putc(buf[i]);                           // 串口（逐字节，验收按字节比对）
+    }
+    dbg64_line_end64();
+    // ★ 收口修正（r1）：**不在 syscall 上下文调 gui64_invalidate_window** —— 它走 dirty_add，而既有的
+    //   dirty_coalesce64 不可重入（task0 的 render 被 PIT 抢占后再 dirty_add 会各减一次 g_pend_n）。
+    //   这里只打标志，由 tick 上下文的 sh64_poll64 提交（与抽干段同一条路）。
+    g_sh_out_dirty64 = true;
+    g_sh_out_bytes64 += cap;
+    if (!g_sh_out_logged64) {                        // 首写见证（每会话一行，有界）
+        g_sh_out_logged64 = true;
+        dbg64_line_begin64();
+        dbg64_str("[SH64] stdout fd1 pid=");
+        dbg64_dec((uint64_t)(uint32_t)g_sh_pid64);
+        dbg64_str(" bytes=");
+        dbg64_dec((uint64_t)cap);
+        dbg64_nl();
+        dbg64_line_end64();
+    }
+    return (int)cap;
+}
+// 给 syscall64.cpp 的 trace 抑制用（同一判据：当前进程就是 shell 会话进程）
+extern "C" int term64_shell_is_current64(void) {
+    return (g_sh_pid64 > 0 && proc64_current_pid64() == g_sh_pid64) ? 1 : 0;
 }
 
 // 前台 r3 是否还活着（term_tick 每帧问一次；退出即解绑，把键盘还给内核 shell）
@@ -5452,6 +5512,13 @@ static void sh64_stop64(TerminalState* ts, int code) {
             dbg64_nl();
             dbg64_line_end64();
         }
+        if (g_sh_out_bytes64 > 0) {                   // ★ 第四十一批：fd1 stdout 前端的会话总量证（有界一行）
+            dbg64_line_begin64();
+            dbg64_str("[SH64] stdout fd1 total=");
+            dbg64_dec((uint64_t)g_sh_out_bytes64);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
         if (proc64_find64(g_sh_pid64)) {
             (void)proc64_kill64(g_sh_pid64, 9);
             proc64_destroy64(g_sh_pid64);
@@ -5480,6 +5547,9 @@ static void sh64_stop64(TerminalState* ts, int code) {
     g_sh_drop_logged64 = false;
     g_sh_fd0_bytes64 = 0;
     g_sh_fd0_logged64 = false;
+    g_sh_out_bytes64 = 0;
+    g_sh_out_logged64 = false;
+    g_sh_out_dirty64 = false;
 }
 
 // term_tick 调：抽干 shell 的输出 -> 本窗口 + 串口；处理请求行；看它是否已退出
@@ -5491,6 +5561,10 @@ static void sh64_poll64(TerminalState* ts) {
     char out[512];
     int n = 0;
     sh64_drain64();                                          // ★ 每 tick 先把背压 FIFO 里的字节搬进 in 环
+    if (g_sh_out_dirty64) {                                  // ★ 第四十一批：fd1 stdout 前端的脏区在 tick 上下文提交
+        g_sh_out_dirty64 = false;
+        gui64_invalidate_window(ts->win);
+    }
     if (m->magic == SH64_MAGIC64) {
         int guard = 0;
         while (m->out_r != m->out_w && guard++ < 4096) {
@@ -5568,13 +5642,22 @@ static bool cmd_shell(TerminalState* ts, const char* arg1) {
         //   fd64 TTY read -> term64_stdin_read64 的 shell 分支读邮箱 in 环）。
         //   **只绑 fd 0**：fd 3 必须保持未打开 —— shell 的 mb_probe() 靠 read(3,…) 的 -EBADF/-EFAULT 判别邮箱。
         {
+            // ★ 第四十一批（第三刀）：fd 1 也绑 /dev/tty —— stdout 的通用前端口
+            //   （fd64 TTY write -> term64_shell_out64 直接把字节画进本会话终端窗口 + 串口）。
+            //   仍**只绑 0/1**：fd 3 必须保持未打开（壳的 mb_probe() 靠 read(3,…) 判别邮箱）。
             const int tfd = fd64_open64("/dev/tty", FD64_O_RDWR);
             FdTable64* ct = proc64_fdtab_of64(pid);
-            if (tfd >= 0 && ct) (void)fd64_dup_into64(ct, tfd, 0);
+            if (tfd >= 0 && ct) {
+                (void)fd64_dup_into64(ct, tfd, 0);
+                (void)fd64_dup_into64(ct, tfd, 1);
+            }
             if (tfd >= 0) (void)fd64_close64(tfd);
         }
-        if (mapped && proc64_start_elf64(pid, SH64_PATH64) == 0) {
-            panic64_watchdog_unpause64();
+        // ★ 第四十一批收口修正 2（启动竞态）：**先登记会话、再启动进程**（与 cmd_micropython 的
+        //   「先登记前台再启动」同一口径）。实测：proc64_start_elf64 之后 panic64_watchdog_unpause64()
+        //   一开中断，壳就可能被调度、立刻写 banner —— 那时 g_sh_pid64/g_sh_mail64 还没赋值，
+        //   fd 1 前端口回落 console（横幅只进串口不进窗口、不计 total：实测少 120 B = 横幅 112 + 提示符 8）。
+        if (mapped) {
             g_sh_mail64 = (Sh64Mail*)pg;
             g_sh_phys64 = (uint32_t)(uintptr_t)pg;
             g_sh_pid64 = pid;
@@ -5582,14 +5665,25 @@ static bool cmd_shell(TerminalState* ts, const char* arg1) {
             g_sh_col64 = 0;
             g_sh_req_n64 = 0;
             g_sh_line64 = 1;
-            dbg64_line_begin64();
-            dbg64_str("[SH64] launch path=" SH64_PATH64 " size=");
-            dbg64_dec(sz);
-            dbg64_str(" pid=");
-            dbg64_dec((uint64_t)pid);
-            dbg64_nl();
-            dbg64_line_end64();
-            return true;
+            if (proc64_start_elf64(pid, SH64_PATH64) == 0) {
+                panic64_watchdog_unpause64();
+                dbg64_line_begin64();
+                dbg64_str("[SH64] launch path=" SH64_PATH64 " size=");
+                dbg64_dec(sz);
+                dbg64_str(" pid=");
+                dbg64_dec((uint64_t)pid);
+                dbg64_nl();
+                dbg64_line_end64();
+                return true;
+            }
+            // 启动失败：回滚登记（下面统一走 fail：destroy + `[SH64] launch FAILED`）
+            g_sh_mail64 = nullptr;
+            g_sh_phys64 = 0;
+            g_sh_pid64 = 0;
+            g_sh_inst64 = 0;
+            g_sh_col64 = 0;
+            g_sh_req_n64 = 0;
+            g_sh_line64 = 1;
         }
     }
     panic64_watchdog_unpause64();

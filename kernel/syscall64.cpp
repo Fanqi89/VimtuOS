@@ -173,6 +173,7 @@ static int sc64_sock_handle_of_fd(uint64_t fd);
 // 判空失败就按"这个功能不存在"处理（-ENOSYS 或退回共享实现），绝不假装成功。
 int  proc64_isolate64()                      __attribute__((weak));
 int  proc64_current_pid64()                  __attribute__((weak));
+extern "C" int term64_shell_is_current64(void) __attribute__((weak));   // ★ 第四十一批：shell 会话 stdout 前端口（trace 抑制用）
 int  proc64_current_ppid64()                 __attribute__((weak));
 int  proc64_exe_path64(char*, uint32_t)      __attribute__((weak));
 uint64_t proc64_brk64(uint64_t)              __attribute__((weak));
@@ -4785,7 +4786,12 @@ extern "C" void syscall64_dispatch64(pt_regs64* r) {
             ret = 0;                                       // 不在 ring3：当普通调用返回 0
         } else {
             ret = syscall64_linux64(r);
-            if (!syscall64_trace_skip64(nr) && syscall64_trace_budget64(nr))
+            // ★ 第四十一批（第三刀）：**shell 会话进程的 write(1) 不打 trace** —— 它的 stdout 已走 fd 1 前端口
+            //   （term64_shell_out64 自己逐段写串口；证据 = 有界见证 `[SH64] stdout fd1 pid=/total=`）。壳每行输出
+            //   就是一次 write(1)，逐条打会撑爆串口（一屏 help ~100 行 × 106 B）并把 shell 文本流打碎；
+            //   与 syscall64_trace_skip64 对 1029..1036 心跳号的同一口径。只跳「当前进程就是 shell 会话进程 + 号 1」。
+            const bool sh_out_skip = (nr == 1 && term64_shell_is_current64 && term64_shell_is_current64());
+            if (!sh_out_skip && !syscall64_trace_skip64(nr) && syscall64_trace_budget64(nr))
         syscall64_log_insn64(nr, a1, a2, a3, ret);
         }
         // ---- 出口前自检：sysret 只能回"用户窗口内的地址 + CS=0x2B/SS=0x23" ----

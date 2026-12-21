@@ -781,6 +781,8 @@ static Pipe64* fd64_pipe_alloc64() {
 extern "C" void task_sleep_ms64(uint32_t ms) __attribute__((weak));
 // ★★ v0.11.0：终端前台 ring3 的 stdin 环（kernel/terminal64.cpp 提供；安装介质内核没有 -> 0）
 extern "C" int term64_stdin_read64(char* buf, uint32_t len) __attribute__((weak));
+// ★ 第四十一批（终端前置接口第三刀）：shell 会话的 stdout 前端口（kernel/terminal64.cpp 提供；安装介质内核没有 -> 0）
+extern "C" int term64_shell_out64(const char* buf, uint32_t len) __attribute__((weak));
 int proc64_current_pid64() __attribute__((weak));      // 等待打点里的 pid（proc64.h 里是 C++ 链接名）
 static void fd64_pipe_wait_log64(int fd, const char* why, uint64_t ticks, const Pipe64* p) {
     int pid = 0;
@@ -1053,6 +1055,13 @@ int fd64_write64(int fd, const void* buf, int len) {
         return fd64_pipe_write64(of->pipe, fd, nonblock, buf, len);
     }
     if (of->kind == FD64_KIND_TTY) {                          // ★ A4-2a：控制台 tty = 串口 + 屏幕
+        // ★ 第四十一批（第三刀）：shell 会话进程的 stdout 走前端口 —— 直接画进本会话的终端窗口 + 串口
+        //   （term64_shell_out64 判 pid == g_sh_pid64 且会话在；不是 shell 会话返回 0 -> 走下面原路）。
+        if (term64_shell_out64) {                          // 返回已处理字节数（<=512 部分写，壳的循环续写）
+            const int n64 = term64_shell_out64((const char*)buf,
+                                               (uint32_t)(len > 0x40000000 ? 0x40000000 : len));
+            if (n64 > 0) return n64;
+        }
         if (syscall64_console_write64) syscall64_console_write64((const char*)buf, len);
         else for (int i = 0; i < len; i++) dbg64_putc(((const char*)buf)[i]);
         return len;

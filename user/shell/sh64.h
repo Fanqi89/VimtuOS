@@ -79,4 +79,14 @@ typedef char sh64_layout_size_ok[(sizeof(struct Sh64Mail) <= 4096) ? 1 : -1];
 #define SH64IN_FD0_64 1
 #define SH64IN_USE_FD0_64 (SH64IN_FD0_64 && SH64LS_ABI64)
 
+/* ★ 第四十一批（终端前置接口第三刀）：shell 的 **stdout** 走哪条路 —— 单变量反向对照开关
+ *   1 = 通用 fd 1（/dev/tty；内核前端口 term64_shell_out64 直接把字节画进本会话终端窗口 + 串口；
+ *       串口见证 `[SH64] stdout fd1 pid=<p> bytes=<n>` 首写一行 + 退出 `[SH64] stdout fd1 total=<n>`）
+ *   0 = 旧路：壳自己写邮箱 out 环（mb_out_bytes / mb_wait_drain），内核 sh64_poll64 每 tick 抽干
+ *   scratch/shout_line.py fd1|mb 只改这一行（幂等）；改完必须重编 user/shell/build_shell.sh。
+ *   ★ 与 39 批开关的关系：rpc 反向态（SH64LS_ABI64=0）下 out 环还要承载 0x01 LS 请求行（rpc_send_ls 直写
+ *     邮箱），所以 stdout 外置只在 ABI 态生效 -> 派生宏 SH64OUT_USE_FD1_64（编译期常量，死路被折叠）。 */
+#define SH64OUT_FD1_64 1
+#define SH64OUT_USE_FD1_64 (SH64OUT_FD1_64 && SH64LS_ABI64)
+
 #endif /* VIMTU64_SH64_H */

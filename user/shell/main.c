@@ -169,7 +169,9 @@ static void out_bytes(const char* p, int n) {
         }
         return;
     }
-    if (g_nomb) {                                    /* ★ B5：-c 模式没有邮箱 -> 写 fd 1 */
+    /* ★ 第四十一批（终端前置接口第三刀）：出厂 ABI 态下 shell 的正常输出也走 fd 1
+     *   （内核前端口 -> 本会话终端窗口 + 串口）；反向态（SH64OUT_USE_FD1_64=0）仍走邮箱 out 环。 */
+    if (g_nomb || SH64OUT_USE_FD1_64) {              /* ★ B5：-c 模式没有邮箱 -> 写 fd 1 */
         int off = 0;
         while (off < n) {
             const long w = sh_write(1, p + off, (unsigned long)(n - off));
