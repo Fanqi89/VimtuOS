@@ -105,4 +105,17 @@ typedef char sh64_layout_size_ok[(sizeof(struct Sh64Mail) <= 4096) ? 1 : -1];
 /* 会话控制字 pad[0] 的 caps 位（与 kernel/terminal64.cpp 的 SH64_CAP64_STDIN_FIFO 同值；改一处必须同步另一处） */
 #define SH64_CAP_STDIN_FIFO 0x1u
 
+
+/* ★ 第四十三批（终端前置接口第五刀 / 收束刀）：ABI 态下 shell 不再依赖私有邮箱页 —— 单变量反向对照开关
+ *   1 = 无邮箱态：main() 跳过 mb_probe()（不发 read(3) 探针）与 mb_init()（不清页、不写 magic/pad，g_mb 保持空）；
+ *       内核把「shell 会话已登记（g_sh_pid64）但邮箱 magic 从未置位」认作无邮箱态：fd 0 直取会话 FIFO、
+ *       fd 1 输出直通（不再要求 magic==SH64_MAGIC64）；见证 `[SH64] nomail pid=<p>` 首读一行 + 退出
+ *       `[SH64] nomail total=<N>`（有界两行；`[SH64] stdin fd0` / `[SH64] stdin fifo` / `[SH64] stdout fd1` 照旧）
+ *   0 = 旧路：壳 mb_probe() + mb_init()（写 magic；FIFO 直取由 pad[0] caps 位选路，第四十~四十二批原样）
+ *   scratch/shnomail_line.py nomail|mail 只改这一行（幂等）；改完必须重编 user/shell/build_shell.sh。
+ *   ★ 与 39/40/41/42 批开关的关系：无邮箱态只在「ls 走 ABI + stdin fd0 + stdout fd1 + 直取 FIFO」四刀全开时成立
+ *     -> 派生宏 SH64NOMAIL_USE_64（rpc / mb / ring 反向态自动回旧路：该写 magic 的照写、该走 in 环的照走）。 */
+#define SH64NOMAIL_64 1
+#define SH64NOMAIL_USE_64 (SH64NOMAIL_64 && SH64IN_USE_FIFO_64 && SH64OUT_USE_FD1_64)
+
 #endif /* VIMTU64_SH64_H */

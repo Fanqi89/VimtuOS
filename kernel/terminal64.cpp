@@ -5281,6 +5281,9 @@ static bool      g_sh_out_dirty64 = false;        // 1 = fd1 有输出待提交�
 // ★ 第四十二批（终端前置接口第四刀）：stdin 直取会话 FIFO 的会话计数（首读一行见证 / 退出总量见证）
 static uint32_t  g_sh_dir_bytes64 = 0;
 static bool      g_sh_dir_logged64 = false;
+// ★ 第四十三批（终端前置接口第五刀）：无邮箱态（shell 未写 magic）的会话计数（首读一行见证 / 退出总量见证）
+static uint32_t  g_sh_nomail_bytes64 = 0;
+static bool      g_sh_nomail_logged64 = false;
 
 // 内核 -> shell 的会话按键/应答 FIFO（★ 环流控修正 + 第四十二批直取模式）：in 环只有 512 B，而一次 `LS` 请求的应答
 //   （16 条 "D/F ..." 行）可能 ~1KB —— 原来环满就**静默丢**，shell 会缺行/等超时。现在：
@@ -5317,10 +5320,13 @@ extern "C" int term64_stdin_read64(char* buf, uint32_t len) {
     //   ★ 必须按**调用者 pid** 判别（不能只看全局状态）：① 另一终端跑 micropython 时（ts->r3_pid>0）
     //     shell 的 read(0) 仍要读**自己**的 in 环，不能去拿 sinb；② shell 的外部命令子进程继承了 fd 0
     //     （fork 复制 fd 表），它们的 pid != g_sh_pid64 -> 落到下面的 -1（EOF），不偷 shell 的按键。
-    if (g_sh_mail64 && g_sh_mail64->magic == SH64_MAGIC64 && cur_pid >= 0 && cur_pid == g_sh_pid64) {
+    // ★ 第四十三批（终端前置接口第五刀）：**无邮箱态** —— shell 会话已登记（g_sh_pid64）但邮箱 magic 从未置位
+    //   （壳跳过了 mb_probe/mb_init）= 壳不再依赖私有邮箱页：本前端同样直取会话 FIFO（两环零流量）。
+    if (g_sh_mail64 && cur_pid >= 0 && cur_pid == g_sh_pid64) {
         Sh64Mail* m = g_sh_mail64;
         if (!buf || len == 0) return 0;
-        const bool direct = (m->pad[0] & SH64_CAP64_STDIN_FIFO) != 0;   // ★ 第四十二批（第四刀）：本会话 fd0 直取 FIFO
+        const bool has_mail = (m->magic == SH64_MAGIC64);              // 旧态：壳写了 magic（pad caps 位选路）
+        const bool direct = (!has_mail) || ((m->pad[0] & SH64_CAP64_STDIN_FIFO) != 0);   // ★ 第四十二/四十三批：直取 FIFO
         uint32_t n = 0;
         const uint64_t if_save0 = dbg64_irq_save64();
         if (direct) {                                  // ★ 第四十二批（第四刀）：直取内核会话 FIFO（g_sh_pend64）—— in 环零流量
@@ -5338,6 +5344,7 @@ extern "C" int term64_stdin_read64(char* buf, uint32_t len) {
         if (n > 0) {
             g_sh_fd0_bytes64 += n;
             if (direct) g_sh_dir_bytes64 += n;
+            if (!has_mail) g_sh_nomail_bytes64 += n;   // ★ 第四十三批（第五刀）：无邮箱态字节计数
             if (!g_sh_fd0_logged64) {              // 首读见证（每会话一行，有界）
                 g_sh_fd0_logged64 = true;
                 dbg64_line_begin64();
@@ -5355,6 +5362,14 @@ extern "C" int term64_stdin_read64(char* buf, uint32_t len) {
                 dbg64_dec((uint64_t)(uint32_t)g_sh_pid64);
                 dbg64_str(" bytes=");
                 dbg64_dec((uint64_t)n);
+                dbg64_nl();
+                dbg64_line_end64();
+            }
+            if (!has_mail && !g_sh_nomail_logged64) {   // ★ 第四十三批（第五刀）：无邮箱态首读见证（每会话一行，有界）
+                g_sh_nomail_logged64 = true;
+                dbg64_line_begin64();
+                dbg64_str("[SH64] nomail pid=");
+                dbg64_dec((uint64_t)(uint32_t)g_sh_pid64);
                 dbg64_nl();
                 dbg64_line_end64();
             }
@@ -5393,7 +5408,8 @@ static TerminalState* ts_by_inst64(int inst) {
     return nullptr;
 }
 extern "C" int term64_shell_out64(const char* buf, uint32_t len) {
-    if (!g_sh_mail64 || g_sh_mail64->magic != SH64_MAGIC64) return 0;
+    // ★ 第四十三批（第五刀）：无邮箱态（magic 未写）也认 —— 只要 shell 会话已登记且调用者就是 shell 进程本身
+    if (!g_sh_mail64) return 0;
     if (g_sh_pid64 <= 0 || proc64_current_pid64() != g_sh_pid64) return 0;
     TerminalState* ts = ts_by_inst64(g_sh_inst64);
     if (!ts || !buf || len == 0) return 0;
@@ -5550,6 +5566,13 @@ static void sh64_stop64(TerminalState* ts, int code) {
             dbg64_nl();
             dbg64_line_end64();
         }
+        if (g_sh_nomail_bytes64 > 0) {                // ★ 第四十三批（第五刀）：无邮箱态的会话总量证（有界一行）
+            dbg64_line_begin64();
+            dbg64_str("[SH64] nomail total=");
+            dbg64_dec((uint64_t)g_sh_nomail_bytes64);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
         if (g_sh_out_bytes64 > 0) {                   // ★ 第四十一批：fd1 stdout 前端的会话总量证（有界一行）
             dbg64_line_begin64();
             dbg64_str("[SH64] stdout fd1 total=");
@@ -5587,6 +5610,8 @@ static void sh64_stop64(TerminalState* ts, int code) {
     g_sh_fd0_logged64 = false;
     g_sh_dir_bytes64 = 0;
     g_sh_dir_logged64 = false;
+    g_sh_nomail_bytes64 = 0;
+    g_sh_nomail_logged64 = false;
     g_sh_out_bytes64 = 0;
     g_sh_out_logged64 = false;
     g_sh_out_dirty64 = false;

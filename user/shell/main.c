@@ -87,6 +87,7 @@ static int  mb_wait_drain(void);
 static int  mb_out_bytes(const char* p, int n);
 static void rpc_line(const char* s, int n);
 
+#if !SH64NOMAIL_USE_64
 /* 探测邮箱在不在：read(3, 邮箱VA, 1) —— 内核 read 先做 user64_range_ok64（未映射 -> -EFAULT），
  * 再走 fd 层（fd 3 不存在 -> -EBADF）。所以：
  *   -14（EFAULT）= 没映射 = **不是从终端服务启动的**（例如手工 elfrun /bin/shell.bin）
@@ -107,6 +108,7 @@ static void mb_init(void) {
 #endif
     g_mb->magic = SH64_MAGIC;                            /* 最后一笔：宣布"就绪" */
 }
+#endif /* !SH64NOMAIL_USE_64 */
 
 /* 等内核把 out 环抽空：最多 ~3 秒（250Hz tick -> 750 tick） */
 static int mb_wait_drain(void) {
@@ -141,6 +143,9 @@ static int mb_out_bytes(const char* p, int n) {
 /* in 环读一字节：-1 = 暂时没有 */
 static int mb_in_get(void) {
     volatile struct Sh64Mail* m = g_mb;
+#if SH64NOMAIL_USE_64
+    if (!m) return -1;                                   /* ★ 第四十三批（第五刀）：无邮箱态 g_mb 为空 -> 如实「没有」 */
+#endif
     if (m->in_r == m->in_w) return -1;
     const int c = (unsigned char)m->inb[m->in_r];
     m->in_r = (m->in_r + 1u) % SH64_IN_CAP;
@@ -1186,6 +1191,7 @@ int main(int argc, char** argv) {
         const int rc = exec_script(argv[2]);
         sh_exit_group(rc);                                  /* 不返回 */
     }
+#if !SH64NOMAIL_USE_64
     if (!mb_probe()) {
         static const char MSG[] =
             "[sh64] no terminal mailbox at 0x100060000: this shell must be started by the\n"
@@ -1194,6 +1200,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     mb_init();
+#else
+    /* ★ 第四十三批（终端前置接口第五刀）：无邮箱态 —— 不发 fd 3 探针、不写 magic/pad（g_mb 保持为空；
+     *   内核按「会话已登记、magic 未写」认无邮箱态：fd 0 直取会话 FIFO、fd 1 输出直通）。 */
+#endif
     out_str("VimtuOS ring3 shell (sh64) - /bin/shell.bin, built-ins only, no fork for these\n");
     out_str("type 'help' for the command list\n");
     for (;;) {
