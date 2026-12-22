@@ -53,7 +53,7 @@ struct Sh64Mail {
     volatile uint32_t in_r;       /* +8    shell 读 */
     volatile uint32_t out_w;      /* +12   shell 写 */
     volatile uint32_t out_r;      /* +16   内核读 */
-    volatile uint32_t pad[3];     /* +20..+31 保留（结构体布局固定，别改顺序） */
+    volatile uint32_t pad[3];     /* +20..+31 保留（结构体布局固定，别改顺序）；pad[0] = 会话 caps 字（第四十二批：bit0 = SH64_CAP_STDIN_FIFO） */
     char inb[SH64_IN_CAP];        /* +32   in 环 */
     char outb[SH64_OUT_CAP];      /* +544  out 环 */
 };
@@ -88,5 +88,21 @@ typedef char sh64_layout_size_ok[(sizeof(struct Sh64Mail) <= 4096) ? 1 : -1];
  *     邮箱），所以 stdout 外置只在 ABI 态生效 -> 派生宏 SH64OUT_USE_FD1_64（编译期常量，死路被折叠）。 */
 #define SH64OUT_FD1_64 1
 #define SH64OUT_USE_FD1_64 (SH64OUT_FD1_64 && SH64LS_ABI64)
+
+
+/* ★ 第四十二批（终端前置接口第四刀）：shell 的 stdin 字节直取内核会话 FIFO —— 单变量反向对照开关
+ *   1 = 在 mb_init() 里把会话控制字 Sh64Mail.pad[0] 的 caps 位 SH64_CAP_STDIN_FIFO 置位，告诉内核：
+ *       「我的 fd0 stdin 直取 2048 B 内核会话 FIFO（g_sh_pend64）—— 别再把 FIFO 搬进 512 B 私有 in 环」；
+ *       内核 term64_stdin_read64 的 shell 分支按同一位选路（读 FIFO），sh64_drain64 见位即返回（in 环零流量）；
+ *       串口见证 `[SH64] stdin fifo pid=<p> bytes=<n>` 首读一行 + 退出 `[SH64] stdin fifo total=<N>`
+ *   0 = 旧路：内核 sh64_drain64 每 tick 把 FIFO 搬进 in 环，fd0 read 从 in 环取（`[SH64] stdin fd0` 见证）
+ *   scratch/shfifo_line.py fifo|ring 只改这一行（幂等）；改完必须重编 user/shell/build_shell.sh。
+ *   ★ 与 39/40 批开关的关系：只有 fd0 前端口真的启用（ABI 态 + SH64IN_FD0_64）时直取才有意义 ->
+ *     派生宏 SH64IN_USE_FIFO_64（rpc / mb 反向态自动回旧路：in 环照旧承载 0x02 应答行与按键）。 */
+#define SH64IN_FIFO_64 1
+#define SH64IN_USE_FIFO_64 (SH64IN_FIFO_64 && SH64IN_USE_FD0_64)
+
+/* 会话控制字 pad[0] 的 caps 位（与 kernel/terminal64.cpp 的 SH64_CAP64_STDIN_FIFO 同值；改一处必须同步另一处） */
+#define SH64_CAP_STDIN_FIFO 0x1u
 
 #endif /* VIMTU64_SH64_H */

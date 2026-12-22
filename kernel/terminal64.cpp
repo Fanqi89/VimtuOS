@@ -5254,6 +5254,11 @@ static_assert(offsetof(Sh64Mail, inb) == 32 && offsetof(Sh64Mail, outb) == 544,
 //   内核侧不许再释放一次（见 sh64_stop64 与 cmd_shell 的 mapped 分支）。
 static const uint64_t SH64_MAIL_VA64 = 0x0000000100060000ULL;    // 4GiB + 384KiB（用户窗口内的空闲缝）
 static const uint32_t SH64_MAGIC64   = 0x53483634u;              // 'SH64'
+// ★ 第四十二批（终端前置接口第四刀）：会话控制字 Sh64Mail.pad[0]（保留字，结构体布局不变）的 caps 位 ——
+//   shell 置位 = 「我的 fd0 stdin 直取内核 2048 B 会话 FIFO（g_sh_pend64）：别再把 FIFO 搬进 512 B 私有 in 环」。
+//   读侧 term64_stdin_read64 的 shell 分支按同一位选路；sh64_drain64 在同一位下直接 return（in 环零流量）。
+//   与 user/shell/sh64.h 的 SH64_CAP_STDIN_FIFO 同值（改一处必须同步另一处）。
+static const uint32_t SH64_CAP64_STDIN_FIFO = 0x1u;   // pad[0] bit0
 #define SH64_PATH64 "/bin/shell.bin"        // 宏：打点字符串要能字面拼接
 static const char SH64_REQ64 = 0x01;        // shell -> 内核：服务请求行首
 static const char SH64_RSP64 = 0x02;        // 内核 -> shell：服务应答行首
@@ -5273,6 +5278,21 @@ static bool      g_sh_fd0_logged64 = false;
 static uint32_t  g_sh_out_bytes64 = 0;
 static bool      g_sh_out_logged64 = false;
 static bool      g_sh_out_dirty64 = false;        // 1 = fd1 有输出待提交脏区（tick 上下文的 sh64_poll64 调 gui64）
+// ★ 第四十二批（终端前置接口第四刀）：stdin 直取会话 FIFO 的会话计数（首读一行见证 / 退出总量见证）
+static uint32_t  g_sh_dir_bytes64 = 0;
+static bool      g_sh_dir_logged64 = false;
+
+// 内核 -> shell 的会话按键/应答 FIFO（★ 环流控修正 + 第四十二批直取模式）：in 环只有 512 B，而一次 `LS` 请求的应答
+//   （16 条 "D/F ..." 行）可能 ~1KB —— 原来环满就**静默丢**，shell 会缺行/等超时。现在：
+//   字节先进 g_sh_pend64（2048 B，严格 FIFO）；旧路每个 tick + 每次入环时尽量搬到 in 环（顺序与入队一致，
+//   先排空 FIFO 再搬新字节，绝不插队），只有 FIFO 也满才丢、丢必打点（[SH64] in-ring overflow drop=N），绝不静默；
+//   ★ 第四十二批（第四刀）：shell 置了 pad[0] 的 SH64_CAP64_STDIN_FIFO 位时，fd0 stdin 直接吃这个 FIFO
+//   （sh64_drain64 直接返回 -> ABI 态下 512 B 私有 in 环零流量）。
+static char     g_sh_pend64[2048];
+static uint32_t g_sh_pend_r64 = 0;      // FIFO 读索引
+static uint32_t g_sh_pend_w64 = 0;      // FIFO 写索引（空：r == w）
+static uint32_t g_sh_drop64 = 0;        // 有界丢弃计数（打点用）
+static bool     g_sh_drop_logged64 = false;
 
 // ==================== ★★ v0.11.0：终端前台 ring3 的 stdin 通道 ====================
 // 为什么需要它（这是"终端里跑交互式解释器"的前提）：
@@ -5300,19 +5320,38 @@ extern "C" int term64_stdin_read64(char* buf, uint32_t len) {
     if (g_sh_mail64 && g_sh_mail64->magic == SH64_MAGIC64 && cur_pid >= 0 && cur_pid == g_sh_pid64) {
         Sh64Mail* m = g_sh_mail64;
         if (!buf || len == 0) return 0;
+        const bool direct = (m->pad[0] & SH64_CAP64_STDIN_FIFO) != 0;   // ★ 第四十二批（第四刀）：本会话 fd0 直取 FIFO
         uint32_t n = 0;
         const uint64_t if_save0 = dbg64_irq_save64();
-        while (n < len && m->in_r != m->in_w) {
-            buf[n++] = (char)m->inb[m->in_r];
-            m->in_r = (m->in_r + 1u) % (uint32_t)sizeof(m->inb);
+        if (direct) {                                  // ★ 第四十二批（第四刀）：直取内核会话 FIFO（g_sh_pend64）—— in 环零流量
+            while (n < len && g_sh_pend_r64 != g_sh_pend_w64) {
+                buf[n++] = g_sh_pend64[g_sh_pend_r64];
+                g_sh_pend_r64 = (g_sh_pend_r64 + 1u) % (uint32_t)sizeof(g_sh_pend64);
+            }
+        } else {
+            while (n < len && m->in_r != m->in_w) {
+                buf[n++] = (char)m->inb[m->in_r];
+                m->in_r = (m->in_r + 1u) % (uint32_t)sizeof(m->inb);
+            }
         }
         dbg64_irq_restore64(if_save0);
         if (n > 0) {
             g_sh_fd0_bytes64 += n;
+            if (direct) g_sh_dir_bytes64 += n;
             if (!g_sh_fd0_logged64) {              // 首读见证（每会话一行，有界）
                 g_sh_fd0_logged64 = true;
                 dbg64_line_begin64();
                 dbg64_str("[SH64] stdin fd0 pid=");
+                dbg64_dec((uint64_t)(uint32_t)g_sh_pid64);
+                dbg64_str(" bytes=");
+                dbg64_dec((uint64_t)n);
+                dbg64_nl();
+                dbg64_line_end64();
+            }
+            if (direct && !g_sh_dir_logged64) {    // ★ 第四十二批（第四刀）：直取 FIFO 的首读见证（每会话一行，有界）
+                g_sh_dir_logged64 = true;
+                dbg64_line_begin64();
+                dbg64_str("[SH64] stdin fifo pid=");
                 dbg64_dec((uint64_t)(uint32_t)g_sh_pid64);
                 dbg64_str(" bytes=");
                 dbg64_dec((uint64_t)n);
@@ -5406,16 +5445,6 @@ static bool sh64_owns64(TerminalState* ts) {
     return (g_sh_inst64 != 0 && ts && ts->used && ts->inst == g_sh_inst64 && g_sh_pid64 > 0);
 }
 
-// 内核 -> shell：in 环 + 待发 FIFO（★ 环流控修正）。in 环只有 512 B，而一次 `LS` 请求的应答
-//   （16 条 "D/F ..." 行）可能 ~1KB —— 原来环满就**静默丢**，shell 会缺行/等超时。现在：
-//   字节先进 g_sh_pend64（2048 B，严格 FIFO），每个 tick + 每次入环时尽量搬到 in 环；
-//   in 环的**顺序**与入队顺序一致（先排空 FIFO 再搬新字节，绝不插队）。只有 FIFO 也满才丢，
-//   丢必打点（[SH64] in-ring overflow drop=N），绝不静默。
-static char     g_sh_pend64[2048];
-static uint32_t g_sh_pend_r64 = 0;      // FIFO 读索引
-static uint32_t g_sh_pend_w64 = 0;      // FIFO 写索引（空：r == w）
-static uint32_t g_sh_drop64 = 0;        // 有界丢弃计数（打点用）
-static bool     g_sh_drop_logged64 = false;
 
 static bool sh64_in_space64(const Sh64Mail* m) {
     return ((m->in_w + 1u) % 512u) != m->in_r;
@@ -5443,6 +5472,8 @@ static void sh64_pend_push64(char c) {
 static void sh64_drain64(void) {
     Sh64Mail* m = g_sh_mail64;
     if (!m || m->magic != SH64_MAGIC64) return;
+    // ★ 第四十二批（第四刀）：shell 的 fd0 stdin 直取 FIFO（pad[0] 的 caps 位）-> 不搬 in 环（in 环零流量）
+    if (m->pad[0] & SH64_CAP64_STDIN_FIFO) return;
     while (g_sh_pend_r64 != g_sh_pend_w64 && sh64_in_space64(m)) {
         const uint32_t r = g_sh_pend_r64;
         m->inb[m->in_w] = (uint8_t)g_sh_pend64[r];
@@ -5512,6 +5543,13 @@ static void sh64_stop64(TerminalState* ts, int code) {
             dbg64_nl();
             dbg64_line_end64();
         }
+        if (g_sh_dir_bytes64 > 0) {                   // ★ 第四十二批：stdin 直取 FIFO 的会话总量证（有界一行）
+            dbg64_line_begin64();
+            dbg64_str("[SH64] stdin fifo total=");
+            dbg64_dec((uint64_t)g_sh_dir_bytes64);
+            dbg64_nl();
+            dbg64_line_end64();
+        }
         if (g_sh_out_bytes64 > 0) {                   // ★ 第四十一批：fd1 stdout 前端的会话总量证（有界一行）
             dbg64_line_begin64();
             dbg64_str("[SH64] stdout fd1 total=");
@@ -5547,6 +5585,8 @@ static void sh64_stop64(TerminalState* ts, int code) {
     g_sh_drop_logged64 = false;
     g_sh_fd0_bytes64 = 0;
     g_sh_fd0_logged64 = false;
+    g_sh_dir_bytes64 = 0;
+    g_sh_dir_logged64 = false;
     g_sh_out_bytes64 = 0;
     g_sh_out_logged64 = false;
     g_sh_out_dirty64 = false;
@@ -5624,6 +5664,7 @@ static bool cmd_shell(TerminalState* ts, const char* arg1) {
     if (!pg || (uint64_t)(uintptr_t)pg >= 0x100000000ULL) goto fail;
     {
         Sh64Mail* m = (Sh64Mail*)pg;             // <4GB 恒等直映：内核按物理地址直接读写这一页
+        m->pad[0] = 0;                           // ★ 第四十二批：控制字 caps 清零（等 shell 在 mb_init 里置位）
         m->magic = 0;
         m->in_w = 0;
         m->in_r = 0;

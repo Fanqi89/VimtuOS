@@ -102,6 +102,9 @@ static void mb_init(void) {
     for (unsigned i = 0; i < 4096u; i++) p[i] = 0;       /* 整页清零（内核只保证"物理页已映射"）*/
     g_mb = (struct Sh64Mail*)(uintptr_t)SH64_MAIL_VA64;
     g_mb->in_w = 0; g_mb->in_r = 0; g_mb->out_w = 0; g_mb->out_r = 0;
+#if SH64IN_USE_FIFO_64
+    g_mb->pad[0] = SH64_CAP_STDIN_FIFO;                  /* ★ 第四十二批：fd0 stdin 直取内核会话 FIFO（内核别再搬 in 环） */
+#endif
     g_mb->magic = SH64_MAGIC;                            /* 最后一笔：宣布"就绪" */
 }
 
