@@ -32,6 +32,10 @@
 #include "mem_64.h"      // page_count_*_64 / heap_*_64 / mem_owner_*_64 / MEM_OWNER_COUNT_64
 #include "gui64.h"       // gui64_fps / gui64_cpu_busy_pct / gui64_window_count
 #include "x86_64.h"      // g_ticks64 / g_irq_total64 / PIT_HZ_64
+#include "hwinfo64.h"    // 第四十五批：HwInfo64 / hw_info64()（hw 只读合成）
+#include "display64.h"    // 第四十五批：Disp64Info / display64_info64()（display 只读合成）
+#include "hda64.h"        // 第四十五批：Hda64Info / hda64_info64()（audio 只读合成）
+#include "sysstate64.h"   // 第四十五批：sysstate64_* getter（state 只读合成）
 
 // ==================== 弱引用（安装介质内核不链 proc64.cpp / task64.cpp / gui64.cpp）==========
 // ★ 名字必须与头文件**逐字一致**：这些都是 C++ 名字，差一个参数类型就是另一个符号 ——
@@ -46,6 +50,23 @@ uint32_t task64_proc_cpu_permille64(uint32_t main_task_id)     __attribute__((we
 uint32_t gui64_fps()                                           __attribute__((weak));
 uint8_t  gui64_cpu_busy_pct()                                  __attribute__((weak));
 int      gui64_window_count()                                  __attribute__((weak));
+// ★ 第四十五批：/proc/vimtu/{hw,display,audio,state} 的 4 组数据源弱引用（安装介质不链这些模块 -> 0 -> 如实占位）
+const HwInfo64*    hw_info64()                                    __attribute__((weak));
+const Disp64Info*  display64_info64()                             __attribute__((weak));
+int                display64_refresh_str64(char* out, int cap)    __attribute__((weak));
+const char*        display64_src_name64(int src)                  __attribute__((weak));
+const Hda64Info*   hda64_info64()                                 __attribute__((weak));
+int                hda64_ready64()                                __attribute__((weak));
+int                hda64_get_volume64()                           __attribute__((weak));
+int                hda64_get_mute64()                             __attribute__((weak));
+int                hda64_outputs64()                              __attribute__((weak));
+int                hda64_get_output64()                           __attribute__((weak));
+const char*        hda64_output_name64(int i)                     __attribute__((weak));
+const char*        sysstate64_state_text64()                      __attribute__((weak));
+uint32_t           sysstate64_generation64()                      __attribute__((weak));
+int                sysstate64_module_count64()                    __attribute__((weak));
+int                sysstate64_module_failed_count64()             __attribute__((weak));
+const char*        sysstate64_health_text64()                     __attribute__((weak));
 
 // mem_64.h 的那几个函数在 SRCS_CORE 里（kernel/mem64.cpp），两份内核都真实存在 —— 用强引用，
 // 一旦链接配置错了就在构建期暴露，而不是静默显示 0 字节内存。
@@ -326,6 +347,155 @@ int vimtu_sysinfo64(char* out, unsigned cap) {
     vf_kv_dec(&w, " ticks=", (uint64_t)g_ticks64);
     vf_kv_dec(&w, " irq=", (uint64_t)g_irq_total64);
     vf_kv_dec(&w, " pit=", (uint64_t)PIT_HZ_64);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/hw（第四十五批） ====================
+// 一行：hw magic=1 vendor=<ASCII> brand=<ASCII> cores=<n> hv=<ASCII>
+//        pci=<count> scanned=<n> ide=<n> storage=<n> net=<n> vga=<n> disks=<n>
+// 数据源：hw_info64()（hwinfo64.h:113，纯 POD 指针；结构见 :89-95）—— 无锁、无分配、无日志。
+// 未初始化（magic != HW64_INFO_MAGIC）或没有 hwinfo64（安装介质 / 弱符号缺）-> `hw magic=0\n`。
+int vimtu_hw64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_HW_CAP64) ? VIMTUF64_HW_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "hw");
+    const HwInfo64* hw = hw_info64 ? hw_info64() : nullptr;
+    if (!hw || hw->magic != HW64_INFO_MAGIC) {
+        vf_str(&w, " magic=0\n");
+        return (int)w.i;
+    }
+    vf_str(&w, " magic=1");
+    vf_kv_name(&w, " vendor=", hw->cpu.vendor, 12u);
+    vf_kv_name(&w, " brand=", hw->cpu.brand, 28u);
+    vf_kv_dec(&w, " cores=", (uint64_t)hw->cpu.cores);
+    vf_kv_name(&w, " hv=", hw->cpu.hypervisor, 12u);
+    vf_kv_dec(&w, " pci=", (uint64_t)hw->pci.count);
+    vf_kv_dec(&w, " scanned=", (uint64_t)hw->pci.scanned);
+    vf_kv_dec(&w, " ide=", (uint64_t)hw->pci.ide);
+    vf_kv_dec(&w, " storage=", (uint64_t)hw->pci.storage);
+    vf_kv_dec(&w, " net=", (uint64_t)hw->pci.net);
+    vf_kv_dec(&w, " vga=", (uint64_t)hw->pci.vga);
+    vf_kv_dec(&w, " disks=", (uint64_t)hw->disk_count);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/display（第四十五批） ====================
+// 一行：display w=<n> h=<n> bpp=<n> mode_num=<n> modes=<n> refresh=<hz|unknown> src=<name>
+//        edid=<edid_x10> match=<0|1> init=<0|1> fb=<0|1>
+// 数据源：display64_info64()（display64.h:78，POD 静态 g_info）；refresh 串 = display64_refresh_str64()（:83）；
+//         src 名 = display64_src_name64()（:90）。无 display64（弱符号缺）-> `display ready=0\n`。
+int vimtu_display64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_DISPLAY_CAP64) ? VIMTUF64_DISPLAY_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    const Disp64Info* di = display64_info64 ? display64_info64() : nullptr;
+    if (!di) {
+        vf_str(&w, "display ready=0\n");
+        return (int)w.i;
+    }
+    char hz[16];
+    hz[0] = 0;
+    if (display64_refresh_str64) (void)display64_refresh_str64(hz, (int)sizeof(hz));
+    const char* sn = display64_src_name64 ? display64_src_name64(di->src) : nullptr;
+    if (!sn || !sn[0]) sn = "none";
+    vf_str(&w, "display");
+    vf_kv_dec(&w, " w=", (uint64_t)(di->w > 0 ? di->w : 0));
+    vf_kv_dec(&w, " h=", (uint64_t)(di->h > 0 ? di->h : 0));
+    vf_kv_dec(&w, " bpp=", (uint64_t)(di->bpp > 0 ? di->bpp : 0));
+    vf_kv_dec(&w, " mode_num=", (uint64_t)di->mode_num);
+    vf_kv_dec(&w, " modes=", (uint64_t)(di->mode_count > 0 ? di->mode_count : 0));
+    vf_str(&w, " refresh=");
+    vf_str(&w, hz[0] ? hz : "unknown");
+    vf_kv_name(&w, " src=", sn, 12u);
+    vf_kv_dec(&w, " edid=", (uint64_t)(di->edid_x10 > 0 ? di->edid_x10 : 0));
+    vf_kv_dec(&w, " match=", (uint64_t)(di->edid_match ? 1u : 0u));
+    vf_kv_dec(&w, " init=", (uint64_t)(di->init_done ? 1u : 0u));
+    vf_kv_dec(&w, " fb=", (uint64_t)(di->from_fb ? 1u : 0u));
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/audio（第四十五批） ====================
+// 一行：audio found=1 ready=<0|1> codecs=<n> loc=<bus>:<dev>.<fn> vol=<n> mute=<0|1>
+//        outs=<n> sel=<n> out0=<name> out1=<name> out2=<name> out3=<name> runs=<n> bytes=<n>
+// 数据源：hda64_info64()（hda64.h:77，永远非空、未初始化时 found=0）+ hda64_ready64()（:76）+
+//         hda64_get_volume64()（:94）/ hda64_get_mute64()（:96）/ hda64_outputs64()（:97）/
+//         hda64_get_output64()（:99）/ hda64_output_name64()（:98）—— 全为只读 getter。
+int vimtu_audio64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_AUDIO_CAP64) ? VIMTUF64_AUDIO_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    const Hda64Info* h = hda64_info64 ? hda64_info64() : nullptr;
+    if (!h || !h->found) {
+        vf_str(&w, "audio found=0\n");
+        return (int)w.i;
+    }
+    vf_str(&w, "audio found=1");
+    vf_kv_dec(&w, " ready=", (uint64_t)((hda64_ready64 && hda64_ready64() == 1) ? 1u : 0u));
+    vf_kv_dec(&w, " codecs=", (uint64_t)(h->codecs > 0 ? h->codecs : 0));
+    {
+        char nb[24];
+        vf_str(&w, " loc=");
+        vf_fmt_dec(nb, (uint64_t)h->bus);   vf_str(&w, nb);
+        vf_str(&w, ":");
+        vf_fmt_dec(nb, (uint64_t)h->dev);   vf_str(&w, nb);
+        vf_str(&w, ".");
+        vf_fmt_dec(nb, (uint64_t)h->fn);    vf_str(&w, nb);
+    }
+    const int vol = hda64_get_volume64 ? hda64_get_volume64() : 0;
+    vf_kv_dec(&w, " vol=", (uint64_t)(vol < 0 ? 0 : (vol > 100 ? 100 : vol)));
+    vf_kv_dec(&w, " mute=", (uint64_t)((hda64_get_mute64 && hda64_get_mute64() == 1) ? 1u : 0u));
+    const int outs = hda64_outputs64 ? hda64_outputs64() : 0;
+    const int outs_n = (outs < 0) ? 0 : (outs > HDA64_MAX_OUT ? HDA64_MAX_OUT : outs);
+    vf_kv_dec(&w, " outs=", (uint64_t)outs_n);
+    const int sel = hda64_get_output64 ? hda64_get_output64() : 0;
+    vf_kv_dec(&w, " sel=", (uint64_t)(sel < 0 ? 0 : sel));
+    for (int i = 0; i < outs_n; i++) {
+        char key[8];
+        key[0] = ' '; key[1] = 'o'; key[2] = 'u'; key[3] = 't'; key[4] = (char)('0' + i); key[5] = '='; key[6] = 0;
+        const char* nm = hda64_output_name64 ? hda64_output_name64(i) : nullptr;
+        vf_kv_name(&w, key, nm ? nm : "?", 15u);
+    }
+    vf_kv_dec(&w, " runs=", (uint64_t)h->runs);
+    vf_kv_dec(&w, " bytes=", (uint64_t)h->bytes);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/state（第四十五批） ====================
+// 一行：state=<STATE> gen=<n> modules=<n> failed=<n> health=<UP|DEGRADED|DOWN>
+// 数据源：sysstate64_state_text64()（sysstate64.h:89）/ sysstate64_generation64()（:90）/
+//         sysstate64_module_count64()（:91）/ sysstate64_module_failed_count64()（:92）/
+//         sysstate64_health_text64()（:100）—— 全为只读 getter。
+int vimtu_state64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_STATE_CAP64) ? VIMTUF64_STATE_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    const char* st = sysstate64_state_text64 ? sysstate64_state_text64() : nullptr;
+    if (!st || !st[0]) {
+        vf_str(&w, "state none\n");
+        return (int)w.i;
+    }
+    const char* ht = sysstate64_health_text64 ? sysstate64_health_text64() : nullptr;
+    if (!ht || !ht[0]) ht = "unknown";
+    vf_kv_name(&w, "state=", st, 12u);
+    vf_kv_dec(&w, " gen=", (uint64_t)(sysstate64_generation64 ? sysstate64_generation64() : 0u));
+    {
+        const int mc = sysstate64_module_count64 ? sysstate64_module_count64() : 0;
+        vf_kv_dec(&w, " modules=", (uint64_t)(mc < 0 ? 0 : mc));
+    }
+    {
+        const int mf = sysstate64_module_failed_count64 ? sysstate64_module_failed_count64() : 0;
+        vf_kv_dec(&w, " failed=", (uint64_t)(mf < 0 ? 0 : mf));
+    }
+    vf_kv_name(&w, " health=", ht, 10u);
     vf_str(&w, "\n");
     return (int)w.i;
 }

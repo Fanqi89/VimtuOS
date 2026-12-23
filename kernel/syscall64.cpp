@@ -251,6 +251,7 @@ static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
 #include "fb.h"             // 屏幕输出（fb_draw_text / fb_flip_region）
 #include "font.h"            // ★ v0.12.14：34 text_raster64（font_select / font_raster_text64）
 #include "vimtufiles64.h"    // ★ 第二十二批：/proc/vimtu/{tasks,proc<i>,meminfo,sysinfo} 只读渲染器
+#include "termproc64.h"    // ★ 第四十五批：/proc/vimtu/{hw,display,audio,state} 只读合成面（开关 TERM_PROC64_CHANNEL）
 #include "proc64.h"         // 批次 C：进程/地址空间（fork/execve/wait4/kill/每进程 brk&mmap/FS 基址）
 // ★ 本批：卷切换 ABI（55 vol）—— 盘符/当前卷的唯一真源在 drive64（两个内核都链 -> 强引用，不是 weak）
 #include "drive64.h"
@@ -1184,6 +1185,29 @@ static int64_t lx64_proc_open64(const char* path, int flags) {
         if (vimtu_sysinfo64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
         lx64_proc_fill64(f, t);
     }
+#if TERM_PROC64_CHANNEL
+    // ★ 第四十五批：/proc/vimtu/{hw,display,audio,state} 只读合成面第一刀（零新 ABI 号；开关 kernel/termproc64.h）
+    else if (lx64_proc_streq64(f->name, "vimtu/hw")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_hw64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/display")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_display64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/audio")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_audio64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/state")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_state64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+#endif
     else if (lx64_proc_slot_index64(f->name) >= 0) {
         char t[LX64_PROC_MAX];
         // 空槽：渲染器返回 0 且不写内容 -> 0 字节文件（应用侧据此跳行，不当错误）

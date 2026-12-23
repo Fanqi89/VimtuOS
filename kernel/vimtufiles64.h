@@ -41,6 +41,10 @@
 #define VIMTUF64_SYSINFO_CAP64  128u    // /proc/vimtu/sysinfo 最坏 96 B
 #define VIMTUF64_MEMINFO_CAP64  512u    // /proc/vimtu/meminfo 契约上限 512 B
 #define VIMTUF64_TRUNC_LINE64   8u      // "trunc=1\n"（512 B 预算里固定预留这 8 字节）
+#define VIMTUF64_HW_CAP64       512u    // /proc/vimtu/hw      第四十五批
+#define VIMTUF64_DISPLAY_CAP64  256u    // /proc/vimtu/display 第四十五批
+#define VIMTUF64_AUDIO_CAP64    256u    // /proc/vimtu/audio   第四十五批
+#define VIMTUF64_STATE_CAP64    192u    // /proc/vimtu/state   第四十五批
 
 // ==================== 四个渲染入口 ====================
 // 返回：写入 out 的字节数（>= 0，已含结尾 NUL 之前的全部内容，不含 NUL 本身）；
@@ -63,6 +67,17 @@ int vimtu_meminfo64(char* out, unsigned cap);
 
 // /proc/vimtu/sysinfo：一行整机状态（cpu 百分比 / 帧率 / 窗口数 / tick / 中断数 / PIT 频率）。
 int vimtu_sysinfo64(char* out, unsigned cap);
+
+// ==================== 第四十五批：/proc/vimtu/{hw,display,audio,state}（只读合成面第一刀）====
+// 全部只读、无分配、无 libc、无日志、无副作用；数据源全是既有 POD getter（弱引用，安装介质内核不链这些模块时如实 0/占位）。
+// /proc/vimtu/hw      一行: hw magic=<0|1> [vendor= brand= cores= hv= pci= scanned= ide= storage= net= vga= disks=]
+// /proc/vimtu/display 一行: display [w= h= bpp= mode_num= modes= refresh= src= edid= match= init= fb=] 或 display ready=0
+// /proc/vimtu/audio   一行: audio found=<0|1> [ready= codecs= loc=<b>:<d>.<f> vol= mute= outs= sel= out<0..3>= runs= bytes=]
+// /proc/vimtu/state   一行: state=<STATE> gen= modules= failed= health=<UP|DEGRADED|DOWN>
+int vimtu_hw64(char* out, unsigned cap);
+int vimtu_display64(char* out, unsigned cap);
+int vimtu_audio64(char* out, unsigned cap);
+int vimtu_state64(char* out, unsigned cap);
 
 #ifdef __cplusplus
 }
