@@ -45,6 +45,13 @@
 #define VIMTUF64_DISPLAY_CAP64  256u    // /proc/vimtu/display 第四十五批
 #define VIMTUF64_AUDIO_CAP64    256u    // /proc/vimtu/audio   第四十五批
 #define VIMTUF64_STATE_CAP64    192u    // /proc/vimtu/state   第四十五批
+#define VIMTUF64_SESSION_CAP64  128u    // /proc/vimtu/session 第四十六批
+#define VIMTUF64_UPDATE_CAP64   256u    // /proc/vimtu/update  第四十六批
+#define VIMTUF64_PRELOAD_CAP64  384u    // /proc/vimtu/preload 第四十六批
+#define VIMTUF64_STORE_CAP64    128u    // /proc/vimtu/store   第四十六批
+#define VIMTUF64_USERS_CAP64    192u    // /proc/vimtu/users   第四十六批
+#define VIMTUF64_SYSLOG_CAP64   192u    // /proc/vimtu/syslog  第四十六批
+#define VIMTUF64_DMESG_CAP64    192u    // /proc/vimtu/dmesg   第四十六批
 
 // ==================== 四个渲染入口 ====================
 // 返回：写入 out 的字节数（>= 0，已含结尾 NUL 之前的全部内容，不含 NUL 本身）；
@@ -78,6 +85,23 @@ int vimtu_hw64(char* out, unsigned cap);
 int vimtu_display64(char* out, unsigned cap);
 int vimtu_audio64(char* out, unsigned cap);
 int vimtu_state64(char* out, unsigned cap);
+
+// ==================== 第四十六批：/proc/vimtu/{session,update,preload,store,users,syslog,dmesg}（只读合成面第二刀）====
+// 全部只读、无分配、无 libc、无日志、无副作用；数据源全是既有只读 getter（弱引用，安装介质内核不链这些模块时如实 0/占位）。
+// /proc/vimtu/session 一行: session policy=<VOLATILE|PERSIST> apps=<n> open=<n> resets=<n> last=<name>
+// /proc/vimtu/update  一行: update version=<x.y.z> applied=<ver|(none)> carrier=<vfs|raw|none> slot=<A|B|none> store_gen=<n> pending=/update.pending done=/update.done
+// /proc/vimtu/preload 一行: preload runs=<n> glyphs_new=<n> glyph_cached=<n> cache_cap=<n> lru_cap=<n> cn_unique=<n> icons_cached=<n> ms_glyphs=<n> ms_total=<n> paint_before=<n> paint_after=<n>
+// /proc/vimtu/store   一行: store keys=<n> slot=<A|B|none> carrier=<vfs|raw|none> gen=<n> max=64
+// /proc/vimtu/users   一行: users count=<n> normal=<n> session=<name> euid=<n> gui=<name> last=<name>
+// /proc/vimtu/syslog  一行: syslog lines=<n> ring=64 last=<最新一行>
+// /proc/vimtu/dmesg   一行: dmesg lines=<n> ring=16384 text_max=160 buffered=<n> head=<n> dropped=<n> trunc=<n> init=<0|1>
+int vimtu_session64(char* out, unsigned cap);
+int vimtu_update64(char* out, unsigned cap);
+int vimtu_preload64(char* out, unsigned cap);
+int vimtu_store64(char* out, unsigned cap);
+int vimtu_users64(char* out, unsigned cap);
+int vimtu_syslog64(char* out, unsigned cap);
+int vimtu_dmesg64(char* out, unsigned cap);
 
 #ifdef __cplusplus
 }

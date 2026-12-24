@@ -36,6 +36,12 @@
 #include "display64.h"    // 第四十五批：Disp64Info / display64_info64()（display 只读合成）
 #include "hda64.h"        // 第四十五批：Hda64Info / hda64_info64()（audio 只读合成）
 #include "sysstate64.h"   // 第四十五批：sysstate64_* getter（state 只读合成）
+#include "session64.h"    // 第四十六批：session64_* getter（session 只读合成）
+#include "update64.h"     // 第四十六批：update64_* getter（update 只读合成）
+#include "preload64.h"    // 第四十六批：Preload64Stats / preload64_stats64()（preload 只读合成）
+#include "store64.h"      // 第四十六批：store64_* 只读快照 getter（store/update 只读合成）
+#include "userdb64.h"     // 第四十六批：User64Entry / userdb64_* getter（users 只读合成）
+#include "console64.h"    // 第四十六批：con64_* 只读计数器（dmesg 只读合成）
 
 // ==================== 弱引用（安装介质内核不链 proc64.cpp / task64.cpp / gui64.cpp）==========
 // ★ 名字必须与头文件**逐字一致**：这些都是 C++ 名字，差一个参数类型就是另一个符号 ——
@@ -67,6 +73,38 @@ uint32_t           sysstate64_generation64()                      __attribute__(
 int                sysstate64_module_count64()                    __attribute__((weak));
 int                sysstate64_module_failed_count64()             __attribute__((weak));
 const char*        sysstate64_health_text64()                     __attribute__((weak));
+// ★ 第四十六批：/proc/vimtu/{session,update,preload,store,users,syslog,dmesg} 的数据源弱引用（安装介质不链这些模块 -> 0 -> 如实占位）
+int                 session64_mode64()                                  __attribute__((weak));
+const char*         session64_mode_name64(int mode)                     __attribute__((weak));
+int                 session64_app_count64()                             __attribute__((weak));
+int                 session64_open_count64()                            __attribute__((weak));
+int                 session64_reset_count64()                           __attribute__((weak));
+const char*         session64_last_reset_name64()                       __attribute__((weak));
+const char*         update64_version64()                                __attribute__((weak));
+int                 update64_applied64(char* out, int max)              __attribute__((weak));
+const char*         update64_pending_path64()                           __attribute__((weak));
+const char*         update64_done_path64()                              __attribute__((weak));
+const Preload64Stats* preload64_stats64()                               __attribute__((weak));
+int                 store64_key_count64()                               __attribute__((weak));
+const char*         store64_slot_name64()                               __attribute__((weak));
+const char*         store64_carrier64()                                 __attribute__((weak));
+uint64_t            store64_generation64()                              __attribute__((weak));
+int                 userdb64_count64()                                  __attribute__((weak));
+int                 userdb64_normal_count64()                           __attribute__((weak));
+const char*         userdb64_session_name64()                           __attribute__((weak));
+int                 userdb64_euid64()                                   __attribute__((weak));
+const User64Entry*  userdb64_gui_user64()                               __attribute__((weak));
+const char*         userdb64_last_user64()                              __attribute__((weak));
+int                 sys64_log_count64()                                 __attribute__((weak));
+const char*         sys64_log_line64(int i)                             __attribute__((weak));
+int                 con64_inited64()                                    __attribute__((weak));
+int                 con64_ring_bytes64()                                __attribute__((weak));
+int                 con64_text_max64()                                  __attribute__((weak));
+int                 con64_buffered_lines64()                            __attribute__((weak));
+int                 con64_dropped_lines64()                             __attribute__((weak));
+int                 con64_head_lines64()                                __attribute__((weak));
+int                 con64_trunc_lines64()                               __attribute__((weak));
+int                 con64_dmesg_count64()                               __attribute__((weak));
 
 // mem_64.h 的那几个函数在 SRCS_CORE 里（kernel/mem64.cpp），两份内核都真实存在 —— 用强引用，
 // 一旦链接配置错了就在构建期暴露，而不是静默显示 0 字节内存。
@@ -496,6 +534,275 @@ int vimtu_state64(char* out, unsigned cap) {
         vf_kv_dec(&w, " failed=", (uint64_t)(mf < 0 ? 0 : mf));
     }
     vf_kv_name(&w, " health=", ht, 10u);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/session（第四十六批） ====================
+// 一行：session policy=<VOLATILE|PERSIST> apps=<n> open=<n> resets=<n> last=<name>
+// 数据源：session64_mode64()/session64_mode_name64()/session64_app_count64()/session64_open_count64()/
+//         session64_reset_count64()/session64_last_reset_name64() —— 全为只读 getter（不写盘、不打日志）。
+int vimtu_session64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_SESSION_CAP64) ? VIMTUF64_SESSION_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "session");
+    {
+        const int mode = session64_mode64 ? session64_mode64() : -1;
+        const char* mn = (mode >= 0 && session64_mode_name64) ? session64_mode_name64(mode) : nullptr;
+        if (!mn || !mn[0]) mn = "-";
+        vf_kv_name(&w, " policy=", mn, 10u);
+    }
+    {
+        const int v = session64_app_count64 ? session64_app_count64() : 0;
+        vf_kv_dec(&w, " apps=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = session64_open_count64 ? session64_open_count64() : 0;
+        vf_kv_dec(&w, " open=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = session64_reset_count64 ? session64_reset_count64() : 0;
+        vf_kv_dec(&w, " resets=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const char* v = session64_last_reset_name64 ? session64_last_reset_name64() : nullptr;
+        if (!v || !v[0]) v = "-";
+        vf_kv_name(&w, " last=", v, 16u);
+    }
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/update（第四十六批） ====================
+// 一行：update version=<x.y.z> applied=<ver|(none)> carrier=<vfs|raw|none> slot=<A|B|none>
+//        store_gen=<n> pending=/update.pending done=/update.done
+// 数据源：update64_version64()/update64_applied64()/update64_pending_path64()/update64_done_path64() +
+//         store64_carrier64()/store64_slot_name64()/store64_generation64() —— 全为只读 getter。
+// ★ 有意不调 update64_report64()/update64_pending_exists64()：它们走 VFS read/stat（常态打 not found 日志）。
+int vimtu_update64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_UPDATE_CAP64) ? VIMTUF64_UPDATE_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "update");
+    {
+        const char* v = update64_version64 ? update64_version64() : nullptr;
+        if (!v || !v[0]) v = "unknown";
+        vf_kv_name(&w, " version=", v, 16u);
+    }
+    {
+        char applied[32];
+        applied[0] = 0;
+        int an = -1;
+        if (update64_applied64) an = update64_applied64(applied, (int)sizeof(applied));
+        applied[sizeof(applied) - 1u] = 0;
+        if (an >= 0) {
+            if (!applied[0]) { applied[0] = '-'; applied[1] = 0; }
+            vf_kv_name(&w, " applied=", applied, 24u);
+        } else {
+            vf_str(&w, " applied=(none)");
+        }
+    }
+    {
+        const char* v = store64_carrier64 ? store64_carrier64() : nullptr;
+        if (!v || !v[0]) v = "none";
+        vf_kv_name(&w, " carrier=", v, 8u);
+    }
+    {
+        const char* v = store64_slot_name64 ? store64_slot_name64() : nullptr;
+        if (!v || !v[0]) v = "none";
+        vf_kv_name(&w, " slot=", v, 8u);
+    }
+    vf_kv_dec(&w, " store_gen=", (uint64_t)(store64_generation64 ? store64_generation64() : 0u));
+    {
+        const char* v = update64_pending_path64 ? update64_pending_path64() : nullptr;
+        if (!v || !v[0]) v = "/update.pending";
+        vf_kv_name(&w, " pending=", v, 24u);
+    }
+    {
+        const char* v = update64_done_path64 ? update64_done_path64() : nullptr;
+        if (!v || !v[0]) v = "/update.done";
+        vf_kv_name(&w, " done=", v, 24u);
+    }
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/preload（第四十六批） ====================
+// 一行：preload runs=<n> glyphs_new=<n> glyph_cached=<n> cache_cap=<n> lru_cap=<n> cn_unique=<n>
+//        icons_cached=<n> ms_glyphs=<n> ms_total=<n> paint_before=<n> paint_after=<n>
+// 数据源：preload64_stats64()（纯 POD 指针；无符号缺失 -> `preload ready=0`）。
+// ★ 有意不直接调 preload64_report64()：它逐字符写到 maxlen-1，可能从数字中间截断；这里按字段整段写。
+int vimtu_preload64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_PRELOAD_CAP64) ? VIMTUF64_PRELOAD_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "preload");
+    const Preload64Stats* s = preload64_stats64 ? preload64_stats64() : nullptr;
+    if (!s) {
+        vf_str(&w, " ready=0\n");
+        return (int)w.i;
+    }
+    vf_kv_dec(&w, " runs=", (uint64_t)s->runs);
+    vf_kv_dec(&w, " glyphs_new=", (uint64_t)(s->glyphs_new > 0 ? s->glyphs_new : 0));
+    vf_kv_dec(&w, " glyph_cached=", (uint64_t)(s->glyphs_cached > 0 ? s->glyphs_cached : 0));
+    vf_kv_dec(&w, " cache_cap=", (uint64_t)(s->cache_cap > 0 ? s->cache_cap : 0));
+    vf_kv_dec(&w, " lru_cap=", (uint64_t)(s->lru_cap > 0 ? s->lru_cap : 0));
+    vf_kv_dec(&w, " cn_unique=", (uint64_t)(s->cn_unique > 0 ? s->cn_unique : 0));
+    vf_kv_dec(&w, " icons_cached=", (uint64_t)(s->icons_cached > 0 ? s->icons_cached : 0));
+    vf_kv_dec(&w, " ms_glyphs=", (uint64_t)s->ms_glyphs);
+    vf_kv_dec(&w, " ms_total=", (uint64_t)s->ms_total);
+    vf_kv_dec(&w, " paint_before=", s->paint_before);
+    vf_kv_dec(&w, " paint_after=", s->paint_after);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/store（第四十六批） ====================
+// 一行：store keys=<n> slot=<A|B|none> carrier=<vfs|raw|none> gen=<n> max=64
+// 数据源：store64_key_count64()/store64_slot_name64()/store64_carrier64()/store64_generation64()（纯读 g_tab/g_gen）。
+// ★ 只出汇总（逐键全表最坏 ≈18.6 KB > 512 B，按契约不做）。
+int vimtu_store64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_STORE_CAP64) ? VIMTUF64_STORE_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "store");
+    {
+        const int v = store64_key_count64 ? store64_key_count64() : 0;
+        vf_kv_dec(&w, " keys=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const char* v = store64_slot_name64 ? store64_slot_name64() : nullptr;
+        if (!v || !v[0]) v = "none";
+        vf_kv_name(&w, " slot=", v, 8u);
+    }
+    {
+        const char* v = store64_carrier64 ? store64_carrier64() : nullptr;
+        if (!v || !v[0]) v = "none";
+        vf_kv_name(&w, " carrier=", v, 8u);
+    }
+    vf_kv_dec(&w, " gen=", (uint64_t)(store64_generation64 ? store64_generation64() : 0u));
+    vf_kv_dec(&w, " max=", (uint64_t)STORE64_MAX_KEYS);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/users（第四十六批） ====================
+// 一行：users count=<n> normal=<n> session=<name> euid=<n> gui=<name> last=<name>
+// 数据源：userdb64_count64()/userdb64_normal_count64()/userdb64_session_name64()/userdb64_euid64()/
+//         userdb64_gui_user64()/userdb64_last_user64() —— 全为只读 getter（不列全表；全表最长 ≈4.2 KB）。
+int vimtu_users64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_USERS_CAP64) ? VIMTUF64_USERS_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "users");
+    {
+        const int v = userdb64_count64 ? userdb64_count64() : 0;
+        vf_kv_dec(&w, " count=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = userdb64_normal_count64 ? userdb64_normal_count64() : 0;
+        vf_kv_dec(&w, " normal=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const char* v = userdb64_session_name64 ? userdb64_session_name64() : nullptr;
+        if (!v || !v[0]) v = "-";
+        vf_kv_name(&w, " session=", v, 15u);
+    }
+    {
+        const int euid = userdb64_euid64 ? userdb64_euid64() : -1;
+        if (euid < 0) vf_str(&w, " euid=-1");
+        else vf_kv_dec(&w, " euid=", (uint64_t)euid);
+    }
+    {
+        const User64Entry* gu = userdb64_gui_user64 ? userdb64_gui_user64() : nullptr;
+        const char* v = (gu && gu->name[0]) ? gu->name : "-";
+        vf_kv_name(&w, " gui=", v, 15u);
+    }
+    {
+        const char* v = userdb64_last_user64 ? userdb64_last_user64() : nullptr;
+        if (!v || !v[0]) v = "-";
+        vf_kv_name(&w, " last=", v, 15u);
+    }
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/syslog（第四十六批） ====================
+// 一行：syslog lines=<n> ring=64 last=<最新一行>
+// 数据源：sys64_log_count64() + sys64_log_line64(0)（i=0 最新；纯读 ring，无日志/分配）。
+// ★ 只出摘要 + 最新一行（整环 64×120=7680 B > 512 B）；最新一行按 ASCII 净化（<0x20 或 >=0x7F -> '?'）。
+int vimtu_syslog64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_SYSLOG_CAP64) ? VIMTUF64_SYSLOG_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "syslog");
+    const int n = sys64_log_count64 ? sys64_log_count64() : 0;
+    vf_kv_dec(&w, " lines=", (uint64_t)(n > 0 ? n : 0));
+    vf_kv_dec(&w, " ring=", (uint64_t)SYS64_LOG_RING);
+    char lb[SYS64_LOG_LEN];
+    unsigned m = 0;
+    const char* ln = (n > 0 && sys64_log_line64) ? sys64_log_line64(0) : nullptr;
+    if (ln) {
+        while (ln[m] && m < (unsigned)sizeof(lb) - 1u) {
+            const unsigned char c = (unsigned char)ln[m];
+            lb[m] = (c < 0x20u || c >= 0x7Fu) ? '?' : (char)c;
+            m++;
+        }
+    }
+    lb[m] = 0;
+    vf_str(&w, " last=");
+    vf_str(&w, m ? lb : "-");
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/dmesg（第四十六批） ====================
+// 一行：dmesg lines=<n> ring=16384 text_max=160 buffered=<n> head=<n> dropped=<n> trunc=<n> init=<0|1>
+// 数据源：con64_dmesg_count64()/con64_ring_bytes64()/con64_text_max64()/con64_buffered_lines64()/
+//         con64_head_lines64()/con64_dropped_lines64()/con64_trunc_lines64()/con64_inited64()（纯读计数器）。
+// ★ 只出汇总，不列全量文本（缓冲 16 KiB、单行文本上限 160 B；全量 > 512 B，按契约不做）。
+int vimtu_dmesg64(char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    const unsigned lim = (cap > VIMTUF64_DMESG_CAP64) ? VIMTUF64_DMESG_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "dmesg");
+    {
+        const int v = con64_dmesg_count64 ? con64_dmesg_count64() : 0;
+        vf_kv_dec(&w, " lines=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = con64_ring_bytes64 ? con64_ring_bytes64() : 0;
+        vf_kv_dec(&w, " ring=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = con64_text_max64 ? con64_text_max64() : 0;
+        vf_kv_dec(&w, " text_max=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = con64_buffered_lines64 ? con64_buffered_lines64() : 0;
+        vf_kv_dec(&w, " buffered=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = con64_head_lines64 ? con64_head_lines64() : 0;
+        vf_kv_dec(&w, " head=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = con64_dropped_lines64 ? con64_dropped_lines64() : 0;
+        vf_kv_dec(&w, " dropped=", (uint64_t)(v > 0 ? v : 0));
+    }
+    {
+        const int v = con64_trunc_lines64 ? con64_trunc_lines64() : 0;
+        vf_kv_dec(&w, " trunc=", (uint64_t)(v > 0 ? v : 0));
+    }
+    vf_kv_dec(&w, " init=", (uint64_t)((con64_inited64 && con64_inited64()) ? 1u : 0u));
     vf_str(&w, "\n");
     return (int)w.i;
 }

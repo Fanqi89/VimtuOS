@@ -252,6 +252,7 @@ static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
 #include "font.h"            // ★ v0.12.14：34 text_raster64（font_select / font_raster_text64）
 #include "vimtufiles64.h"    // ★ 第二十二批：/proc/vimtu/{tasks,proc<i>,meminfo,sysinfo} 只读渲染器
 #include "termproc64.h"    // ★ 第四十五批：/proc/vimtu/{hw,display,audio,state} 只读合成面（开关 TERM_PROC64_CHANNEL）
+#include "termproc2.h"    // ★ 第四十六批：/proc/vimtu/{session,update,preload,store,users,syslog,dmesg} 只读合成面第二刀（开关 TERM_PROC64_CHANNEL2）
 #include "proc64.h"         // 批次 C：进程/地址空间（fork/execve/wait4/kill/每进程 brk&mmap/FS 基址）
 // ★ 本批：卷切换 ABI（55 vol）—— 盘符/当前卷的唯一真源在 drive64（两个内核都链 -> 强引用，不是 weak）
 #include "drive64.h"
@@ -1205,6 +1206,44 @@ static int64_t lx64_proc_open64(const char* path, int flags) {
     else if (lx64_proc_streq64(f->name, "vimtu/state")) {
         char t[LX64_PROC_MAX];
         if (vimtu_state64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+#endif
+#if TERM_PROC64_CHANNEL2
+    // ★ 第四十六批：/proc/vimtu/{session,update,preload,store,users,syslog,dmesg} 只读合成面第二刀（零新 ABI 号；开关 kernel/termproc2.h）
+    else if (lx64_proc_streq64(f->name, "vimtu/session")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_session64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/update")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_update64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/preload")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_preload64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/store")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_store64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/users")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_users64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/syslog")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_syslog64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_streq64(f->name, "vimtu/dmesg")) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_dmesg64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
         lx64_proc_fill64(f, t);
     }
 #endif
