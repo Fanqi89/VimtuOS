@@ -105,6 +105,12 @@ int                 con64_dropped_lines64()                             __attrib
 int                 con64_head_lines64()                                __attribute__((weak));
 int                 con64_trunc_lines64()                               __attribute__((weak));
 int                 con64_dmesg_count64()                               __attribute__((weak));
+// ★ 第四十七批：/proc/vimtu/{disp<i>,pci<i>,mod<i>} 的 5 个数据源弱引用（display64_mode_at64 / sysstate64_module_*）
+const Disp64Mode*   display64_mode_at64(int i)                          __attribute__((weak));
+const char*         sysstate64_module_name64(int i)                     __attribute__((weak));
+int                 sysstate64_module_state64(int i)                    __attribute__((weak));
+const char*         sysstate64_module_state_text64(int st)              __attribute__((weak));
+int                 sysstate64_module_health64(int i)                   __attribute__((weak));
 
 // mem_64.h 的那几个函数在 SRCS_CORE 里（kernel/mem64.cpp），两份内核都真实存在 —— 用强引用，
 // 一旦链接配置错了就在构建期暴露，而不是静默显示 0 字节内存。
@@ -803,6 +809,90 @@ int vimtu_dmesg64(char* out, unsigned cap) {
         vf_kv_dec(&w, " trunc=", (uint64_t)(v > 0 ? v : 0));
     }
     vf_kv_dec(&w, " init=", (uint64_t)((con64_inited64 && con64_inited64()) ? 1u : 0u));
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/disp<i>（第四十七批） ====================
+// 第 i 行：disp i=<n> mode=0x<hex> w=<n> h=<n> bpp=<n>
+// 数据源：display64_mode_at64(i)（display64.h:80；越界 / 缺符号 -> nullptr -> 返回 0，调用方写空文件）。
+int vimtu_disp64(int i, char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    if (i < 0) return 0;
+    const Disp64Mode* m = display64_mode_at64 ? display64_mode_at64(i) : nullptr;
+    if (!m) return 0;
+    const unsigned lim = (cap > VIMTUF64_DISP_CAP64) ? VIMTUF64_DISP_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "disp");
+    vf_kv_dec(&w, " i=", (uint64_t)i);
+    vf_kv_hex(&w, " mode=0x", (uint64_t)m->mode);
+    vf_kv_dec(&w, " w=", (uint64_t)m->width);
+    vf_kv_dec(&w, " h=", (uint64_t)m->height);
+    vf_kv_dec(&w, " bpp=", (uint64_t)m->bpp);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/pci<i>（第四十七批） ====================
+// 第 i 行：pci i=<n> bus=<n> dev=<n> fn=<n> vendor=0x<hex> device=0x<hex> class=<n> subclass=<n> rev=<n>
+// 数据源：hw_info64()->pci.devs[i]（hwinfo64.h:58-79；未初始化 magic!=HW64_INFO_MAGIC / 越界 / 缺符号 -> 返回 0）。
+int vimtu_pci64(int i, char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    if (i < 0) return 0;
+    const HwInfo64* hw = hw_info64 ? hw_info64() : nullptr;
+    if (!hw || hw->magic != HW64_INFO_MAGIC) return 0;
+    if ((uint32_t)i >= hw->pci.count || (uint32_t)i >= (uint32_t)HW64_PCI_MAX) return 0;
+    const HwPciDev64* d = &hw->pci.devs[i];
+    const unsigned lim = (cap > VIMTUF64_PCI_CAP64) ? VIMTUF64_PCI_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "pci");
+    vf_kv_dec(&w, " i=", (uint64_t)i);
+    vf_kv_dec(&w, " bus=", (uint64_t)d->bus);
+    vf_kv_dec(&w, " dev=", (uint64_t)d->dev);
+    vf_kv_dec(&w, " fn=", (uint64_t)d->fn);
+    vf_kv_hex(&w, " vendor=0x", (uint64_t)d->vendor);
+    vf_kv_hex(&w, " device=0x", (uint64_t)d->device);
+    vf_kv_dec(&w, " class=", (uint64_t)d->class_code);
+    vf_kv_dec(&w, " subclass=", (uint64_t)d->subclass);
+    vf_kv_dec(&w, " rev=", (uint64_t)d->rev);
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/mod<i>（第四十七批） ====================
+// 第 i 行：mod i=<n> name=<name> state=<STATE> health=<UP|DEGRADED|unknown|DOWN>
+// 数据源：sysstate64_module_count64() / name64(i) / state64(i) / state_text64(st) / health64(i)（系统状态模块只读 getter）。
+int vimtu_mod64(int i, char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    if (i < 0) return 0;
+    const int cnt = sysstate64_module_count64 ? sysstate64_module_count64() : 0;
+    if (cnt <= 0 || i >= cnt) return 0;
+    const unsigned lim = (cap > VIMTUF64_MOD_CAP64) ? VIMTUF64_MOD_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "mod");
+    vf_kv_dec(&w, " i=", (uint64_t)i);
+    {
+        const char* nm = sysstate64_module_name64 ? sysstate64_module_name64(i) : nullptr;
+        if (!nm || !nm[0]) nm = "-";
+        vf_kv_name(&w, " name=", nm, 32u);
+    }
+    {
+        const int st = sysstate64_module_state64 ? sysstate64_module_state64(i) : 0;
+        const char* stt = sysstate64_module_state_text64 ? sysstate64_module_state_text64(st) : nullptr;
+        if (!stt || !stt[0]) stt = "?";
+        vf_kv_name(&w, " state=", stt, 10u);
+    }
+    {
+        const int mh = sysstate64_module_health64 ? sysstate64_module_health64(i) : SYS64_MODH_UNKNOWN;
+        const char* ht = (mh == SYS64_MODH_UP) ? "UP"
+                        : (mh == SYS64_MODH_DEGRADED) ? "DEGRADED"
+                        : (mh == SYS64_MODH_UNKNOWN) ? "unknown" : "DOWN";
+        vf_str(&w, " health=");
+        vf_str(&w, ht);
+    }
     vf_str(&w, "\n");
     return (int)w.i;
 }

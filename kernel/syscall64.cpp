@@ -253,6 +253,7 @@ static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
 #include "vimtufiles64.h"    // ★ 第二十二批：/proc/vimtu/{tasks,proc<i>,meminfo,sysinfo} 只读渲染器
 #include "termproc64.h"    // ★ 第四十五批：/proc/vimtu/{hw,display,audio,state} 只读合成面（开关 TERM_PROC64_CHANNEL）
 #include "termproc2.h"    // ★ 第四十六批：/proc/vimtu/{session,update,preload,store,users,syslog,dmesg} 只读合成面第二刀（开关 TERM_PROC64_CHANNEL2）
+#include "termproc3.h"    // ★ 第四十七批：/proc/vimtu/{disp<i>,pci<i>,mod<i>} 只读合成面第三刀（开关 TERM_PROC64_CHANNEL3）
 #include "proc64.h"         // 批次 C：进程/地址空间（fork/execve/wait4/kill/每进程 brk&mmap/FS 基址）
 // ★ 本批：卷切换 ABI（55 vol）—— 盘符/当前卷的唯一真源在 drive64（两个内核都链 -> 强引用，不是 weak）
 #include "drive64.h"
@@ -1076,6 +1077,22 @@ static int lx64_proc_slot_index64(const char* nm) {
     }
     return v;
 }
+// ★ 第四十七批：/proc/vimtu/{disp<i>,pci<i>,mod<i>} 的**前缀 + 十进制下标**匹配（同 proc<slot> 先例）。
+//   返回 0..4095 = 行下标；-1 = 不是这个名字 / 尾巴不是纯数字 / 越界。
+static int lx64_proc_fam_index64(const char* nm, const char* pfx) {
+    if (!nm || !pfx) return -1;
+    int i = 0;
+    for (; pfx[i]; i++) if (nm[i] != pfx[i]) return -1;
+    const char* d = nm + i;
+    if (!d[0]) return -1;
+    int v = 0;
+    for (int k = 0; d[k]; k++) {
+        if (d[k] < '0' || d[k] > '9') return -1;
+        v = v * 10 + (d[k] - '0');
+        if (v > 4095) return -1;
+    }
+    return v;
+}
 static int64_t lx64_proc_open64(const char* path, int flags) {
     if (!lx64_proc_is64(path)) return -9999;                    // 不是 /proc：交回原路径
     if (flags & (0x1 | 0x40 | 0x200 | 0x400)) return -13;       // 只读：O_WRONLY/O_CREAT/O_TRUNC -> EACCES
@@ -1244,6 +1261,24 @@ static int64_t lx64_proc_open64(const char* path, int flags) {
     else if (lx64_proc_streq64(f->name, "vimtu/dmesg")) {
         char t[LX64_PROC_MAX];
         if (vimtu_dmesg64(t, (unsigned)sizeof(t)) < 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+#endif
+#if TERM_PROC64_CHANNEL3
+    // ★ 第四十七批：/proc/vimtu/{disp<i>,pci<i>,mod<i>} 只读合成面第三刀（逐行族一；零新 ABI 号；开关 kernel/termproc3.h）
+    else if (lx64_proc_fam_index64(f->name, "vimtu/disp") >= 0) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_disp64(lx64_proc_fam_index64(f->name, "vimtu/disp"), t, (unsigned)sizeof(t)) <= 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_fam_index64(f->name, "vimtu/pci") >= 0) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_pci64(lx64_proc_fam_index64(f->name, "vimtu/pci"), t, (unsigned)sizeof(t)) <= 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_fam_index64(f->name, "vimtu/mod") >= 0) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_mod64(lx64_proc_fam_index64(f->name, "vimtu/mod"), t, (unsigned)sizeof(t)) <= 0) t[0] = 0;
         lx64_proc_fill64(f, t);
     }
 #endif

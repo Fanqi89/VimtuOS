@@ -52,6 +52,9 @@
 #define VIMTUF64_USERS_CAP64    192u    // /proc/vimtu/users   第四十六批
 #define VIMTUF64_SYSLOG_CAP64   192u    // /proc/vimtu/syslog  第四十六批
 #define VIMTUF64_DMESG_CAP64    192u    // /proc/vimtu/dmesg   第四十六批
+#define VIMTUF64_DISP_CAP64     128u    // /proc/vimtu/disp<i> 第四十七批（逐行）
+#define VIMTUF64_PCI_CAP64      160u    // /proc/vimtu/pci<i>  第四十七批（逐行）
+#define VIMTUF64_MOD_CAP64      128u    // /proc/vimtu/mod<i>  第四十七批（逐行）
 
 // ==================== 四个渲染入口 ====================
 // 返回：写入 out 的字节数（>= 0，已含结尾 NUL 之前的全部内容，不含 NUL 本身）；
@@ -102,6 +105,16 @@ int vimtu_store64(char* out, unsigned cap);
 int vimtu_users64(char* out, unsigned cap);
 int vimtu_syslog64(char* out, unsigned cap);
 int vimtu_dmesg64(char* out, unsigned cap);
+
+// ==================== 第四十七批：/proc/vimtu/{disp<i>,pci<i>,mod<i>}（只读合成面第三刀：逐行族一）====
+// 全部只读、无分配、无 libc、无日志、无副作用；数据源全是既有只读 getter（弱引用，安装介质内核不链这些模块时如实 0/占位）。
+// 逐行族（返回：写入字节数 >= 0；越界 / 无数据返回 0 且不写内容（调用方写空文件）；-1 = 参数非法）：
+// /proc/vimtu/disp<i> 第 i 行: disp i=<n> mode=0x<hex> w=<n> h=<n> bpp=<n>
+// /proc/vimtu/pci<i>  第 i 行: pci i=<n> bus=<n> dev=<n> fn=<n> vendor=0x<hex> device=0x<hex> class=<n> subclass=<n> rev=<n>
+// /proc/vimtu/mod<i>  第 i 行: mod i=<n> name=<name> state=<STATE> health=<UP|DEGRADED|unknown|DOWN>
+int vimtu_disp64(int i, char* out, unsigned cap);
+int vimtu_pci64(int i, char* out, unsigned cap);
+int vimtu_mod64(int i, char* out, unsigned cap);
 
 #ifdef __cplusplus
 }
