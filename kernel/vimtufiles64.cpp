@@ -111,6 +111,8 @@ const char*         sysstate64_module_name64(int i)                     __attrib
 int                 sysstate64_module_state64(int i)                    __attribute__((weak));
 const char*         sysstate64_module_state_text64(int st)              __attribute__((weak));
 int                 sysstate64_module_health64(int i)                   __attribute__((weak));
+// ★ 第四十八批：/proc/vimtu/{syslog<i>,dmesg<i>} 的 1 个新增数据源弱引用（con64_dmesg_text64；sys64_log_count64/line64 与 con64_dmesg_count64 第四十六批已 weak）
+int                 con64_dmesg_text64(int i, char* out, int out_max)    __attribute__((weak));
 
 // mem_64.h 的那几个函数在 SRCS_CORE 里（kernel/mem64.cpp），两份内核都真实存在 —— 用强引用，
 // 一旦链接配置错了就在构建期暴露，而不是静默显示 0 字节内存。
@@ -893,6 +895,66 @@ int vimtu_mod64(int i, char* out, unsigned cap) {
         vf_str(&w, " health=");
         vf_str(&w, ht);
     }
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/syslog<i>（第四十八批） ====================
+// 第 i 行：syslog i=<n> lines=<cnt> text=<第 i 行>（i=0 最新，同 sys64_log_line64(i) 语义）
+// 数据源：sys64_log_count64() / sys64_log_line64(i)（纯读 ring，无日志/分配）；越界 / 无行 -> 返回 0（调用方写空文件）。
+// 正文用 SYS64_LOG_LEN=120 的本地缓冲按字节 ASCII 净化（<0x20 或 >=0x7F -> '?'），不走 vf_kv_name（其 token 缓冲 48 B 装不下 119 字符）。
+int vimtu_syslogline64(int i, char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    if (i < 0) return 0;
+    const int cnt = sys64_log_count64 ? sys64_log_count64() : 0;
+    if (cnt <= 0 || i >= cnt) return 0;
+    const char* ln = sys64_log_line64 ? sys64_log_line64(i) : nullptr;
+    if (!ln) return 0;
+    const unsigned lim = (cap > VIMTUF64_SYSLOGLINE_CAP64) ? VIMTUF64_SYSLOGLINE_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "syslog");
+    vf_kv_dec(&w, " i=", (uint64_t)i);
+    vf_kv_dec(&w, " lines=", (uint64_t)cnt);
+    vf_str(&w, " text=");
+    char lb[SYS64_LOG_LEN];
+    unsigned m = 0;
+    while (ln[m] && m < (unsigned)sizeof(lb) - 1u) {
+        const unsigned char c = (unsigned char)ln[m];
+        lb[m] = (c < 0x20u || c >= 0x7Fu) ? '?' : (char)c;
+        m++;
+    }
+    lb[m] = 0;
+    vf_str(&w, m ? lb : "-");
+    vf_str(&w, "\n");
+    return (int)w.i;
+}
+
+// ==================== /proc/vimtu/dmesg<i>（第四十八批） ====================
+// 第 i 行：dmesg i=<n> text=<第 i 行>（i=0 最旧，同 con64_dmesg_text64(i) 语义；含 [时间戳] 前缀，不含换行）
+// 数据源：con64_dmesg_count64() / con64_dmesg_text64(i, buf, max)（纯读 ring/head，无日志/分配；out_max 至少 24，本地用 CON64_TEXT_MAX+64=224 同终端 cmd_dmesg）；
+// 越界 / 返回 0 -> 返回 0（调用方写空文件）；正文就地 ASCII 净化（<0x20 或 >=0x7F -> '?'）。
+int vimtu_dmesgline64(int i, char* out, unsigned cap) {
+    if (!out || cap < VIMTUF64_MIN_CAP64) return -1;
+    if (i < 0) return 0;
+    const int cnt = con64_dmesg_count64 ? con64_dmesg_count64() : 0;
+    if (cnt <= 0 || i >= cnt) return 0;
+    if (!con64_dmesg_text64) return 0;
+    char lb[CON64_TEXT_MAX + 64];
+    lb[0] = 0;
+    if (con64_dmesg_text64(i, lb, (int)sizeof(lb)) <= 0) return 0;
+    lb[sizeof(lb) - 1] = 0;
+    for (unsigned k = 0; lb[k]; k++) {
+        const unsigned char c = (unsigned char)lb[k];
+        if (c < 0x20u || c >= 0x7Fu) lb[k] = '?';
+    }
+    const unsigned lim = (cap > VIMTUF64_DMESGLINE_CAP64) ? VIMTUF64_DMESGLINE_CAP64 : cap;
+    VfW64 w;
+    vf_reset(&w, out, lim);
+    vf_str(&w, "dmesg");
+    vf_kv_dec(&w, " i=", (uint64_t)i);
+    vf_str(&w, " text=");
+    vf_str(&w, lb[0] ? lb : "-");
     vf_str(&w, "\n");
     return (int)w.i;
 }

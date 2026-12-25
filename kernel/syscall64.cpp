@@ -254,6 +254,7 @@ static inline bool lx64_have_proc64() { return proc64_isolate64 != nullptr; }
 #include "termproc64.h"    // ★ 第四十五批：/proc/vimtu/{hw,display,audio,state} 只读合成面（开关 TERM_PROC64_CHANNEL）
 #include "termproc2.h"    // ★ 第四十六批：/proc/vimtu/{session,update,preload,store,users,syslog,dmesg} 只读合成面第二刀（开关 TERM_PROC64_CHANNEL2）
 #include "termproc3.h"    // ★ 第四十七批：/proc/vimtu/{disp<i>,pci<i>,mod<i>} 只读合成面第三刀（开关 TERM_PROC64_CHANNEL3）
+#include "termproc4.h"    // ★ 第四十八批：/proc/vimtu/{syslog<i>,dmesg<i>} 只读合成面第四刀 / 收束刀（开关 TERM_PROC64_CHANNEL4）
 #include "proc64.h"         // 批次 C：进程/地址空间（fork/execve/wait4/kill/每进程 brk&mmap/FS 基址）
 // ★ 本批：卷切换 ABI（55 vol）—— 盘符/当前卷的唯一真源在 drive64（两个内核都链 -> 强引用，不是 weak）
 #include "drive64.h"
@@ -1279,6 +1280,19 @@ static int64_t lx64_proc_open64(const char* path, int flags) {
     else if (lx64_proc_fam_index64(f->name, "vimtu/mod") >= 0) {
         char t[LX64_PROC_MAX];
         if (vimtu_mod64(lx64_proc_fam_index64(f->name, "vimtu/mod"), t, (unsigned)sizeof(t)) <= 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+#endif
+#if TERM_PROC64_CHANNEL4
+    // ★ 第四十八批：/proc/vimtu/{syslog<i>,dmesg<i>} 只读合成面第四刀 / 收束刀（逐行族二；零新 ABI 号；开关 kernel/termproc4.h）
+    else if (lx64_proc_fam_index64(f->name, "vimtu/syslog") >= 0) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_syslogline64(lx64_proc_fam_index64(f->name, "vimtu/syslog"), t, (unsigned)sizeof(t)) <= 0) t[0] = 0;
+        lx64_proc_fill64(f, t);
+    }
+    else if (lx64_proc_fam_index64(f->name, "vimtu/dmesg") >= 0) {
+        char t[LX64_PROC_MAX];
+        if (vimtu_dmesgline64(lx64_proc_fam_index64(f->name, "vimtu/dmesg"), t, (unsigned)sizeof(t)) <= 0) t[0] = 0;
         lx64_proc_fill64(f, t);
     }
 #endif

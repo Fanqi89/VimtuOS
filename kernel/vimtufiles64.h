@@ -55,6 +55,8 @@
 #define VIMTUF64_DISP_CAP64     128u    // /proc/vimtu/disp<i> 第四十七批（逐行）
 #define VIMTUF64_PCI_CAP64      160u    // /proc/vimtu/pci<i>  第四十七批（逐行）
 #define VIMTUF64_MOD_CAP64      128u    // /proc/vimtu/mod<i>  第四十七批（逐行）
+#define VIMTUF64_SYSLOGLINE_CAP64 192u  // /proc/vimtu/syslog<i> 第四十八批（逐行）
+#define VIMTUF64_DMESGLINE_CAP64  256u  // /proc/vimtu/dmesg<i>  第四十八批（逐行）
 
 // ==================== 四个渲染入口 ====================
 // 返回：写入 out 的字节数（>= 0，已含结尾 NUL 之前的全部内容，不含 NUL 本身）；
@@ -115,6 +117,14 @@ int vimtu_dmesg64(char* out, unsigned cap);
 int vimtu_disp64(int i, char* out, unsigned cap);
 int vimtu_pci64(int i, char* out, unsigned cap);
 int vimtu_mod64(int i, char* out, unsigned cap);
+
+// ==================== 第四十八批：/proc/vimtu/{syslog<i>,dmesg<i>}（只读合成面第四刀 / 收束刀：逐行族二）====
+// 全部只读、无分配、无 libc、无日志、无副作用；数据源全是既有只读 getter（弱引用）。
+// 逐行族（返回：写入字节数 >= 0；越界 / 无数据返回 0 且不写内容（调用方写空文件）；-1 = 参数非法）：
+// /proc/vimtu/syslog<i> 第 i 行: syslog i=<n> lines=<cnt> text=<第 i 行，i=0 最新；ASCII 净化，最长 119 字符>
+// /proc/vimtu/dmesg<i>  第 i 行: dmesg i=<n> text=<第 i 行，i=0 最旧；含 [时间戳] 前缀；ASCII 净化>
+int vimtu_syslogline64(int i, char* out, unsigned cap);
+int vimtu_dmesgline64(int i, char* out, unsigned cap);
 
 #ifdef __cplusplus
 }
