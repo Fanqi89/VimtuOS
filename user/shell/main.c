@@ -395,6 +395,9 @@ static int bi_cat(int argc, char** argv);
 static int bi_stat(int argc, char** argv);
 static int bi_mkdir(int argc, char** argv);
 static int bi_rm(int argc, char** argv);
+#if SH64INFO_64
+static int bi_info(int argc, char** argv);
+#endif
 static int run_external(int argc, char** argv);
 
 /* ★ 第三十九批（终端前置接口第一刀）：ls 的内核侧**自有 ABI 50/51/52** 自助实现
@@ -492,6 +495,84 @@ static int bi_cat(int argc, char** argv) {
     }
     return rc;
 }
+
+#if SH64INFO_64
+/* ★ 第四十九批（terminal64 本体切片 1/4：命令表 · 只读系统信息组外置到 ring-3 shell）：
+ *   把内核终端命令表里 12 条只读信息命令（hw/hwinfo · disp/display · lspci/pci · audio · state ·
+ *   session · update · store · preload · users · syslog · dmesg）在 ring-3 这一侧落地：
+ *   数据源 = 第四十五~四十八批封版的 /proc/vimtu/<name> 只读合成面（Linux open(2)/read(0)/close(3)
+ *   -> lx64_proc_open64 合成层），输出 = 合成文件整行原样（与 `cat /proc/vimtu/<name>` 逐字节一致）；
+ *   零新 ABI、零新表、零写路径。分派用**数据表**（对照内核 terminal64 shell_exec 的 if/else 串）。
+ *   单变量反向对照开关 = sh64.h 的 SH64INFO_64；内核 terminal64 的同名命令表一字未动（共存期兜底）。 */
+struct sh_info_rec { const char* name; const char* path; };
+static const struct sh_info_rec k_sh_info[] = {
+    { "hw",      "/proc/vimtu/hw"      }, { "hwinfo",  "/proc/vimtu/hw"      },
+    { "disp",    "/proc/vimtu/display" }, { "display", "/proc/vimtu/display" },
+    { "audio",   "/proc/vimtu/audio"   }, { "state",   "/proc/vimtu/state"   },
+    { "session", "/proc/vimtu/session" }, { "update",  "/proc/vimtu/update"  },
+    { "store",   "/proc/vimtu/store"   }, { "preload", "/proc/vimtu/preload" },
+    { "users",   "/proc/vimtu/users"   }, { "syslog",  "/proc/vimtu/syslog"  },
+    { "dmesg",   "/proc/vimtu/dmesg"   },
+};
+
+static int sh_info_eq(const char* a, const char* b) {
+    int k = 0;
+    while (a[k] && b[k] && a[k] == b[k]) k++;
+    return (a[k] == 0 && b[k] == 0) ? 1 : 0;
+}
+
+/* 把 /proc/vimtu/<one> 的整行原样打到当前输出汇；返回 0 = 有内容，1 = 打不开 / 空 */
+static int bi_info_one(const char* path) {
+    const int fd = sh_open(path, SH_O_RDONLY);
+    if (fd < 0) { out_str("info: cannot open "); out_str(path); out_str("\n"); return 1; }
+    char buf[512];
+    int got = 0;
+    for (;;) {
+        const long n = sh_read(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        if (n > (long)sizeof buf) break;
+        out_bytes(buf, (int)n);
+        got += (int)n;
+        if (got >= 4096) break;                     /* 单文件 <= 512 B；有界兜底 */
+    }
+    (void)sh_close(fd);
+    if (got == 0) { out_str("info: empty "); out_str(path); out_str("\n"); return 1; }
+    return 0;
+}
+
+static int bi_info(int argc, char** argv) {
+    (void)argc;
+    const char* nm = argv[0];
+    if (sh_info_eq(nm, "lspci") || sh_info_eq(nm, "pci")) {
+        /* 逐行族（第四十七批）：/proc/vimtu/pci<i>，i=0..count-1；越界行返回 0 字节（空槽语义）-> 结束 */
+        static const char PFX[] = "/proc/vimtu/pci";
+        int n = 0;
+        for (int i = 0; i < 32; i++) {
+            char path[32];
+            int o = 0;
+            for (int k = 0; PFX[k]; k++) path[o++] = PFX[k];
+            if (i >= 10) path[o++] = (char)('0' + (i / 10));
+            path[o++] = (char)('0' + (i % 10));
+            path[o] = 0;
+            const int fd = sh_open(path, SH_O_RDONLY);
+            if (fd < 0) break;
+            char buf[256];
+            const long k = sh_read(fd, buf, sizeof buf);
+            (void)sh_close(fd);
+            if (k <= 0) break;
+            if (k > (long)sizeof buf) break;
+            out_bytes(buf, (int)k);
+            n++;
+        }
+        if (n == 0) { out_str("lspci: no pci rows\n"); return 1; }
+        return 0;
+    }
+    for (unsigned i = 0; i < (unsigned)(sizeof k_sh_info / sizeof k_sh_info[0]); i++) {
+        if (sh_info_eq(nm, k_sh_info[i].name)) return bi_info_one(k_sh_info[i].path);
+    }
+    return 2;
+}
+#endif
 
 static int bi_echo(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
@@ -705,7 +786,12 @@ static int bi_run(int argc, char** argv) {
 }
 
 static int is_builtin(const char* name) {
-    static const char* N[] = { "help", "echo", "pwd", "cd", "ls", "cat", "stat", "mkdir", "rm", "run" };
+    static const char* N[] = { "help", "echo", "pwd", "cd", "ls", "cat", "stat", "mkdir", "rm", "run",
+#if SH64INFO_64
+                               "hw", "hwinfo", "disp", "display", "lspci", "pci", "audio", "state",
+                               "session", "update", "store", "preload", "users", "syslog", "dmesg",
+#endif
+    };
     for (unsigned i = 0; i < sizeof N / sizeof N[0]; i++) {
         const char* a = N[i];
         int k = 0;
@@ -727,7 +813,11 @@ static int call_builtin(int which, int argc, char** argv) {
         case 7: return bi_mkdir(argc, argv);
         case 8: return bi_rm(argc, argv);
         case 9: return bi_run(argc, argv);
+#if SH64INFO_64
+        default: return (which >= 10) ? bi_info(argc, argv) : 2;
+#else
         default: return 2;
+#endif
     }
 }
 

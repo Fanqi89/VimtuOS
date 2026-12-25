@@ -118,4 +118,17 @@ typedef char sh64_layout_size_ok[(sizeof(struct Sh64Mail) <= 4096) ? 1 : -1];
 #define SH64NOMAIL_64 1
 #define SH64NOMAIL_USE_64 (SH64NOMAIL_64 && SH64IN_USE_FIFO_64 && SH64OUT_USE_FD1_64)
 
+/* ★ 第四十九批（terminal64 本体切片 1/4：命令表 · 只读系统信息组外置到 ring-3 shell）—— 单变量反向对照开关
+ *   1 = ring-3 shell 内置 12 条只读信息命令（hw/hwinfo · disp/display · lspci/pci · audio · state ·
+ *       session · update · store · preload · users · syslog · dmesg）：数据源 = 第四十五~四十八批封版的
+ *       /proc/vimtu/<name> 只读合成面（Linux open(2)/read(0)/close(3) -> lx64_proc_open64 合成层；零新 ABI、
+ *       零新表、零写路径），输出 = 合成文件整行原样（与 `cat /proc/vimtu/<name>` 逐字节一致）；
+ *       lspci/pci 逐行族走 pci0..pciN（越界行 0 字节 = 结束，同 proc<i> 空槽语义）
+ *   0 = 旧路：这 15 个名字不是 ring-3 shell 内置命令（未知名照旧走 /bin 兜底 ->
+ *       `run: no such program: /<name>` 如实失败）
+ *   scratch/shinfo_line.py on|off 只改这一行（幂等）；改完必须重编 user/shell/build_shell.sh（纯用户态，不必重建内核）。
+ *   ★ 内核 terminal64 的同名命令表一字未动（共存期兜底；既有 29 个测试文件的 `[TERM] cmd …` 判据不动）；
+ *     shell 的 help 文本一字未改（sh64_test 对 help 整段逐字节断言）。 */
+#define SH64INFO_64 1
+
 #endif /* VIMTU64_SH64_H */
