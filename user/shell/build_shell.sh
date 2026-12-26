@@ -39,7 +39,9 @@ UCFLAGS="--target=x86_64-unknown-none-elf -nostdinc -I user/lib \
  -ffreestanding -nostdlib -fno-builtin -fno-stack-protector -fno-pic -fno-pie \
  -mcmodel=large -mno-red-zone \
  -mno-sse -mno-sse2 -mno-mmx -mno-avx -fno-asynchronous-unwind-tables -fno-unwind-tables \
- -ffunction-sections -fdata-sections -std=c11 -O2 -Wall -Wextra"
+ -ffunction-sections -fdata-sections -std=c11 -Os -Wall -Wextra"
+# ★ 第五十批（terminal64 本体切片 2/4）：优化档 -O2 -> -Os —— 64 KiB 装载窗口（USER64_STACK_VA64）硬约束下
+#   main.o 83,872 -> 41,624 B（新增命令表块后 -O2 会把 PT_LOAD 推出窗口）；行为判据不变。
 ASFLAGS="--target=x86_64-unknown-none-elf -nostdinc -ffreestanding -fno-pic -fno-pie \
  -ffunction-sections -fdata-sections -Wall -Wextra"
 
@@ -73,7 +75,11 @@ for src in abi.c main.c; do
 done
 
 # ---- 3) 链接（静态、基址 4GiB、gc-sections）----
-$LD -m elf_x86_64 -static --gc-sections -z noexecstack -T "$LDSCRIPT" \
+# ★ 第五十批：`--strip-all`（去 .symtab/.strtab）—— `-Os` 下 shell.bin 的中点落在 .text/.rodata 的页对齐零填充里，
+#   而 tests/sh64_test.py 的 A4-1 字节证据是"内核里搜不到 shell.bin 中点 64B 探针"（判据一字不改）；
+#   零填充会让那条判据变成"内核里有没有 64 个零字节"（恒假红：内核里 415 处）。strip 后 shell.bin 35,960 -> 33,192 B，
+#   中点落回 .text 非零代码字节，判据恢复有效。ELF64 装载器不读符号表（只按 PT_LOAD 装），行为不变。
+$LD -m elf_x86_64 -static --gc-sections -z noexecstack --strip-all -T "$LDSCRIPT" \
     -o "$OUT/shell.elf" $LIBOBJS $APPOBJS
 cp "$OUT/shell.elf" "$OUT/shell.bin"          # 载荷字节（装进系统卷的 /bin/shell.bin）
 

@@ -30,6 +30,7 @@
 
 #include "abi.h"
 #include "sh64.h"
+#include "../../kernel/termcmd2.h"   /* ★ 第五十批（2/4）：与内核共用的单变量开关（1 = ring-3 接管 + 内核同名分支退役 / 0 = 整批回退） */
 
 /* ==================== 常量 ==================== */
 #define SH_LINE_MAX   128     /* 命令行缓冲（内核把整行按键灌进 in 环，这里只按行收） */
@@ -398,6 +399,9 @@ static int bi_rm(int argc, char** argv);
 #if SH64INFO_64
 static int bi_info(int argc, char** argv);
 #endif
+#if TERM_CMD2_64
+static int bi_text(int argc, char** argv);
+#endif
 static int run_external(int argc, char** argv);
 
 /* ★ 第三十九批（终端前置接口第一刀）：ls 的内核侧**自有 ABI 50/51/52** 自助实现
@@ -495,6 +499,260 @@ static int bi_cat(int argc, char** argv) {
     }
     return rc;
 }
+
+#if TERM_CMD2_64
+/* ★ 第五十批（terminal64 本体切片 2/4：命令表 · 纯用户态文件/文本组）——
+ *   把内核终端命令表里「纯用户态文件/文本组」这一组在 ring-3 shell 落地（9 个名字）：
+ *     ver / uname · about · tree · lang（只读）· chmod · chown / chgrp · umask
+ *   数据面只用既有 ABI（零新 ABI / 零新表 / 零写路径）：
+ *     Linux uname(63) / chmod(90) / chown(92) / umask(95) / stat(4)；
+ *     int 0x80 37 cfg_read(op=1 lang_zh)（只读）；ABI 50/51/52（dir_open/dir_read/dir_close）；sh_ticks()。
+ *   ★ 与内核共用单变量开关 kernel/termcmd2.h 的 TERM_CMD2_64（0 = 整批回退到上一批状态；
+ *     内核侧同名 4 条分支 ver/uname · echo · about · tree 同批退役）。
+ *   ★ 诚实边界：chown/chgrp 只收数字 uid/gid（名字要 userdb 读口 —— 缺口 #5）；非 root（euid=1000）
+ *     调 chown 内核会如实返回 EPERM（与 kernel cmd_chown 同一权限口径）；clear/cls 与 lang 写不在本批
+ *     （ring-3 无清屏口 / 配置写 = 缺口 #6）。 */
+static int sh_t_eq(const char* a, const char* b) {
+    int k = 0;
+    while (a[k] && b[k] && a[k] == b[k]) k++;
+    return (a[k] == 0 && b[k] == 0) ? 1 : 0;
+}
+
+/* Linux uname(63)：6 个 65 字节字段（sysname/nodename/release/version/machine/domain）到 out[390] */
+static int sh_uname(char* out) {
+    for (int i = 0; i < 390; i++) out[i] = 0;
+    const long r = sh_sys(63, (long)(uintptr_t)out, 0, 0, 0, 0);
+    return (r < 0) ? (int)(-r) : 0;
+}
+
+static int bi_ver(int argc, char** argv) {
+    (void)argc; (void)argv;
+    char u[390];
+    const int e = sh_uname(u);
+    if (e != 0) { out_str("ver: uname failed (err="); out_dec(e); out_str(")\n"); return 1; }
+    out_str(u); out_ch(' '); out_str(u + 130); out_ch(' '); out_str(u + 260);
+    out_str(" (VimtuOS 64-bit)\n");
+    out_str("  arch: "); out_str(u + 260);
+    out_str(" long mode, 4-level paging, page size 4096 bytes\n");
+    out_str("  tick: 250 Hz PIT, ticks="); out_dec((long)sh_ticks());
+    out_str(", uptime="); out_dec((long)(sh_ticks() / 250ul)); out_str(" sec\n");
+    return 0;
+}
+
+static int bi_about(int argc, char** argv) {
+    (void)argc; (void)argv;
+    char u[390];
+    const int e = sh_uname(u);
+    if (e != 0) { out_str("about: uname failed (err="); out_dec(e); out_str(")\n"); return 1; }
+    out_str("VimtuOS "); out_str(u + 130); out_str(" (VimtuOS 64-bit) - ring-3 shell about\n");
+    out_str("  - 64-bit x86 kernel, long mode, hand-written GDT/IDT/PIC/PIT/RTC\n");
+    out_str("  - 4-level paging (4KB pages), kernel heap + physical page pool\n");
+    out_str("  - drivers: PS/2 keyboard + mouse, VBE LFB framebuffer, TrueType fonts\n");
+    out_str("  - desktop shell: windows, apps, taskbar, dirty-rect flips\n");
+    out_str("  - files: VimtuFS2 (vfs64) + kernel/fd64.cpp; settings in /store.a|/store.b\n");
+    out_str("  - terminal64 body slice 2/4: this `about` is the ring-3 shell copy\n");
+    return 0;
+}
+
+/* lang（只读）：int 0x80 37 cfg_read(op=1 lang_zh) —— 配置写（lang zh|en / set lang）是缺口 #6，仍在 kernel cmd_lang */
+static int bi_lang(int argc, char** argv) {
+    (void)argc; (void)argv;
+    const long r = sh_intsys(37, 1, 0, 0, 0);
+    if (r < 0) { out_str("lang: cfg_read(lang_zh) failed (err="); out_dec(-r); out_str(")\n"); return 1; }
+    if (r) out_str("lang=zh (gui64_lang_zh=1)\n");
+    else   out_str("lang=en (gui64_lang_zh=0)\n");
+    return 0;
+}
+
+static void sh_tree_indent(int depth) {
+    for (int i = 0; i < depth; i++) out_str("  ");
+}
+
+/* tree：ABI 50/51/52 逐层枚举（记录布局与 bi_ls_dir64 同一份契约）；depth<=4；逐层缓冲用栈局部（256 B 足够） */
+static int sh_tree_walk(const char* path, int depth, int* count) {
+    char dbuf[1024];                 /* 栈局部（深度<=5，栈 252 KiB）：不用 5x1024 静态数组（64 KiB 装载窗口吃紧） */
+    char cpath[SH_PATH_MAX];
+    if (depth > 4) return 0;
+    const long fd = sh_intsys(50, (long)(uintptr_t)path, 0, 0, 0);
+    if (fd < 0) { out_str("tree: cannot open "); out_str(path); out_str("\n"); return 1; }
+    char* buf = dbuf;
+    int rc = 0;
+    for (;;) {
+        const long n = sh_intsys(51, fd, (long)(uintptr_t)buf, (long)sizeof(dbuf), 0);
+        if (n < 0) { rc = (int)(-n); break; }
+        if (n == 0) break;
+        int o = 0;
+        while (o + 12 <= (int)n) {
+            const int nl = (int)(unsigned char)buf[o] | ((int)(unsigned char)buf[o + 1] << 8);
+            const int kind = (int)(unsigned char)buf[o + 2];
+            if (o + 12 + nl + 1 > (int)n) break;
+            if (nl > 0 && nl < 32) {
+                char nm[33];
+                for (int k = 0; k < nl; k++) nm[k] = buf[o + 12 + k];
+                nm[nl] = 0;
+                sh_tree_indent(depth);
+                out_str(nm);
+                if (kind == 2) {
+                    out_str("/\n");
+                    (*count)++;
+                    if (depth < 4) {
+                        int p = 0;
+                        for (int k = 0; path[k] && p < SH_PATH_MAX - 1; k++) cpath[p++] = path[k];
+                        if (!(p == 1 && cpath[0] == '/')) cpath[p++] = '/';
+                        for (int k = 0; nm[k] && p < SH_PATH_MAX - 1; k++) cpath[p++] = nm[k];
+                        cpath[p] = 0;
+                        if (sh_tree_walk(cpath, depth + 1, count) != 0) rc = 1;
+                    }
+                } else {
+                    unsigned long v = (unsigned long)(unsigned char)buf[o + 4] |
+                                      ((unsigned long)(unsigned char)buf[o + 5] << 8) |
+                                      ((unsigned long)(unsigned char)buf[o + 6] << 16) |
+                                      ((unsigned long)(unsigned char)buf[o + 7] << 24);
+                    char t[24], sz[24];
+                    int ti = 0, q = 0;
+                    if (v == 0) t[ti++] = '0';
+                    while (v > 0) { t[ti++] = (char)('0' + (v % 10)); v /= 10; }
+                    while (ti > 0) sz[q++] = t[--ti];
+                    sz[q] = 0;
+                    out_str("  "); out_str(sz); out_str(" bytes\n");
+                    (*count)++;
+                }
+            }
+            o += 12 + nl + 1;
+        }
+    }
+    (void)sh_intsys(52, fd, 0, 0, 0);
+    return rc;
+}
+
+static int bi_tree(int argc, char** argv) {
+    char path[SH_PATH_MAX];
+    const char* want = (argc > 1) ? argv[1] : "/";
+    if (path_resolve(want, path, (int)sizeof(path)) != 0) {
+        out_str("tree: bad path: "); out_str(want); out_str("\n"); return 2;
+    }
+    out_str(path); out_str(":\n");
+    int count = 0;
+    const int rc = sh_tree_walk(path, 0, &count);
+    out_str("tree: entries="); out_dec(count); out_ch('\n');
+    return rc;
+}
+
+static int sh_parse_long(const char* s, long* out) {
+    if (!s || !s[0]) return -1;
+    int i = 0, neg = 0;
+    if (s[i] == '-') { neg = 1; i++; }
+    if (!s[i]) return -1;
+    long v = 0;
+    for (; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10 + (long)(s[i] - '0');
+        if (v > 4294967295L) return -1;
+    }
+    *out = neg ? -v : v;
+    return 0;
+}
+
+static int bi_chmod(int argc, char** argv) {
+    char path[SH_PATH_MAX];
+    if (argc != 3) { out_str("chmod: usage: chmod MODE PATH   (MODE octal, e.g. 600 / 644 / 755)\n"); return 2; }
+    int mode = 0, digits = 0;
+    for (int i = 0; argv[1][i] && digits < 4; i++) {
+        if (argv[1][i] < '0' || argv[1][i] > '7') { out_str("chmod: MODE must be octal (0..7 per digit)\n"); return 2; }
+        mode = mode * 8 + (argv[1][i] - '0');
+        digits++;
+    }
+    if (digits == 0) { out_str("chmod: MODE must be octal\n"); return 2; }
+    if (path_resolve(argv[2], path, (int)sizeof(path)) != 0) { out_str("chmod: bad path\n"); return 2; }
+    const long r = sh_sys(90, (long)(uintptr_t)path, (long)mode, 0, 0, 0);
+    if (r < 0) { out_str("chmod: failed "); out_str(path); out_str(" (err="); out_dec(-r); out_str(")\n"); return 1; }
+    out_str("chmod: ok "); out_str(path); out_ch('\n');
+    return 0;
+}
+
+/* chown UID[:GID] PATH / chgrp GID PATH（数字口径；名字要 userdb 读口 —— 缺口 #5）。
+ * 权限口径与 kernel cmd_chown 同：只有 root 能改 -> 非 root 内核如实返回 EPERM（-LX64_EPERM = 1）。 */
+static int bi_chown(int argc, char** argv) {
+    const int is_grp = sh_t_eq(argv[0], "chgrp");
+    char path[SH_PATH_MAX];
+    if (is_grp) {
+        long gid = 0;
+        if (argc != 3) { out_str("chgrp: usage: chgrp GID PATH   (numeric; names need a userdb read ABI)\n"); return 2; }
+        if (sh_parse_long(argv[1], &gid) != 0 || gid < 0) {
+            out_str("chgrp: GID must be numeric (names need a userdb read ABI)\n"); return 2;
+        }
+        if (path_resolve(argv[2], path, (int)sizeof(path)) != 0) { out_str("chgrp: bad path\n"); return 2; }
+        const long r = sh_sys(92, (long)(uintptr_t)path, -1L, gid, 0, 0);
+        if (r < 0) { out_str("chgrp: failed "); out_str(path); out_str(" (err="); out_dec(-r); out_str(")\n"); return 1; }
+        out_str("chgrp: ok gid="); out_dec(gid); out_str(" path="); out_str(path); out_ch('\n');
+        return 0;
+    }
+    if (argc != 3) { out_str("chown: usage: chown UID[:GID] PATH   (numeric; only root can chown)\n"); return 2; }
+    char spec[40];
+    int n = 0;
+    for (int i = 0; argv[1][i] && n < (int)sizeof(spec) - 1; i++) spec[n++] = argv[1][i];
+    spec[n] = 0;
+    char* colon = 0;
+    for (int i = 0; spec[i]; i++) if (spec[i] == ':') { colon = spec + i; *colon = 0; break; }
+    long uid = -1, gid = -1;
+    if (sh_parse_long(spec, &uid) != 0) { out_str("chown: UID must be numeric (names need a userdb read ABI)\n"); return 2; }
+    if (colon) {
+        if (sh_parse_long(colon + 1, &gid) != 0) { out_str("chown: GID must be numeric (names need a userdb read ABI)\n"); return 2; }
+    } else {
+        gid = (uid <= 0) ? 0 : uid;            /* 组缺省 = 该用户的 gid（本系统 gid = uid；与 kernel cmd_chown 同口径） */
+    }
+    if (path_resolve(argv[2], path, (int)sizeof(path)) != 0) { out_str("chown: bad path\n"); return 2; }
+    const long r = sh_sys(92, (long)(uintptr_t)path, uid, gid, 0, 0);
+    if (r < 0) { out_str("chown: failed "); out_str(path); out_str(" (err="); out_dec(-r); out_str(")\n"); return 1; }
+    out_str("chown: ok uid="); out_dec(uid); out_str(" gid="); out_dec(gid); out_str(" path="); out_str(path); out_ch('\n');
+    return 0;
+}
+
+static void sh_out_oct3(unsigned v) {
+    char b[4];
+    b[0] = (char)('0' + ((v >> 6) & 7u));
+    b[1] = (char)('0' + ((v >> 3) & 7u));
+    b[2] = (char)('0' + (v & 7u));
+    b[3] = 0;
+    out_str(b);
+}
+
+/* umask [MASK]：Linux 95（vfs64_umask64，与 kernel cmd_umask 同一份内核状态）。
+ * 无参数读当前值 = umask(0) 拿旧值后立刻还原（Linux umask 语义：设置并返回旧值）。 */
+static int bi_umask(int argc, char** argv) {
+    if (argc == 1) {
+        const long old = sh_sys(95, 0, 0, 0, 0, 0);
+        if (old < 0) { out_str("umask: failed (err="); out_dec(-old); out_str(")\n"); return 1; }
+        (void)sh_sys(95, old, 0, 0, 0, 0);
+        out_str("umask: current = 0"); sh_out_oct3((unsigned)old); out_ch('\n');
+        return 0;
+    }
+    unsigned m = 0;
+    int digits = 0;
+    for (int i = 0; argv[1][i] && digits < 4; i++) {
+        if (argv[1][i] < '0' || argv[1][i] > '7') { out_str("umask: MASK must be octal (0..7 per digit)\n"); return 2; }
+        m = m * 8u + (unsigned)(argv[1][i] - '0');
+        digits++;
+    }
+    if (digits == 0) { out_str("umask: MASK must be octal\n"); return 2; }
+    const long old = sh_sys(95, (long)m, 0, 0, 0, 0);
+    if (old < 0) { out_str("umask: failed (err="); out_dec(-old); out_str(")\n"); return 1; }
+    out_str("umask: 0"); sh_out_oct3((unsigned)old); out_str(" -> 0"); sh_out_oct3(m); out_ch('\n');
+    return 0;
+}
+
+static int bi_text(int argc, char** argv) {
+    const char* nm = argv[0];
+    if (sh_t_eq(nm, "ver") || sh_t_eq(nm, "uname")) return bi_ver(argc, argv);
+    if (sh_t_eq(nm, "about")) return bi_about(argc, argv);
+    if (sh_t_eq(nm, "tree"))  return bi_tree(argc, argv);
+    if (sh_t_eq(nm, "lang"))  return bi_lang(argc, argv);
+    if (sh_t_eq(nm, "chmod")) return bi_chmod(argc, argv);
+    if (sh_t_eq(nm, "chown") || sh_t_eq(nm, "chgrp")) return bi_chown(argc, argv);
+    if (sh_t_eq(nm, "umask")) return bi_umask(argc, argv);
+    return 2;
+}
+#endif
 
 #if SH64INFO_64
 /* ★ 第四十九批（terminal64 本体切片 1/4：命令表 · 只读系统信息组外置到 ring-3 shell）：
@@ -791,6 +1049,9 @@ static int is_builtin(const char* name) {
                                "hw", "hwinfo", "disp", "display", "lspci", "pci", "audio", "state",
                                "session", "update", "store", "preload", "users", "syslog", "dmesg",
 #endif
+#if TERM_CMD2_64
+                               "ver", "uname", "about", "tree", "lang", "chmod", "chown", "chgrp", "umask",
+#endif
     };
     for (unsigned i = 0; i < sizeof N / sizeof N[0]; i++) {
         const char* a = N[i];
@@ -813,11 +1074,17 @@ static int call_builtin(int which, int argc, char** argv) {
         case 7: return bi_mkdir(argc, argv);
         case 8: return bi_rm(argc, argv);
         case 9: return bi_run(argc, argv);
+        default: break;
+    }
+    {
+        int r = 2;
 #if SH64INFO_64
-        default: return (which >= 10) ? bi_info(argc, argv) : 2;
-#else
-        default: return 2;
+        if (which >= 10 && which < 25) r = bi_info(argc, argv);
 #endif
+#if TERM_CMD2_64
+        if (which >= 25 && which < 34) r = bi_text(argc, argv);
+#endif
+        return r;
     }
 }
 

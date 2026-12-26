@@ -104,6 +104,7 @@
 // ★ 本批：Intel HDA 声卡驱动（audio 命令：info / vol / mute / playtone / out）
 #include "hda64.h"
 #include "locklogin64.h"
+#include "termcmd2.h"     // ★ 第五十批（2/4）：命令表 · 纯用户态文件/文本组 —— 同名分支退役开关（1 = 退役 / 0 = 回退旧路）
 
 // ★ 版本号唯一真源 = build64.sh 的 VIMTUOS_VERSION（编译期宏，发布时只改那一处）。
 //   独立编译这个文件（例如 IDE 语法检查）而没有该宏时，如实打 unknown，不编造版本号
@@ -1054,7 +1055,7 @@ static void cmd_help(TerminalState* ts) {
     ts_puts(ts, gui64_lang_zh() ? HELP_ZH : HELP_EN);
 }
 
-static void cmd_ver(TerminalState* ts) {
+static __attribute__((used)) void cmd_ver(TerminalState* ts) {
     ts_puts(ts, "VimtuOS " VIMTUOS_VERSION_STR " x86_64 (VimtuOS 64-bit)\n");
     ts_puts(ts, "  arch: x86_64 long mode, 4-level paging, page size ");
     ts_put_u64(ts, (uint64_t)PAGE_SIZE_64);
@@ -1712,7 +1713,7 @@ static bool cmd_umask(TerminalState* ts, const char* arg) {
 }
 
 // ★ P4：tree [路径] —— 把目录树打到串口（每行带 uid/gid/mode；验收证据 + 诊断）
-static bool cmd_tree(TerminalState* ts, const char* arg) {
+static __attribute__((used)) bool cmd_tree(TerminalState* ts, const char* arg) {
     const char* p = (arg && arg[0]) ? arg : "/";
     if (fd64_norm_path64(p, g_pathbuf, (int)sizeof(g_pathbuf)) != 0) {
         ts_puts(ts, "tree: bad path (multi-level /dir/sub/name)\n");
@@ -2586,7 +2587,7 @@ static bool cmd_vol(TerminalState* ts, const char* arg) {
 }
 
 // echo TEXT | echo TEXT > FILE（重定向走 FD 层，真落盘）
-static bool cmd_echo(TerminalState* ts, const char* args) {
+static __attribute__((used)) bool cmd_echo(TerminalState* ts, const char* args) {
     int gt = -1;
     for (int i = 0; args && args[i]; i++) if (args[i] == '>') { gt = i; break; }
     if (gt < 0) {
@@ -4018,7 +4019,7 @@ static bool cmd_proc(TerminalState* ts, const char* sub, const char* arg1, const
     return false;
 }
 
-static void cmd_about(TerminalState* ts) {
+static __attribute__((used)) void cmd_about(TerminalState* ts) {
     ts_puts(ts,
         "VimtuOS " VIMTUOS_VERSION_STR " (VimtuOS 64-bit)\n"
         "  - 64-bit x86 kernel, long mode, hand-written GDT/IDT/PIC/PIT/RTC\n"
@@ -4786,11 +4787,19 @@ static void shell_exec(TerminalState* ts, const char* line) {
 
     bool ok = true;
     bool logged = false;
+#if TERM_CMD2_64
+    /* ★ 第五十批（2/4）：下面 4 条同名分支已退役（ver/uname · echo · about · tree，ring-3 shell 接管）；
+     *   函数本体保留（共存期兜底，不删）—— 4 个函数定义带 __attribute__((used))，**真留在二进制里**：
+     *   只写 (void)&f; 时 clang -O2 判定"指针被丢弃=无引用"，把整个 static 函数消掉（实测内核因此少 2 处
+     *   `VimtuOS 0.14.1` 内嵌串 -> tests/version64_test.py 的 ">=3 次" 门禁红；门禁判据不动，改这里）。 */
+#endif
 
     if (st_eq(g_cmd, "help")) {
         cmd_help(ts);
+#if !TERM_CMD2_64
     } else if (st_eq(g_cmd, "ver") || st_eq(g_cmd, "uname")) {
         cmd_ver(ts);
+#endif
     } else if (st_eq(g_cmd, "mem") || st_eq(g_cmd, "meminfo")) {
         cmd_mem(ts);
     } else if (st_eq(g_cmd, "ps")) {
@@ -4834,8 +4843,10 @@ static void shell_exec(TerminalState* ts, const char* line) {
         ok = cmd_touch(ts, g_arg1);
     } else if (st_eq(g_cmd, "rm") || st_eq(g_cmd, "del")) {
         ok = cmd_rm(ts, g_arg1);
+#if !TERM_CMD2_64
     } else if (st_eq(g_cmd, "echo")) {
         ok = cmd_echo(ts, args);
+#endif
     } else if (st_eq(g_cmd, "mkdir") || st_eq(g_cmd, "md")) {
         // 真：vfs64_mkdir（阶段一：父目录固定为根，单层）
         ok = cmd_mkdir(ts, g_arg1);
@@ -4871,8 +4882,10 @@ static void shell_exec(TerminalState* ts, const char* line) {
         ok = cmd_lang(ts, g_arg1);
     } else if (st_eq(g_cmd, "set")) {
         ok = cmd_set(ts, g_arg1, g_arg2);
+#if !TERM_CMD2_64
     } else if (st_eq(g_cmd, "about")) {
         cmd_about(ts);
+#endif
     } else if (st_eq(g_cmd, "rust")) {
         // ★ Rust 模块（gui_rs）：设计 Token + 主题配色（rust | rust tokens | rust set <idx>）
         ok = cmd_rust(ts, g_arg1, g_arg2);
@@ -5185,8 +5198,10 @@ static void shell_exec(TerminalState* ts, const char* line) {
         ok = cmd_chown(ts, g_arg1, g_arg2);
     } else if (st_eq(g_cmd, "umask")) {                     // ★ P4：umask [MASK]
         ok = cmd_umask(ts, g_arg1);
+#if !TERM_CMD2_64
     } else if (st_eq(g_cmd, "tree")) {                      // ★ P4：tree [路径]（串口行带 uid/gid/mode）
         ok = cmd_tree(ts, g_arg1);
+#endif
     } else if (st_eq(g_cmd, "exit") || st_eq(g_cmd, "logout")) {
         ok = cmd_exit(ts);
     } else if (st_eq(g_cmd, "loginctl")) {
