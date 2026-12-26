@@ -1479,6 +1479,56 @@ assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+
 print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
 PYP2PROBE
 echo "    build64/p2probe = $(stat -c%s "$BUILD/p2probe") B（**不进系统卷**；由 tests/p2_toolkit_ev.py 注入临时盘取证）"
+
+
+# ★ 第五十一批（terminal64 本体切片 3/4：引擎/格网/回滚/排版）：termeng = ring-3 终端文本引擎 + 自证窗口探针
+#   （user/term/termeng.c + user/term/termmain.c + user/lib/utk.c）——**不进系统卷、不进内核**：
+#   只由 tests/termeng_ev.py 注入到临时盘副本的 /bin/termeng，再 `elfrun bg /bin/termeng` 取证。
+#   0 行内核改动、0 新 ABI（只用既有 15..21 wl / 13..14 shm / 34 text_raster）、不扩表、不动 FD64_PATH_MAX；
+#   单变量开关 = user/term/termeng64.h 的 TERM_ENGINE_64（scratch/termeng_line.py on|off）。
+echo "==> ★ 本批：ring-3 终端文本引擎 build64/termeng（**不进系统卷**，仅测试夹具用）"
+TERMENG_DIR="$BUILD/uapps/termeng"
+mkdir -p "$TERMENG_DIR"
+clang $EVSHM_UCFLAGS -c user/lib/utk.c -o "$TERMENG_DIR/utk.o"
+clang $EVSHM_UCFLAGS -c user/term/termeng.c -o "$TERMENG_DIR/termeng.o"
+clang $EVSHM_UCFLAGS -c user/term/termmain.c -o "$TERMENG_DIR/termmain.o"
+$LD -m elf_x86_64 -static --gc-sections -z noexecstack -T user/apps/evshm_demo.ld \
+    -o "$BUILD/termeng" $FONTDEMO_OBJS "$TERMENG_DIR/utk.o" "$TERMENG_DIR/termeng.o" "$TERMENG_DIR/termmain.o"
+"$PY" - "$BUILD/termeng" termeng <<'PYTERMENG'
+import struct, sys
+path, name = sys.argv[1], sys.argv[2]
+d = open(path, "rb").read()
+assert d[:4] == b"\x7fELF" and d[4] == 2 and d[5] == 1, "%s 不是 ELF64 小端" % name
+e_phoff, = struct.unpack_from("<Q", d, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", d, 54)
+LO, HI = 0x100000000, 0x100010000
+entry, = struct.unpack_from("<Q", d, 24)
+nload = 0
+first_off = None
+segs = []
+for i in range(e_phnum):
+    poff = e_phoff + i * e_phentsize
+    ptype, = struct.unpack_from("<I", d, poff)
+    p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack_from("<QQQQQQ", d, poff + 8)
+    if ptype == 3:
+        raise SystemExit("ERROR: %s 出现 PT_INTERP（内核只做静态装载）" % name)
+    if ptype == 2:
+        raise SystemExit("ERROR: %s 出现 PT_DYNAMIC（静态链接不该有）" % name)
+    if ptype != 1:
+        continue
+    nload += 1
+    if first_off is None:
+        first_off, first_filesz = p_offset, p_filesz
+    assert p_memsz >= p_filesz and p_offset + p_filesz <= len(d), "%s 段文件范围越界" % name
+    assert LO <= p_vaddr and p_vaddr + p_memsz <= HI, "%s PT_LOAD 越出装载区（va=0x%x memsz=0x%x）" % (name, p_vaddr, p_memsz)
+    assert (p_vaddr + p_memsz + 0xFFF) & ~0xFFF <= HI, "%s PT_LOAD 页对齐后压到用户栈区" % name
+    segs.append((p_vaddr, p_memsz))
+assert nload and any(va <= entry < va + msz for va, msz in segs), "%s 入口不在任何 PT_LOAD 内" % name
+assert first_off == 0 and e_phoff + e_phnum * e_phentsize <= first_filesz, "%s 程序头表不在首个 PT_LOAD 内" % name
+assert len(d) <= 65536, "%s 超过 64 KiB（用户窗口老装载区 4GiB..4GiB+64KiB 的上限）" % name
+print("    %s.elf 自检 OK：entry=0x%x phnum=%d segs=%d size=%d B" % (name, entry, e_phnum, nload, len(d)))
+PYTERMENG
+echo "    build64/termeng = $(stat -c%s "$BUILD/termeng") B（**不进系统卷**；由 tests/termeng_ev.py 注入临时盘取证）"
 echo "==> ★ A4-5：信号投递演示程序（user/apps/sig64_demo.c -> build64/sig64.elf -> **卷交付**）"
 # 交付方式与 /evshm.elf 完全同构（复用同一批 user/lib 目标文件 EVSHM_OBJS，只是多编一个 .c）：
 # 静态 ELF64（链接脚本 user/apps/evshm_demo.ld）-> **不内嵌内核**；
